@@ -1,0 +1,7 @@
+spring:
+  application:
+    name: acme-checkout
+routing:
+  strategy: primary
+  fallback:
+    enabled: false

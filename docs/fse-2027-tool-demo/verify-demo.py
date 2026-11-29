@@ -1,20 +1,68 @@
 #!/usr/bin/env python3
-"""Turnkey live verification script for the FSE 2027 Evo Workbench Tool Demo container."""
+"""Turnkey live 5-step verification script for the FSE 2027 Evo Workbench Tool Demo."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
+from pathlib import Path
+
+DEMO_DIR = Path(__file__).resolve().parent
+DEFAULT_FIXTURE = DEMO_DIR / "fixture-spring-demo"
+DEFAULT_JAR = DEMO_DIR.parent.parent / "backend" / "target" / "evo-workbench.jar"
 
 
-def http_get_json(url: str, timeout: float = 5.0) -> tuple[int, dict]:
-    with urllib.request.urlopen(url, timeout=timeout) as resp:
-        return resp.status, json.loads(resp.read().decode("utf-8"))
+def find_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def discover_java_home() -> str:
+    env_home = os.environ.get("JAVA_HOME", "").strip()
+    if env_home and Path(env_home).is_dir():
+        return env_home
+    java_bin = shutil.which("java")
+    if java_bin:
+        return str(Path(java_bin).resolve().parent.parent)
+    raise RuntimeError("JAVA_HOME is not set and `java` was not found on PATH.")
+
+
+def http_json(
+    url: str,
+    *,
+    method: str = "GET",
+    payload: dict | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, dict]:
+    data = None if payload is None else json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, method=method)
+    if payload is not None:
+        req.add_header("Content-Type", "application/json")
+    for k, v in (headers or {}).items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            parsed = {"raw": body}
+        return exc.code, parsed
 
 
 def mcp_post(
@@ -34,7 +82,7 @@ def mcp_post(
     if session_id:
         req.add_header("Mcp-Session-Id", session_id)
     try:
-        with urllib.request.urlopen(req, timeout=10.0) as resp:
+        with urllib.request.urlopen(req, timeout=20.0) as resp:
             raw = resp.read().decode("utf-8")
             new_sid = resp.headers.get("Mcp-Session-Id") or session_id
             if raw.lstrip().startswith("data:"):
@@ -50,19 +98,24 @@ def mcp_post(
         return exc.code, parsed, session_id
 
 
-def verify_live_workbench(base_url: str) -> dict:
-    base = base_url.rstrip("/")
-    health_code, health_doc = http_get_json(f"{base}/api/v1/health")
-    health_data = health_doc.get("data", health_doc)
-    assert health_code == 200 and health_data.get("status") == "ok", f"Unexpected health: {health_doc}"
-    assert health_data.get("onlineMode") is True, f"Expected onlineMode=true: {health_data}"
-    assert health_data.get("mcpProtocolVersion") == "2025-11-25", f"Unexpected MCP protocol: {health_data}"
+def wait_until_healthy(base_url: str, proc: subprocess.Popen | None = None, timeout_sec: float = 45.0) -> dict:
+    deadline = time.monotonic() + timeout_sec
+    last_err = ""
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            raise RuntimeError(f"Workbench process exited early with code {proc.returncode}")
+        try:
+            code, doc = http_json(f"{base_url}/api/v1/health", timeout=2.5)
+            data = doc.get("data", doc)
+            if code == 200 and data.get("status") == "ok":
+                return data
+        except Exception as exc:
+            last_err = str(exc)
+        time.sleep(0.5)
+    raise RuntimeError(f"Workbench health check timed out on {base_url}: {last_err}")
 
-    cap_code, cap_doc = http_get_json(f"{base}/api/v1")
-    cap_data = cap_doc.get("data", cap_doc)
-    assert cap_code == 200, f"Unexpected /api/v1 status: {cap_code}"
-    assert cap_data.get("repairRecipeCount") == 22, f"Expected 22 repair recipes: {cap_data.get('repairRecipeCount')}"
 
+def verify_mcp_core(base: str) -> tuple[str, list[str]]:
     mcp_url = f"{base}/mcp"
     bad_code, bad_doc, _ = mcp_post(
         mcp_url,
@@ -70,8 +123,7 @@ def verify_live_workbench(base_url: str) -> dict:
         origin="https://evil.example",
     )
     assert bad_code == 403, f"Expected 403 FORBIDDEN_ORIGIN, got {bad_code}: {bad_doc}"
-    bad_err = bad_doc.get("error", {})
-    assert bad_err.get("code") == "FORBIDDEN_ORIGIN", f"Expected FORBIDDEN_ORIGIN error code: {bad_doc}"
+    assert bad_doc.get("error", {}).get("code") == "FORBIDDEN_ORIGIN", f"Unexpected error body: {bad_doc}"
 
     init_code, init_doc, sid = mcp_post(
         mcp_url,
@@ -82,7 +134,7 @@ def verify_live_workbench(base_url: str) -> dict:
             "params": {
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": {"name": "fse2027-demo-verifier", "version": "1.0"},
+                "clientInfo": {"name": "fse2027-demo-verifier", "version": "2.0"},
             },
         },
         origin=base,
@@ -93,77 +145,336 @@ def verify_live_workbench(base_url: str) -> dict:
     _, tools_doc, _ = mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, origin=base, session_id=sid)
     tools = tools_doc["result"]["tools"]
     assert len(tools) == 28, f"Expected 28 MCP tools, got {len(tools)}"
+    tool_names = [t["name"] for t in tools]
 
     _, res_doc, _ = mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}}, origin=base, session_id=sid)
     resources = res_doc["result"]["resources"]
     assert len(resources) == 8, f"Expected 8 MCP resources, got {len(resources)}"
 
+    _, prompt_doc, _ = mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 4, "method": "prompts/list", "params": {}}, origin=base, session_id=sid)
+    prompts = prompt_doc["result"]["prompts"]
+    assert len(prompts) == 3, f"Expected 3 MCP prompts, got {len(prompts)}"
+
     _, schema_doc, _ = mcp_post(
         mcp_url,
-        {"jsonrpc": "2.0", "id": 4, "method": "resources/read", "params": {"uri": "evo://schema"}},
+        {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": "evo://schema"}},
         origin=base,
         session_id=sid,
     )
     contents = schema_doc.get("result", {}).get("contents", [])
-    assert contents and contents[0].get("text"), f"Empty evo://schema resource response: {schema_doc}"
+    assert contents and contents[0].get("text"), f"Empty evo://schema resource: {schema_doc}"
+    return sid, tool_names
 
+
+def verify_live_workbench(base_url: str, *, expect_online: bool = False, local_checkout_probe: Path | None = None) -> dict:
+    base = base_url.rstrip("/")
+    health_code, health_doc = http_json(f"{base}/api/v1/health")
+    health_data = health_doc.get("data", health_doc)
+    assert health_code == 200 and health_data.get("status") == "ok", f"Unexpected health: {health_doc}"
+    assert health_data.get("mcpProtocolVersion") == "2025-11-25", f"Unexpected MCP protocol: {health_data}"
+    if expect_online:
+        assert health_data.get("onlineMode") is True, f"Expected onlineMode=true: {health_data}"
+
+    cap_code, cap_doc = http_json(f"{base}/api/v1")
+    cap_data = cap_doc.get("data", cap_doc)
+    assert cap_code == 200, f"Unexpected /api/v1 status: {cap_code}"
+    assert cap_data.get("repairRecipeCount") == 22, f"Expected 22 repair recipes: {cap_data.get('repairRecipeCount')}"
+
+    local_blocked_code = None
+    if expect_online and local_checkout_probe is not None:
+        blk_code, blk_doc = http_json(
+            f"{base}/api/v1/analysis/connections",
+            method="POST",
+            payload={"source": str(local_checkout_probe)},
+        )
+        assert blk_code == 403, f"Expected 403 blocking local path in online mode, got {blk_code}: {blk_doc}"
+        assert blk_doc.get("error", {}).get("code") == "LOCAL_CHECKOUT_DISABLED_IN_ONLINE_MODE", f"Unexpected local block code: {blk_doc}"
+        local_blocked_code = blk_code
+
+    _, tool_names = verify_mcp_core(base)
     return {
         "status": "PASS",
+        "mode": "online" if expect_online else "workbench",
         "health": health_data.get("status"),
         "onlineMode": health_data.get("onlineMode"),
-        "mcpProtocolVersion": init_doc["result"]["protocolVersion"],
+        "localCheckoutBlockedHttpStatus": local_blocked_code,
+        "mcpProtocolVersion": "2025-11-25",
         "repairRecipeCount": cap_data.get("repairRecipeCount"),
-        "forbiddenOriginHttpStatus": bad_code,
-        "mcpToolCount": len(tools),
-        "mcpResourceCount": len(resources),
-        "schemaResourceBytes": len(contents[0]["text"].encode("utf-8")),
+        "forbiddenOriginHttpStatus": 403,
+        "mcpToolCount": len(tool_names),
+        "mcpResourceCount": 8,
+        "mcpPromptCount": 3,
     }
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Verify FSE 2027 Evo Workbench Docker demo.")
-    parser.add_argument("--image", default="evo-workbench-online:latest", help="Docker image tag to boot")
-    parser.add_argument("--port", type=int, default=18080, help="Host loopback port to bind")
-    parser.add_argument("--base-url", default="", help="Optional running server URL (skips container launch)")
-    args = parser.parse_args()
+def submit_and_wait_job(base: str, setup_id: str, projection_profile: str, mode: str = "SYNTAX_FAST") -> dict:
+    post_code, post_doc = http_json(
+        f"{base}/api/v1/analysis/jobs",
+        method="POST",
+        payload={
+            "setup": setup_id,
+            "idempotencyKey": f"fse2027-{projection_profile}-{uuid.uuid4().hex[:12]}",
+            "mode": mode,
+            "projectionProfile": projection_profile,
+        },
+    )
+    assert post_code in (200, 202), f"Job submit failed ({projection_profile}): code={post_code}, body={post_doc}"
+    job = post_doc["data"]
+    job_id = job["id"]
 
-    if args.base_url:
-        summary = verify_live_workbench(args.base_url)
-        print(json.dumps(summary, indent=2))
-        return 0
+    last_state = None
+    last_stage = None
+    deadline = time.monotonic() + 120.0
+    while time.monotonic() < deadline:
+        g_code, g_doc = http_json(f"{base}/api/v1/analysis/jobs/{job_id}")
+        assert g_code == 200, f"Job poll failed: {g_code}, {g_doc}"
+        view = g_doc["data"]
+        last_state = view.get("state")
+        last_stage = view.get("stage")
+        if last_state in ("SUCCEEDED", "PARTIAL") and view.get("result") is not None:
+            return view
+        if last_state in ("FAILED", "CANCELLED", "TIMED_OUT", "EMPTY"):
+            raise RuntimeError(f"Job {job_id} ended in {last_state}: {view.get('error')}")
+        time.sleep(0.25)
+    raise RuntimeError(f"Timed out waiting for job {job_id} ({projection_profile}, state={last_state}, stage={last_stage})")
 
+
+def verify_five_step_walkthrough(base_url: str) -> dict:
+    base = base_url.rstrip("/")
+
+    # Step 1: Health, Capabilities (22 recipes), and MCP 2025-11-25 handshake + origin guard
+    base_summary = verify_live_workbench(base, expect_online=False)
+    sid, tool_names = verify_mcp_core(base)
+    assert "spring_truth_regions" in tool_names
+    assert "pre_edit_config_gate" in tool_names
+    assert "repair_options" in tool_names
+
+    # Step 2: Submit passive strict vs dfd-export jobs on bundled fixture & export SARIF 2.1.0
+    setup_code, setup_doc = http_json(f"{base}/api/v1/analysis/setups")
+    assert setup_code == 200, f"Expected 200 /api/v1/analysis/setups, got {setup_code}"
+    setups = setup_doc["data"]["items"]
+    assert setups, f"No analysis setups configured: {setup_doc}"
+    setup_id = setups[0]["id"]
+
+    strict_job = submit_and_wait_job(base, setup_id, "strict")
+    dfd_job = submit_and_wait_job(base, setup_id, "dfd-export")
+    strict_res = strict_job["result"]
+    dfd_res = dfd_job["result"]
+    assert strict_res["snapshot"] == dfd_res["snapshot"], (
+        f"Snapshot identity drifted across strict vs dfd-export: {strict_res['snapshot']} vs {dfd_res['snapshot']}"
+    )
+    graph_id = strict_res["graph"]
+    assert graph_id, f"Missing graph digest in strict result: {strict_res}"
+
+    sarif_code, sarif_doc = http_json(f"{base}/api/v1/analysis/jobs/{strict_job['id']}/sarif")
+    sarif_payload = sarif_doc.get("data", sarif_doc) if isinstance(sarif_doc, dict) else {}
+    assert sarif_code == 200 and sarif_payload.get("version") == "2.1.0", f"Invalid SARIF response: {sarif_code} {sarif_doc}"
+    assert isinstance(sarif_payload.get("runs"), list) and len(sarif_payload["runs"]) == 1
+
+    # Step 3: Live MCP tool `spring_truth_regions`
+    mcp_url = f"{base}/mcp"
+    tr_code, tr_doc, _ = mcp_post(
+        mcp_url,
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "spring_truth_regions",
+                "arguments": {"graph": graph_id, "limit": 25},
+            },
+        },
+        origin=base,
+        session_id=sid,
+    )
+    assert tr_code == 200 and not tr_doc.get("result", {}).get("isError", False), f"spring_truth_regions failed: {tr_doc}"
+
+    # Step 4: Live MCP tool `pre_edit_config_gate`
+    gate_code, gate_doc, _ = mcp_post(
+        mcp_url,
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "pre_edit_config_gate",
+                "arguments": {
+                    "graph": graph_id,
+                    "taskPrompt": "Disable nullable fallback gateway via routing.fallback.enabled property",
+                },
+            },
+        },
+        origin=base,
+        session_id=sid,
+    )
+    assert gate_code == 200 and not gate_doc.get("result", {}).get("isError", False), f"pre_edit_config_gate failed: {gate_doc}"
+
+    # Step 5: Verify Coverage & Repair Studio surface (22 built-in recipes + repair_options tool)
+    cov_code, cov_doc = http_json(f"{base}/api/v1/analysis/jobs/{strict_job['id']}/coverage")
+    assert cov_code == 200 and "totalGaps" in cov_doc["data"], f"Coverage check failed: {cov_code} {cov_doc}"
+
+    return {
+        **base_summary,
+        "walkthroughStepsVerified": 5,
+        "snapshotDigest": strict_res["snapshot"],
+        "strictGraphDigest": strict_res["graph"],
+        "dfdExportGraphDigest": dfd_res["graph"],
+        "sarifVersion": sarif_payload["version"],
+        "sarifResultCount": len(sarif_payload["runs"][0].get("results", [])),
+        "springTruthRegionsCalled": True,
+        "preEditConfigGateCalled": True,
+        "coverageCompletion": cov_doc["data"]["completion"],
+    }
+
+
+def run_jar_walkthrough(jar_path: Path, fixture_dir: Path, port: int) -> dict:
+    if not jar_path.is_file():
+        raise FileNotFoundError(f"Workbench JAR not found: {jar_path}")
+    if not fixture_dir.is_dir():
+        raise FileNotFoundError(f"Fixture directory not found: {fixture_dir}")
+    java_home = discover_java_home()
+    java_exe = str(Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java"))
+    with tempfile.TemporaryDirectory(prefix="evo-fse-demo-") as tmp:
+        tmp_path = Path(tmp)
+        m2_dir = tmp_path / "m2"
+        state_dir = tmp_path / "state"
+        m2_dir.mkdir()
+        state_dir.mkdir()
+        cmd = [
+            java_exe,
+            "-Xmx2g",
+            "-jar",
+            str(jar_path),
+            str(fixture_dir),
+            "https://example.test/fse2027-demo.git",
+            java_home,
+            "21",
+            str(m2_dir),
+            str(state_dir),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+        log_path = tmp_path / "workbench-jar.log"
+        with log_path.open("w", encoding="utf-8") as log_file:
+            proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, text=True)
+            try:
+                base_url = f"http://127.0.0.1:{port}"
+                wait_until_healthy(base_url, proc=proc, timeout_sec=45.0)
+                return verify_five_step_walkthrough(base_url)
+            except Exception as exc:
+                tail = ""
+                if log_path.is_file():
+                    tail = "\n--- workbench-jar.log (tail) ---\n" + log_path.read_text(encoding="utf-8", errors="replace")[-3000:]
+                raise RuntimeError(f"{exc}{tail}") from exc
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=8.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+
+
+def run_jar_online_guard(jar_path: Path, fixture_dir: Path, port: int) -> dict:
+    if not jar_path.is_file():
+        raise FileNotFoundError(f"Workbench JAR not found: {jar_path}")
+    java_home = discover_java_home()
+    java_exe = str(Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java"))
+    with tempfile.TemporaryDirectory(prefix="evo-fse-online-") as tmp:
+        tmp_path = Path(tmp)
+        m2_dir = tmp_path / "m2"
+        state_dir = tmp_path / "state"
+        m2_dir.mkdir()
+        state_dir.mkdir()
+        cmd = [
+            java_exe,
+            "-Xmx1g",
+            "-jar",
+            str(jar_path),
+            "--online",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "--state-dir",
+            str(state_dir),
+            "--maven-cache",
+            str(m2_dir),
+            "--jdk",
+            java_home,
+            "--release",
+            "21",
+        ]
+        log_path = tmp_path / "workbench-online.log"
+        with log_path.open("w", encoding="utf-8") as log_file:
+            proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, text=True)
+            try:
+                base_url = f"http://127.0.0.1:{port}"
+                wait_until_healthy(base_url, proc=proc, timeout_sec=45.0)
+                return verify_live_workbench(base_url, expect_online=True, local_checkout_probe=fixture_dir)
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=8.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5.0)
+
+
+def run_docker_demo(image: str, port: int) -> dict:
     container_name = "evo-fse2027-demo-verify"
     subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
     subprocess.check_output(
         [
             "docker", "run", "-d",
             "--name", container_name,
-            "-p", f"127.0.0.1:{args.port}:8080",
+            "-p", f"127.0.0.1:{port}:8080",
             "-e", "EVO_ONLINE_MODE=true",
-            args.image,
+            image,
         ],
         text=True,
     )
     try:
-        base_url = f"http://127.0.0.1:{args.port}"
-        for _ in range(45):
-            try:
-                code, doc = http_get_json(f"{base_url}/api/v1/health", timeout=2.0)
-                if code == 200 and doc.get("data", doc).get("status") == "ok":
-                    break
-            except Exception:
-                time.sleep(1.0)
-        else:
-            logs = subprocess.check_output(["docker", "logs", container_name], text=True)
-            raise RuntimeError(f"Demo container health check timed out:\n{logs[-2000:]}")
-        summary = verify_live_workbench(base_url)
+        base_url = f"http://127.0.0.1:{port}"
+        wait_until_healthy(base_url, proc=None, timeout_sec=45.0)
+        summary = verify_live_workbench(base_url, expect_online=True, local_checkout_probe=DEFAULT_FIXTURE)
         summary["imageId"] = subprocess.check_output(
-            ["docker", "image", "inspect", "--format", "{{.Id}}", args.image], text=True
+            ["docker", "image", "inspect", "--format", "{{.Id}}", image], text=True
         ).strip()
-        print(json.dumps(summary, indent=2))
-        return 0
+        return summary
     finally:
         subprocess.run(["docker", "rm", "-f", container_name], capture_output=True)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Verify FSE 2027 Evo Workbench Demo (all 5 walkthrough steps).")
+    parser.add_argument("--mode", choices=["docker", "jar", "jar-online"], default="jar", help="Execution mode")
+    parser.add_argument("--jar", type=Path, default=DEFAULT_JAR, help="Path to shaded evo-workbench.jar")
+    parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE, help="Path to Spring demo fixture directory")
+    parser.add_argument("--image", default="evo-workbench-online:latest", help="Docker image tag for --mode docker")
+    parser.add_argument("--port", type=int, default=0, help="Loopback port (0 selects a free ephemeral port)")
+    parser.add_argument("--base-url", default="", help="Optional running server URL (skips container/JAR launch)")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.base_url:
+        summary = verify_live_workbench(args.base_url)
+        print(json.dumps(summary, indent=2))
+        return 0
+
+    port = args.port if args.port > 0 else find_free_port()
+    if args.mode == "jar":
+        summary = run_jar_walkthrough(args.jar.resolve(), args.fixture.resolve(), port)
+    elif args.mode == "jar-online":
+        summary = run_jar_online_guard(args.jar.resolve(), args.fixture.resolve(), port)
+    else:
+        summary = run_docker_demo(args.image, port)
+    print(json.dumps(summary, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
