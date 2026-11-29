@@ -270,6 +270,9 @@
     kpiGrid.append(buildTile, scoreTile, violTile, gapTile);
     card.append(kpiGrid);
 
+    const fourGateGrid = typeof window !== 'undefined' ? window.EvoWave3?.renderFourGateGrid?.(report) : null;
+    if (fourGateGrid) card.append(fourGateGrid);
+
     // Score v2 D1–D7 Dimension Deltas
     if (score.dimensions.length) {
       const dimBox = el('details', 'rs-dim-deltas');
@@ -968,6 +971,14 @@
           const opts = studio.options || { recipes: [], applicableRecipes: [] };
           const ctxBadges = renderContextBadges(opts.leidenContext, opts.advisoryContext);
           if (ctxBadges) controlsBox.append(ctxBadges);
+          const preEditGate = typeof window !== 'undefined' && window.EvoWave3?.renderPreEditConfigGateWidget
+            ? window.EvoWave3.renderPreEditConfigGateWidget(
+                env,
+                api,
+                studio.selectedFinding?.title || studio.selectedFinding?.message || '',
+                opts.preEditConfigGate)
+            : null;
+          if (preEditGate) controlsBox.append(preEditGate);
           const ranked = M.rankApplicableRecipes
             ? M.rankApplicableRecipes(opts.recipes || [], opts.applicableRecipes || [])
             : (opts.recipes || []);

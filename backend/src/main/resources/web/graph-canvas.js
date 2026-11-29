@@ -306,6 +306,7 @@
     const options = append(el('details', 'graph-options'), el('summary', '', 'View options'),
       append(el('div', 'graph-option-fields'), field('Relationships', projection), field('Layout', layout)));
     const content = el('div', 'graph-result');
+    let wave3Drawer = null;
     node.append(
       append(el('div', 'graph-query-controls'), contextField, field('Scope', scope), field('Grouping', groupBy), depthField, clear, options),
       multiScaleBar,
@@ -1172,7 +1173,14 @@
           { selector: 'edge[?isBridge]', style: { 'line-color': '#06b6d4', 'target-arrow-color': '#06b6d4', width: 2, label: 'data(label)', 'font-size': 10, color: color('--map-label') } },
           { selector: 'edge.evo-layer-bridge', style: { 'line-color': '#06b6d4', 'target-arrow-color': '#06b6d4', width: 3, opacity: 1 } },
           { selector: 'node.evo-layer-tangle', style: { 'border-color': '#ef4444', 'border-width': 3 } },
-          { selector: 'edge.evo-layer-tangle', style: { 'line-color': '#ef4444', 'target-arrow-color': '#ef4444', width: 2.8, opacity: 1 } }
+          { selector: 'edge.evo-layer-tangle', style: { 'line-color': '#ef4444', 'target-arrow-color': '#ef4444', width: 2.8, opacity: 1 } },
+          { selector: 'node.evo-cascade-fail-close', style: { 'border-color': '#ef4444', 'border-width': 3.5, 'background-color': 'rgba(239,68,68,0.22)' } },
+          { selector: 'edge.evo-cascade-fail-close', style: { 'line-color': '#ef4444', 'target-arrow-color': '#ef4444', width: 3.2, opacity: 1 } },
+          { selector: 'node.evo-cascade-fail-open', style: { 'border-color': '#22c55e', 'border-width': 3, 'background-color': 'rgba(34,197,94,0.18)' } },
+          { selector: 'edge.evo-cascade-fail-open', style: { 'line-color': '#22c55e', 'target-arrow-color': '#22c55e', width: 2.8, opacity: 1 } },
+          { selector: 'edge.evo-cascade-retry-storm', style: { 'line-color': '#f97316', 'target-arrow-color': '#f97316', 'line-style': 'dashed', 'line-dash-pattern': [6, 3], width: 3.6, opacity: 1 } },
+          { selector: 'edge.evo-runtime-shadow', style: { 'line-color': '#a855f7', 'target-arrow-color': '#a855f7', 'line-style': 'dashed', 'line-dash-pattern': [7, 4], width: 3, opacity: 0.95, label: 'data(runtimeLabel)', 'font-size': 10, color: '#e9d5ff' } },
+          { selector: 'edge.evo-runtime-unexercised', style: { opacity: 0.28, 'line-style': 'dotted' } }
         ];
 
         const initialElements = (isCommunityMode && window.EvoCommunityAdvisory?.buildCommunityElements)
@@ -1233,6 +1241,9 @@
         }
 
         state.cy = cy;
+        if (wave3Drawer && !wave3Drawer.parentElement) {
+          node.append(wave3Drawer);
+        }
         if (state.pendingGraphViewport && state.pendingGraphViewport.context === selectedContext) {
           try { cy.viewport(state.pendingGraphViewport); } catch (_) { }
           state.pendingGraphViewport = null;
@@ -1480,6 +1491,91 @@
     }, { once: true });
 
     await setScope();
+    if (window.EvoWave3?.renderGraphCascadeAndDriftDrawer) {
+      const matchServiceName = (nodeData, serviceSet) => {
+        const labelStr = String(nodeData('fullLabel') || nodeData('label') || nodeData('id') || '').toLowerCase();
+        for (const s of serviceSet) {
+          if (s && labelStr.includes(String(s).toLowerCase())) return true;
+        }
+        return false;
+      };
+      const overlayApi = {
+        clearWave3Overlays() {
+          const cy = state.cy;
+          if (!cy) return;
+          cy.edges('.evo-runtime-shadow-injected').remove();
+          cy.elements().removeClass('evo-cascade-fail-close evo-cascade-fail-open evo-cascade-retry-storm evo-runtime-shadow evo-runtime-unexercised dimmed');
+        },
+        applyCascadeHighlight(cascadeReport) {
+          const cy = state.cy;
+          if (!cy || !window.EvoWave3?.summarizeCascadeReport) return;
+          overlayApi.clearWave3Overlays();
+          const sum = window.EvoWave3.summarizeCascadeReport(cascadeReport);
+          const fcSet = new Set(sum.failCloseServices);
+          const foSet = new Set(sum.failOpenServices);
+          const stormSet = new Set();
+          for (const rc of (sum.retryChains || [])) {
+            for (const s of (rc.serviceChain || [])) stormSet.add(s);
+          }
+          cy.nodes().forEach(n => {
+            if (matchServiceName(n.data.bind(n), fcSet)) n.addClass('evo-cascade-fail-close');
+            else if (matchServiceName(n.data.bind(n), foSet)) n.addClass('evo-cascade-fail-open');
+          });
+          cy.edges().forEach(e => {
+            const s = e.source();
+            const t = e.target();
+            const sFc = matchServiceName(s.data.bind(s), fcSet);
+            const tFc = matchServiceName(t.data.bind(t), fcSet);
+            if (sFc && tFc) {
+              e.addClass(stormSet.size && matchServiceName(s.data.bind(s), stormSet) ? 'evo-cascade-retry-storm' : 'evo-cascade-fail-close');
+            } else if (matchServiceName(s.data.bind(s), foSet) && matchServiceName(t.data.bind(t), foSet)) {
+              e.addClass('evo-cascade-fail-open');
+            }
+          });
+        },
+        applyRuntimeDriftOverlay(driftView) {
+          const cy = state.cy;
+          if (!cy) return;
+          overlayApi.clearWave3Overlays();
+          const findings = Array.isArray(driftView?.findings) ? driftView.findings : [];
+          const findNodeId = (nodeId, svcName) => {
+            if (nodeId && cy.getElementById(nodeId).length) return nodeId;
+            const low = String(svcName || '').toLowerCase();
+            if (!low) return null;
+            const match = cy.nodes().filter(n => {
+              const l = String(n.data('fullLabel') || n.data('label') || n.id()).toLowerCase();
+              return l.includes(low);
+            });
+            return match.length ? match[0].id() : null;
+          };
+          for (const f of findings) {
+            const cls = String(f.classification || '');
+            const srcId = findNodeId(f.sourceNodeId, f.source);
+            const dstId = findNodeId(f.targetNodeId, f.target);
+            if (cls === 'SHADOW_RUNTIME_DEPENDENCY' && srcId && dstId && srcId !== dstId) {
+              const eid = 'shadow:' + srcId + '->' + dstId;
+              if (!cy.getElementById(eid).length) {
+                cy.add({
+                  group: 'edges',
+                  data: {
+                    id: eid,
+                    source: srcId,
+                    target: dstId,
+                    runtimeLabel: 'SHADOW_RUNTIME' + (f.runtimeWeight != null ? ` (${f.runtimeWeight})` : '')
+                  },
+                  classes: 'evo-runtime-shadow evo-runtime-shadow-injected'
+                });
+              }
+            } else if (cls === 'UNEXERCISED_STATIC_PATH' && srcId && dstId) {
+              cy.edges().filter(e => e.source().id() === srcId && e.target().id() === dstId)
+                .addClass('evo-runtime-unexercised');
+            }
+          }
+        }
+      };
+      wave3Drawer = window.EvoWave3.renderGraphCascadeAndDriftDrawer(env, api, overlayApi);
+      node.append(wave3Drawer);
+    }
     return { node, after: () => safe(() => load(!focus.scope)) };
   }
 

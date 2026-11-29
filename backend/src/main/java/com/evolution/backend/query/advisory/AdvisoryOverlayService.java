@@ -111,6 +111,20 @@ public final class AdvisoryOverlayService {
         return store.retrieveInteractionTriggered(graph, accessedEntityIds);
     }
 
+    /**
+     * Strictly read-only quarantined runtime drift overlay ({@code advisory.runtime-drift:v1},
+     * {@code canonicalLeakage = 0}) comparing OTel Service Map JSON, Actuator JSON, Prometheus metrics,
+     * or Ripple CSV traces against canonical {@link KnowledgeGraph}.
+     */
+    public static RuntimeDriftOverlayExtractor.DriftOverlaySnapshot runtimeDriftOverlay(
+            KnowledgeGraph staticGraph,
+            String payload,
+            String formatHint,
+            String sourcePath) {
+        Objects.requireNonNull(staticGraph, "staticGraph");
+        return RuntimeDriftOverlayExtractor.extractAuto(staticGraph, payload, formatHint, sourcePath);
+    }
+
     /** Filters an overlay snapshot by optional entity identity/name, kind, or source path substring. */
     public static AdvisoryOverlay.Snapshot filter(
             AdvisoryOverlay.Snapshot full,

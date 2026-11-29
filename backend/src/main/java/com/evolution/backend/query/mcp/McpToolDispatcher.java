@@ -35,17 +35,20 @@ import java.util.function.BooleanSupplier;
  * both stdio {@link com.evolution.backend.query.WorkbenchMcpMain} ({@code --port} &amp; {@code --store})
  * and Streamable HTTP {@code /mcp} ({@code POST|GET|DELETE /mcp}).
  *
- * <p>Owns the canonical schema catalog of all 23 read-only architecture tools (21 baseline +
- * WP3.1 {@code symbol_ego_graph} + WP3.2 {@code graph_compose_query}) and 7 {@code evo://}
- * MCP resources (6 baseline + WP3.2 {@code evo://schema}) with zero duplicated schemas or handlers.
+ * <p>Owns the canonical schema catalog of all 28 read-only architecture tools (21 baseline +
+ * WP3.1 {@code symbol_ego_graph} + WP3.2 {@code graph_compose_query} + Wave 3
+ * {@code spring_truth_regions}, {@code spring_proxy_traps}, {@code fail_close_cascade},
+ * {@code pre_edit_config_gate}, {@code runtime_drift_diff}) and 8 {@code evo://}
+ * MCP resources (6 baseline + WP3.2 {@code evo://schema} + Wave 3 {@code evo://tacit-memory})
+ * with zero duplicated schemas or handlers.
  */
 public final class McpToolDispatcher {
 
     public static final String PROTOCOL_VERSION = "2025-11-25";
     public static final String SERVER_NAME = "evo-workbench";
     public static final String SERVER_VERSION = "2.0.0";
-    public static final int TOOL_COUNT = 23;
-    public static final int RESOURCE_COUNT = 7;
+    public static final int TOOL_COUNT = 28;
+    public static final int RESOURCE_COUNT = 8;
     public static final int MAX_RESPONSE_BYTES = 16_777_216;
     public static final int MAX_SESSIONS = 256;
     public static final long SESSION_TTL_MILLIS = TimeUnit.HOURS.toMillis(4);
@@ -446,6 +449,45 @@ public final class McpToolDispatcher {
                 "description", "Hard-capped result limit (1..50, default 25)."));
         composeQueryProps.put("include_tacit_memory", includeTacitMemory);
 
+        var springTruthProps = new LinkedHashMap<String, Object>();
+        springTruthProps.put("graph", graph);
+        springTruthProps.put("context", context);
+        springTruthProps.put("truthFilter", Map.of("type", "string", "enum", List.of("MUST", "MAY", "NEVER", "UNKNOWN")));
+        springTruthProps.put("limit", Map.of("type", "integer", "minimum", 1, "maximum", 500));
+
+        var springProxyTrapsProps = new LinkedHashMap<String, Object>();
+        springProxyTrapsProps.put("graph", graph);
+        springProxyTrapsProps.put("context", context);
+        springProxyTrapsProps.put("ruleFilter", Map.of("type", "string",
+                "description", "Optional rule filter (e.g. spring-aop-self-invocation-bypass, spring-cglib-private-final-trap, spring-jdk-dynamic-proxy-type-trap)."));
+        springProxyTrapsProps.put("limit", Map.of("type", "integer", "minimum", 1, "maximum", 500));
+
+        var failCloseCascadeProps = new LinkedHashMap<String, Object>();
+        failCloseCascadeProps.put("graph", graph);
+        failCloseCascadeProps.put("seedService", Map.of("type", "string",
+                "description", "Optional service name substring filter for multi-hop blast radius."));
+        failCloseCascadeProps.put("maxHops", Map.of("type", "integer", "minimum", 1, "maximum", 8, "default", 8));
+        failCloseCascadeProps.put("retryMultipliers", Map.of("type", "object",
+                "description", "Optional per-service/pair retry counts for transitive retry storm amplification."));
+        failCloseCascadeProps.put("limit", Map.of("type", "integer", "minimum", 1, "maximum", 500));
+
+        var preEditGateProps = new LinkedHashMap<String, Object>();
+        preEditGateProps.put("graph", graph);
+        preEditGateProps.put("context", context);
+        preEditGateProps.put("taskPrompt", Map.of("type", "string",
+                "description", "Proposed repair or config task prompt to check against existing properties/profiles/flags before code editing."));
+        preEditGateProps.put("citedPaths", Map.of("type", "array", "items", Map.of("type", "string")));
+        preEditGateProps.put("targetEntityId", Map.of("type", "string"));
+
+        var runtimeDriftProps = new LinkedHashMap<String, Object>();
+        runtimeDriftProps.put("graph", graph);
+        runtimeDriftProps.put("payload", Map.of("type", "string",
+                "description", "Static telemetry export (OTel Service Map JSON, Spring Actuator JSON, Prometheus exposition text, or Ripple src,dst CSV)."));
+        runtimeDriftProps.put("format", Map.of("type", "string",
+                "enum", List.of("OTEL_SERVICE_MAP_JSON", "ACTUATOR_JSON", "PROMETHEUS_TEXT", "RIPPLE_CSV")));
+        runtimeDriftProps.put("sourcePath", Map.of("type", "string"));
+        runtimeDriftProps.put("limit", Map.of("type", "integer", "minimum", 1, "maximum", 2000));
+
         return List.of(
                 tool("jobs_list", "List recent analysis jobs and their graph, snapshot and status.", Map.of(), List.of()),
                 tool("graph_get", "Read the published graph contexts and report identities.", Map.of("graph", graph), reqGraph),
@@ -490,7 +532,17 @@ public final class McpToolDispatcher {
                 tool("symbol_ego_graph", "Extract a deterministic k=1 flattened Symbol Ego-Graph (<= 2,500 tokens, 2-tier generic stdlib filter preserving Spring wiring; k>=2 automatically switches to SIGNATURE_COMPRESSED_2HOP guardrail).",
                         symbolEgoGraphProps, reqGraph),
                 tool("graph_compose_query", "Execute a strict typed JSON-AST compositional multi-hop graph query (1..4 hops, limit <= 50, zero Cypher syntax errors, llm-redact:v2) returning pointer-indexed nodes (path:startLine-endLine@sha256Prefix) for lazy read_captured_source lookups.",
-                        composeQueryProps, hasDefaultGraph ? List.of("matchNodes") : List.of("graph", "matchNodes")));
+                        composeQueryProps, hasDefaultGraph ? List.of("matchNodes") : List.of("graph", "matchNodes")),
+                tool("spring_truth_regions", "Inspect Spring conditional truth regions (MUST/MAY/NEVER/UNKNOWN), exact Projected #SAT exposure ratios (mayExposureRatio), minimal SAT witnesses, and 2-sided SpEL PB constraints.",
+                        springTruthProps, reqGraph),
+                tool("spring_proxy_traps", "Detect variability-aware Spring AOP/CGLIB/JDK Dynamic Proxy traps (self-invocation bypass, CGLIB private/final traps, JDK proxy concrete type injection traps) with ProxyModeTruth.",
+                        springProxyTrapsProps, reqGraph),
+                tool("fail_close_cascade", "Analyze transitive multi-hop Fail-Close vs Fail-Open RPC cascade chains and retry-amplification storms across service boundaries.",
+                        failCloseCascadeProps, reqGraph),
+                tool("pre_edit_config_gate", "Check whether a proposed repair or evolution task resolves purely via existing config properties, profiles, or feature flags (CONFIG_ONLY_RESOLUTION) before editing source code.",
+                        preEditGateProps, hasDefaultGraph ? List.of("taskPrompt") : List.of("graph", "taskPrompt")),
+                tool("runtime_drift_diff", "Passively diff static architecture against exported runtime telemetry (OTel JSON, Actuator JSON, Prometheus exposition text, or Ripple CSV) in quarantined RUNTIME_OBSERVED overlay (canonicalLeakage=0).",
+                        runtimeDriftProps, hasDefaultGraph ? List.of("payload") : List.of("graph", "payload")));
     }
 
     public static List<Map<String, Object>> listResourcesView() {
@@ -506,9 +558,12 @@ public final class McpToolDispatcher {
                 resource("evo://cycles", "Dependency Cycles & Tangles",
                         "Tarjan SCC dependency cycles and minimal cycle-breaking edge candidates.", "application/json"),
                 resource("evo://spring-summary", "Spring Wiring Summary",
-                        "Spring bean candidates, producers, endpoints, and conditional realizations.", "application/json"),
+                        "Spring bean candidates, producers, endpoints, conditional realizations, Projected #SAT truth regions, and proxy traps.", "application/json"),
                 resource("evo://schema", "Live Graph Schema View",
                         "Pointer-indexed live node kinds, edge kinds, trust tiers, evidence families, queryable fields, and bounds for graph_compose_query (also readable via evo://graphs/{graphDigest}/schema).",
+                        "application/json"),
+                resource("evo://tacit-memory", "Quarantined Tacit Memory Units",
+                        "SHA-256 span-pinned procedural tacit memory units (advisory.tacit-memory:v1, strictly quarantined ADVISORY_TACIT, canonicalLeakage=0).",
                         "application/json"));
     }
 
@@ -1084,6 +1139,81 @@ public final class McpToolDispatcher {
                     }
                     return toolResult(redacted, resp.status() != 200);
                 }
+                case "spring_truth_regions" -> {
+                    var row = QueryJson.object(arguments, "graph", "context", "truthFilter", "limit");
+                    var graph = requireGraph(row, backend, defaultGraphRef, defaultContextRef);
+                    var bodyMap = new LinkedHashMap<String, Object>();
+                    optionalNonBlankText(row, "context").ifPresent(v -> bodyMap.put("context", v));
+                    optionalNonBlankText(row, "truthFilter").ifPresent(v -> bodyMap.put("truthFilter", v));
+                    if (row.containsKey("limit") && row.get("limit") != null) bodyMap.put("limit", row.get("limit"));
+                    var resp = backend.dispatch("POST",
+                            "/api/v1/graphs/" + graph.value() + "/queries/spring-truth-regions",
+                            bodyMap);
+                    return toolResult(redactMcpJsonPayload("mcp/spring_truth_regions.json", resp.body()),
+                            resp.status() != 200);
+                }
+                case "spring_proxy_traps" -> {
+                    var row = QueryJson.object(arguments, "graph", "context", "ruleFilter", "limit");
+                    var graph = requireGraph(row, backend, defaultGraphRef, defaultContextRef);
+                    var bodyMap = new LinkedHashMap<String, Object>();
+                    optionalNonBlankText(row, "context").ifPresent(v -> bodyMap.put("context", v));
+                    optionalNonBlankText(row, "ruleFilter").ifPresent(v -> bodyMap.put("ruleFilter", v));
+                    if (row.containsKey("limit") && row.get("limit") != null) bodyMap.put("limit", row.get("limit"));
+                    var resp = backend.dispatch("POST",
+                            "/api/v1/graphs/" + graph.value() + "/queries/spring-proxy-traps",
+                            bodyMap);
+                    return toolResult(redactMcpJsonPayload("mcp/spring_proxy_traps.json", resp.body()),
+                            resp.status() != 200);
+                }
+                case "fail_close_cascade" -> {
+                    var row = QueryJson.object(arguments, "graph", "seedService", "maxHops", "retryMultipliers", "limit");
+                    var graph = requireGraph(row, backend, defaultGraphRef, defaultContextRef);
+                    var bodyMap = new LinkedHashMap<String, Object>();
+                    optionalNonBlankText(row, "seedService").ifPresent(v -> bodyMap.put("seedService", v));
+                    if (row.containsKey("maxHops") && row.get("maxHops") != null) bodyMap.put("maxHops", row.get("maxHops"));
+                    if (row.containsKey("retryMultipliers") && row.get("retryMultipliers") != null) {
+                        bodyMap.put("retryMultipliers", GraphJson.object(row.get("retryMultipliers")));
+                    }
+                    if (row.containsKey("limit") && row.get("limit") != null) bodyMap.put("limit", row.get("limit"));
+                    var resp = backend.dispatch("POST",
+                            "/api/v1/graphs/" + graph.value() + "/queries/fail-close-cascade",
+                            bodyMap);
+                    return toolResult(redactMcpJsonPayload("mcp/fail_close_cascade.json", resp.body()),
+                            resp.status() != 200);
+                }
+                case "pre_edit_config_gate" -> {
+                    var row = QueryJson.object(arguments, "graph", "context", "taskPrompt", "citedPaths", "targetEntityId");
+                    var graph = requireGraph(row, backend, defaultGraphRef, defaultContextRef);
+                    var bodyMap = new LinkedHashMap<String, Object>();
+                    optionalNonBlankText(row, "context").ifPresent(v -> bodyMap.put("context", v));
+                    bodyMap.put("taskPrompt", QueryJson.text(row, "taskPrompt"));
+                    if (row.containsKey("citedPaths") && row.get("citedPaths") != null) {
+                        bodyMap.put("citedPaths", GraphJson.array(row.get("citedPaths")));
+                    }
+                    optionalNonBlankText(row, "targetEntityId").ifPresent(v -> bodyMap.put("targetEntityId", v));
+                    var resp = backend.dispatch("POST",
+                            "/api/v1/graphs/" + graph.value() + "/queries/pre-edit-config-gate",
+                            bodyMap);
+                    return toolResult(redactMcpJsonPayload("mcp/pre_edit_config_gate.json", resp.body()),
+                            resp.status() != 200);
+                }
+                case "runtime_drift_diff" -> {
+                    var row = QueryJson.object(arguments, "graph", "payload", "format", "sourcePath", "limit");
+                    var graph = requireGraph(row, backend, defaultGraphRef, defaultContextRef);
+                    if (!row.containsKey("payload") || row.get("payload") == null) {
+                        throw new IllegalArgumentException("payload is required");
+                    }
+                    var bodyMap = new LinkedHashMap<String, Object>();
+                    bodyMap.put("payload", row.get("payload"));
+                    optionalNonBlankText(row, "format").ifPresent(v -> bodyMap.put("format", v));
+                    optionalNonBlankText(row, "sourcePath").ifPresent(v -> bodyMap.put("sourcePath", v));
+                    if (row.containsKey("limit") && row.get("limit") != null) bodyMap.put("limit", row.get("limit"));
+                    var resp = backend.dispatch("POST",
+                            "/api/v1/graphs/" + graph.value() + "/runtime-drift",
+                            bodyMap);
+                    return toolResult(redactMcpJsonPayload("mcp/runtime_drift_diff.json", resp.body()),
+                            resp.status() != 200);
+                }
                 default -> throw new IllegalArgumentException();
             }
 
@@ -1138,7 +1268,8 @@ public final class McpToolDispatcher {
         String resolvedCtx = defaultContextRef == null ? null : defaultContextRef.get();
         String ctx = resolvedCtx != null ? resolvedCtx : resolveContextForGraph(resolvedGraph, backend);
         try {
-            if (ctx == null && !uri.equals("evo://score-v2") && !uri.equals("evo://schema")) {
+            if (ctx == null && !uri.equals("evo://score-v2") && !uri.equals("evo://schema")
+                    && !uri.equals("evo://tacit-memory")) {
                 return resourceContent(uri, "application/json",
                         CanonicalJson.write(Map.of("error", "CONTEXT_UNAVAILABLE", "uri", uri, "graph", resolvedGraph)));
             }
@@ -1213,10 +1344,24 @@ public final class McpToolDispatcher {
                         yield resourceContent(uri, "application/json", CanonicalJson.write(
                                 Map.of("error", "UPSTREAM_ERROR", "status", springResp.status(), "uri", uri)));
                     }
-                    var combined = Map.of("graph", resolvedGraph, "context", ctx,
-                            "components", parseData(springResp.body()),
-                            "realizations", cfgResp.status() == 200 ? parseData(cfgResp.body()) : Map.of());
-                    yield resourceContent(uri, "application/json", CanonicalJson.write(combined));
+                    var combined = new LinkedHashMap<String, Object>();
+                    combined.put("graph", resolvedGraph);
+                    combined.put("context", ctx);
+                    combined.put("components", parseData(springResp.body()));
+                    combined.put("realizations", cfgResp.status() == 200 ? parseData(cfgResp.body()) : Map.of());
+                    var truthResp = backend.dispatch("POST",
+                            "/api/v1/graphs/" + resolvedGraph + "/queries/spring-truth-regions",
+                            Map.of("context", ctx, "limit", 50));
+                    if (truthResp.status() == 200) {
+                        combined.put("truthRegions", parseData(truthResp.body()));
+                    }
+                    var trapResp = backend.dispatch("POST",
+                            "/api/v1/graphs/" + resolvedGraph + "/queries/spring-proxy-traps",
+                            Map.of("context", ctx, "limit", 50));
+                    if (trapResp.status() == 200) {
+                        combined.put("proxyTraps", parseData(trapResp.body()));
+                    }
+                    yield resourceContent(uri, "application/json", CanonicalJson.write(Collections.unmodifiableMap(combined)));
                 }
                 case "evo://schema" -> {
                     var resp = backend.dispatch("GET", "/api/v1/graphs/" + resolvedGraph + "/schema", null);
@@ -1226,6 +1371,15 @@ public final class McpToolDispatcher {
                     }
                     yield resourceContent(uri, "application/json",
                             redactMcpJsonPayload("mcp/evo-schema.json", resp.body()));
+                }
+                case "evo://tacit-memory" -> {
+                    var resp = backend.dispatch("GET", "/api/v1/graphs/" + resolvedGraph + "/tacit-memory", null);
+                    if (resp.status() != 200) {
+                        yield resourceContent(uri, "application/json", CanonicalJson.write(
+                                Map.of("error", "UPSTREAM_ERROR", "status", resp.status(), "uri", uri)));
+                    }
+                    yield resourceContent(uri, "application/json",
+                            redactMcpJsonPayload("mcp/evo-tacit-memory.json", resp.body()));
                 }
                 default -> throw new IllegalArgumentException("Unknown MCP resource URI: " + uri);
             };

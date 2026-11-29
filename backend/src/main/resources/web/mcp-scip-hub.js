@@ -34,7 +34,12 @@
     { name: 'vertical_trace', description: 'Trace full-stack execution across 8 architectural layers from frontend to persistence.' },
     { name: 'trace_slice', description: 'Compute pre-redacted intra-method CFG/DFG/CDG program slice for a captured Java file.' },
     { name: 'symbol_ego_graph', description: 'Extract deterministic k=1 flattened (<=2,500 tok) or k>=2 signature-compressed symbol ego-graph.' },
-    { name: 'graph_compose_query', description: 'Execute typed JSON-AST compositional multi-hop graph query (1..4 hops, limit <=50, pointer-indexed).' }
+    { name: 'graph_compose_query', description: 'Execute typed JSON-AST compositional multi-hop graph query (1..4 hops, limit <=50, pointer-indexed).' },
+    { name: 'spring_truth_regions', description: 'Inspect Spring MUST/MAY/NEVER/UNKNOWN truth regions, Projected #SAT mayExposureRatio, witnesses, and SpEL PB lowering.' },
+    { name: 'spring_proxy_traps', description: 'Detect variability-aware Spring AOP/CGLIB/JDK proxy traps with ProxyModeTruth.' },
+    { name: 'fail_close_cascade', description: 'Analyze transitive multi-hop Fail-Close vs Fail-Open RPC cascade chains and retry-amplification storms.' },
+    { name: 'pre_edit_config_gate', description: 'Check whether a task resolves purely via existing config properties/profiles before editing code.' },
+    { name: 'runtime_drift_diff', description: 'Passively diff static architecture against OTel JSON, Actuator JSON, Prometheus text, or Ripple CSV in quarantined RUNTIME_OBSERVED overlay.' }
   ];
 
   const DEFAULT_MCP_RESOURCES = [
@@ -43,8 +48,9 @@
     { uri: 'evo://gaps', name: 'Capability Gaps', description: 'Active capability gaps and evidence obligations for the default graph.' },
     { uri: 'evo://hotspots', name: 'Architecture Hotspots', description: 'Top blast-radius and complexity hotspots plus misplaced types.' },
     { uri: 'evo://cycles', name: 'Dependency Cycles & Tangles', description: 'Tarjan SCC dependency cycles and minimal cycle-breaking edge candidates.' },
-    { uri: 'evo://spring-summary', name: 'Spring Wiring Summary', description: 'Spring bean candidates, producers, endpoints, and conditional realizations.' },
-    { uri: 'evo://schema', name: 'Live Graph Schema View', description: 'Pointer-indexed live node kinds, edge kinds, trust tiers, and bounds for graph_compose_query.' }
+    { uri: 'evo://spring-summary', name: 'Spring Wiring Summary', description: 'Spring bean candidates, producers, endpoints, realizations, truth regions, and proxy traps.' },
+    { uri: 'evo://schema', name: 'Live Graph Schema View', description: 'Pointer-indexed live node kinds, edge kinds, trust tiers, and bounds for graph_compose_query.' },
+    { uri: 'evo://tacit-memory', name: 'Quarantined Tacit Memory Units', description: 'SHA-256 span-pinned procedural tacit memory units (advisory.tacit-memory:v1, ADVISORY_TACIT, canonicalLeakage=0).' }
   ];
 
   function copyTextSafely(text) {
@@ -795,7 +801,7 @@
         step2.append(patBanner);
       }
 
-      // ── Step 2b: Security Posture, 6 evo:// Resources & 21 Read-Only Tools ──
+      // ── Step 2b: Security Posture, 8 evo:// Resources & 28 Read-Only Tools ──
       const postureStep = el('section', 'evo-hub-step evo-mcp-posture-step');
       postureStep.append(
         append(el('div', 'evo-hub-step-head'),

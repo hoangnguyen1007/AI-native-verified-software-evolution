@@ -932,7 +932,7 @@
 
   /**
    * Opens the IDE / MCP Quick-Connect modal showing copy-pasteable configs with resolved paths,
-   * 1-click Scoped PAT helper (in multi-user/authenticated mode), and all 6 live MCP Resources.
+   * 1-click Scoped PAT helper (in multi-user/authenticated mode), and all 8 live MCP Resources.
    */
   async function openMcpSetupModal(api) {
     if (typeof window.EvoMcpScipHub?.openMcpStudio === 'function') {
@@ -948,7 +948,8 @@
       const proxyConfigObj = data.workbenchProxyConfig || {};
       const proxyJson = JSON.stringify(proxyConfigObj, null, 2);
       const directJson = JSON.stringify(data.directOfflineConfig || {}, null, 2);
-      const toolCount = Number(data.toolCount || 19);
+      const toolCount = Number(data.toolCount || 28);
+      const resourceCount = Number(data.resourceCount || (Array.isArray(data.resources) ? data.resources.length : 8));
 
       const copyBlock = (title, note, text) => {
         const pre = el('pre', 'evo-code-block', text);
@@ -1052,12 +1053,12 @@
         data.agentRuleSnippet || '');
 
       body.replaceChildren(
-        el('p', 'small muted', `MCP Protocol ${data.protocolVersion || '2025-11-25'} · ${toolCount} read-only tools + 6 MCP Resources · ${data.multiUserMode ? 'Multi-User Scoped PAT Auth Enabled' : 'Local Single-User Loopback Mode'}`),
+        el('p', 'small muted', `MCP Protocol ${data.protocolVersion || '2025-11-25'} · ${toolCount} read-only tools + ${resourceCount} MCP Resources · ${data.multiUserMode ? 'Multi-User Scoped PAT Auth Enabled' : 'Local Single-User Loopback Mode'}`),
         patCard,
         proxyBlock.section,
         directBlock.section,
         append(el('section', 'card'),
-          el('h3', '', '6 Built-in MCP Resources'),
+          el('h3', '', `${resourceCount} Built-in MCP Resources`),
           resList),
         ruleBlock.section
       );

@@ -550,6 +550,8 @@ public final class WorkbenchApiMain {
                                     directory.resolve("chat").resolve("conversations.db"));
                             var repairJobStore = new com.evolution.backend.query.repair.RepairJobStore(
                                     directory.resolve("repairs").resolve("jobs.db"));
+                            var tacitMemoryStore = new com.evolution.backend.query.advisory.TacitMemoryStore(
+                                    directory.resolve("tacit-memory.db"));
                             var repairJobs = new com.evolution.backend.query.repair.RepairVerificationJobs(2, repairJobStore);
                             var pageIndex = new LazyGraphPages(directory, pages, store::cached);
                             var evolution = new EvolutionJobs(directory.resolve("evolution"), pages, reports,
@@ -615,16 +617,19 @@ public final class WorkbenchApiMain {
                                         ArchitectureQueryApi.withRepairReanalysis(
                                                 ArchitectureQueryApi.withRepairStore(evolvedApi, repairStore),
                                                 repairReanalysis)));
-                        var configuredApi = ArchitectureQueryApi.withConfiguredLlmRegistry(
-                                ArchitectureQueryApi.withConfiguredLiveDiagnosis(
-                                        ArchitectureQueryApi.withConfiguredRepairModel(
-                                                ArchitectureQueryApi.withConfiguredDemoDiagnosis(capturedApi))));
+                        var configuredApi = ArchitectureQueryApi.withTacitMemoryStore(
+                                ArchitectureQueryApi.withConfiguredLlmRegistry(
+                                        ArchitectureQueryApi.withConfiguredLiveDiagnosis(
+                                                ArchitectureQueryApi.withConfiguredRepairModel(
+                                                        ArchitectureQueryApi.withConfiguredDemoDiagnosis(capturedApi)))),
+                                tacitMemoryStore);
                         try (var server = new ArchitectureHttpServer(configuredApi,
                                 launch.bindHost(), launch.port())) {
                             var stopped = new CountDownLatch(1);
                             var shutdown = new Thread(() -> {
                                 server.close();
                                 repairJobs.close();
+                                tacitMemoryStore.close();
                                 repairJobStore.close();
                                 chatStore.close();
                                 searchIndex.close();

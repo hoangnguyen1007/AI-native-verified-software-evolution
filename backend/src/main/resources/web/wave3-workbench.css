@@ -1,0 +1,221 @@
+/* Wave 3 Scientific Workbench Extensions — Pure Vanilla CSS (dark & light theme tokens) */
+
+.evo-w3-panel {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.24));
+  border-radius: 10px;
+  background: var(--panel-2, rgba(15, 23, 42, 0.45));
+}
+
+[data-theme="light"] .evo-w3-panel {
+  background: var(--panel-2, rgba(248, 250, 252, 0.92));
+}
+
+.evo-w3-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.evo-w3-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-1, #f1f5f9);
+}
+
+.evo-w3-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.evo-w3-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.evo-w3-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.2));
+  background: var(--panel, rgba(15, 23, 42, 0.65));
+}
+
+[data-theme="light"] .evo-w3-card {
+  background: #ffffff;
+}
+
+/* Upgrade #1: Spring Exposure Heatmap & Proxy Traps */
+.evo-heatmap-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.22));
+  margin-top: 8px;
+}
+
+.evo-heatmap-row.is-must { border-left: 3px solid #22c55e; }
+.evo-heatmap-row.is-may { border-left: 3px solid #f59e0b; }
+.evo-heatmap-row.is-never { border-left: 3px solid #ef4444; }
+.evo-heatmap-row.is-unknown { border-left: 3px solid #94a3b8; }
+
+.evo-heatmap-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.22);
+  overflow: hidden;
+}
+
+.evo-heatmap-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #f59e0b, #22c55e);
+}
+
+.evo-pill-spel {
+  background: rgba(99, 102, 241, 0.16);
+  color: #a5b4fc;
+  border: 1px solid rgba(99, 102, 241, 0.45);
+}
+
+[data-theme="light"] .evo-pill-spel {
+  color: #4338ca;
+  background: rgba(99, 102, 241, 0.1);
+}
+
+.evo-trap-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(239, 68, 68, 0.28);
+  background: rgba(239, 68, 68, 0.06);
+  margin-top: 8px;
+}
+
+/* Upgrade #2: Graph Cascade & Runtime Drift Drawer */
+.evo-w3-drawer {
+  margin-top: 10px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.24));
+  border-radius: 10px;
+  padding: 10px 14px;
+  background: var(--panel-2, rgba(15, 23, 42, 0.48));
+}
+
+.evo-w3-drawer > summary {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--text-1, #f1f5f9);
+}
+
+.evo-quarantine-banner {
+  padding: 8px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(168, 85, 247, 0.45);
+  background: rgba(168, 85, 247, 0.1);
+  color: #e9d5ff;
+  font-size: 12px;
+  margin: 8px 0;
+}
+
+[data-theme="light"] .evo-quarantine-banner {
+  color: #6b21a8;
+  background: rgba(168, 85, 247, 0.08);
+}
+
+/* Upgrade #3: 4-Gate Certification Grid + PreEditConfigGate Banner */
+.evo-4gate-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.evo-4gate-tile {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.24));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.evo-4gate-tile.is-pass { border-left: 3px solid #22c55e; background: rgba(34, 197, 94, 0.07); }
+.evo-4gate-tile.is-fail { border-left: 3px solid #ef4444; background: rgba(239, 68, 68, 0.07); }
+.evo-4gate-tile.is-warn { border-left: 3px solid #f59e0b; background: rgba(245, 158, 11, 0.07); }
+
+.evo-config-gate-banner {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.12);
+  margin: 10px 0;
+}
+
+/* Upgrade #4: Offline SVG Trend Chart */
+.evo-trend-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.22));
+  background: var(--panel-2, rgba(15, 23, 42, 0.4));
+}
+
+.evo-trend-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+/* Upgrade #5: Compose Builder & Tacit Memory Manager */
+.evo-w3-textarea {
+  width: 100%;
+  min-height: 92px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.3));
+  background: var(--panel, rgba(2, 6, 23, 0.65));
+  color: var(--text-1, #e2e8f0);
+}
+
+[data-theme="light"] .evo-w3-textarea {
+  background: #ffffff;
+  color: #0f172a;
+}
+
+.evo-compose-builder-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin: 6px 0;
+}
+
+.evo-tacit-row {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(148, 163, 184, 0.22));
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.evo-tacit-row.is-stale {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.06);
+}

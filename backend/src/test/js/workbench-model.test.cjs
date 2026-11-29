@@ -886,3 +886,121 @@ test('Moonshot #5 EvoMcpScipHub normalizes MCP setup, builds client tabs, encode
   ]);
   assert.equal(grouped.length, 3);
 });
+
+test('Wave 3 model.js reason catalog covers 2-sided SpEL PB and range bounds', () => {
+  const unsupported = model.humanReason('UNSUPPORTED_PREDICATE');
+  const rangeExceeded = model.humanReason('SPEL_NUMERIC_RANGE_EXCEEDED');
+  assert.match(unsupported.explanation, /2-sided linear integer SpEL/i);
+  assert.match(rangeExceeded.title, /SpEL numeric range exceeded/i);
+  assert.match(rangeExceeded.explanation, /30-bit unsigned/i);
+});
+
+test('Wave 3 scientific workbench pure helpers compute exposure, proxy traps, cascade, 4-gate, SVG trend, compose AST, and tacit quarantine correctly', () => {
+  const Wave3 = require('../../main/resources/web/wave3-workbench.js');
+
+  // 1. Projected #SAT Spring exposure formatting
+  const mayExp = Wave3.formatExposureLabel({
+    truth: 'MAY',
+    mayExposureRatio: 0.3333,
+    trueWorldCount: 2,
+    validWorldCount: 6,
+    spelPbLowered: true
+  });
+  assert.equal(mayExp.truth, 'MAY');
+  assert.equal(mayExp.tone, 'warn');
+  assert.equal(mayExp.spelPbLowered, true);
+  assert.match(mayExp.label, /^MAY 33\.3% — 2\/6 valid worlds$/);
+  assert.equal(Wave3.formatExposureLabel({ truth: 'MUST', validWorldCount: 4 }).tone, 'good');
+  assert.equal(Wave3.formatExposureLabel({ truth: 'NEVER', validWorldCount: 4 }).tone, 'bad');
+  assert.equal(Wave3.formatExposureLabel({ truth: 'UNKNOWN' }).tone, 'neutral');
+
+  // 2. Proxy trap summary
+  const proxySummary = Wave3.summarizeProxyTraps({
+    proxyModeTruth: 'MUST_JDK_PROXY',
+    findings: [
+      { ruleId: 'RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP' },
+      { ruleId: 'RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP' },
+      { ruleId: 'RULE_ASYNC_SELF_INVOCATION_BYPASS' }
+    ]
+  });
+  assert.equal(proxySummary.proxyModeTruth, 'MUST_JDK_PROXY');
+  assert.equal(proxySummary.totalFindings, 3);
+  assert.equal(proxySummary.ruleCounts.RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP, 2);
+  assert.equal(proxySummary.ruleCounts.RULE_ASYNC_SELF_INVOCATION_BYPASS, 1);
+
+  // 3. Fail-close transitive cascade & retry storm summary
+  const cascade = Wave3.summarizeCascadeReport({
+    maxObservedHops: 3,
+    cascadeChains: [
+      { chainVerdict: 'FAIL_CLOSE', cumulativeRetryMultiplier: 9, serviceChain: ['gateway', 'orders', 'billing', 'ledger'] }
+    ],
+    retryStormChains: [{ cumulativeRetryMultiplier: 9 }],
+    singleHopReport: {
+      pairs: [{ inboundService: 'edge', outboundService: 'cache', aggregateVerdict: 'FAIL_OPEN' }]
+    }
+  });
+  assert.equal(cascade.maxObservedHops, 3);
+  assert.equal(cascade.maxMultiplier, 9);
+  assert.equal(cascade.retryStormCount, 1);
+  assert.ok(cascade.failCloseServices.includes('gateway'));
+  assert.ok(cascade.failOpenServices.includes('cache'));
+
+  // 4. Repair Studio 4-gate + OpenRewrite provenance summary
+  const gates = Wave3.buildFourGateSummary({
+    provenance: { openRewriteVersion: '8.87.7', openRewriteLstVerified: true },
+    fourGateEvaluation: {
+      compileAndTests: { status: 'PASS', testsRun: 12, testsFailed: 0 },
+      springPreservation: { status: 'PASS', detail: 'PRESERVED' },
+      astPurity: { status: 'PASS', openRewriteLstVerified: true },
+      qmoodGuard: { status: 'PASS', understandabilityDeltaPercent: 1.25 }
+    }
+  });
+  assert.equal(gates.length, 4);
+  assert.equal(gates[0].status, 'PASS');
+  assert.match(gates[0].detail, /12 tests · 0 failed/);
+  assert.match(gates[2].detail, /OpenRewrite LST .*8\.87\.7/);
+  assert.match(gates[3].detail, /\+1\.25%/);
+
+  // 5. Repo-grouped snapshots & offline pure-SVG trend geometry
+  const jobs = [
+    { id: 'j1', setup: 's1', revision: 1, submittedAt: '2026-11-28T10:00:00Z', result: { graph: 'sha256:' + '1'.repeat(64), score: 72.5, gapCount: 14, tangleCount: 2 } },
+    { id: 'j2', setup: 's1', revision: 2, submittedAt: '2026-11-29T10:00:00Z', result: { graph: 'sha256:' + '2'.repeat(64), score: 84.0, gapCount: 6, tangleCount: 1 } }
+  ];
+  const groups = Wave3.buildSnapshotGroups(jobs, [{ id: 's1', repository: 'github.com/acme/shop' }]);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].repository, 'github.com/acme/shop');
+  assert.equal(groups[0].items.length, 2);
+  assert.equal(groups[0].items[0].jobId, 'j2');
+
+  const points = Wave3.extractTrendPoints(jobs);
+  assert.equal(points.length, 2);
+  const geom = Wave3.computeTrendGeometry(points, 560, 160);
+  assert.equal(geom.scoreCoords.length, 2);
+  assert.equal(geom.gapCoords.length, 2);
+  assert.match(geom.scorePolyline, /,/);
+
+  // 6. GraphComposeQuery builder clamping & TacitMemoryStore quarantine badge
+  const composePayload = Wave3.buildComposeQueryPayload({
+    nodeKind: 'TYPE',
+    namePattern: '*Service*',
+    targetKind: 'TYPE',
+    edgeKind: 'java.calls',
+    minHops: 0,
+    maxHops: 9,
+    limit: 200
+  });
+  assert.equal(composePayload.matchNodes.length, 2);
+  assert.equal(composePayload.matchEdges[0].minHops, 1);
+  assert.equal(composePayload.matchEdges[0].maxHops, 4);
+  assert.equal(composePayload.limit, 50);
+
+  const badge = Wave3.formatTacitQuarantineBadge({
+    confidence: 0.65,
+    sourceKind: 'PASSIVE_GIT_ADR',
+    staleEvidence: true
+  });
+  assert.match(badge.label, /ADVISORY_TACIT — UNVERIFIED/);
+  assert.match(badge.label, /c=0\.65/);
+  assert.match(badge.label, /STALE_DECAY/);
+  assert.equal(badge.tone, 'warn');
+});

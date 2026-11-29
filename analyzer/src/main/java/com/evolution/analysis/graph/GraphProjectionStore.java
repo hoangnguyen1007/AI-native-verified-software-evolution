@@ -39,8 +39,9 @@ public interface GraphProjectionStore {
                 }
                 List<Object> orderedValues = map.valuesForKinds(kinds);
                 if (orderedValues.isEmpty()) return List.of();
-                return () -> orderedValues.stream()
-                        .map(decode)
+                @SuppressWarnings("unchecked")
+                List<T> typedValues = (List<T>) (List<?>) orderedValues;
+                return () -> typedValues.stream()
                         .filter(v -> kinds.contains(kindExtractor.apply(v)))
                         .iterator();
             }

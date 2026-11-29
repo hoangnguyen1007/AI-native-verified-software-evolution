@@ -2585,6 +2585,177 @@ paths:
       responses:
         '200': {$ref: '#/components/responses/Success'}
         default: {$ref: '#/components/responses/Error'}
+  /api/v1/projects/{project}/runtime-drift:
+    parameters:
+      - {name: project, in: path, required: true, schema: {type: string, maxLength: 256}}
+    post:
+      operationId: projectRuntimeDriftDiff
+      description: Passively diff static architecture for a project or graph digest against exported runtime telemetry (OTel JSON, Actuator JSON, Prometheus text, or Ripple CSV) inside quarantined RUNTIME_OBSERVED overlay.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [payload]
+              properties:
+                payload: {description: 'Raw telemetry text or inline JSON payload.'}
+                format: {type: string, enum: [OTEL_SERVICE_MAP_JSON, ACTUATOR_JSON, PROMETHEUS_TEXT, RIPPLE_CSV]}
+                sourcePath: {type: string, maxLength: 1024}
+                limit: {type: integer, minimum: 1, maximum: 2000}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/graphs/{graph}/runtime-drift:
+    parameters:
+      - {$ref: '#/components/parameters/Graph'}
+    post:
+      operationId: graphRuntimeDriftDiff
+      description: Passively diff a published canonical KnowledgeGraph against exported runtime telemetry (OTel JSON, Actuator JSON, Prometheus text, or Ripple CSV) inside quarantined RUNTIME_OBSERVED overlay (canonicalLeakage=0).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [payload]
+              properties:
+                payload: {description: 'Raw telemetry text or inline JSON payload.'}
+                format: {type: string, enum: [OTEL_SERVICE_MAP_JSON, ACTUATOR_JSON, PROMETHEUS_TEXT, RIPPLE_CSV]}
+                sourcePath: {type: string, maxLength: 1024}
+                limit: {type: integer, minimum: 1, maximum: 2000}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/graphs/{graph}/tacit-memory:
+    parameters:
+      - {$ref: '#/components/parameters/Graph'}
+    get:
+      operationId: listTacitMemoryUnits
+      description: List quarantined procedural tacit memory units (advisory.tacit-memory:v1, ADVISORY_TACIT, canonicalLeakage=0) with SHA-256 span-pinned staleness reconciliation.
+      parameters:
+        - {name: entityId, in: query, required: false, schema: {type: string, maxLength: 512}}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: mutateTacitMemoryUnit
+      description: Ingest, sandbox-verify, or delete a quarantined tacit memory unit (rejects unverified LLM hypotheses; accepts PASSIVE_GIT_ADR or SANDBOX_DIFF_VERIFIED).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                action: {type: string, enum: [ingest, verify, delete]}
+                unitId: {type: string, maxLength: 128}
+                skgEntityId: {type: string, maxLength: 512}
+                trigger: {type: string, maxLength: 2048}
+                content: {type: string, maxLength: 8192}
+                sourceKind: {type: string, enum: [PASSIVE_GIT_ADR, SANDBOX_DIFF_VERIFIED]}
+                confidence: {type: number, minimum: 0, maximum: 1}
+                resolved: {type: boolean}
+                commitSha: {type: string, maxLength: 128}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        '201': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/graphs/{graph}/tacit-memory/{unitId}:
+    parameters:
+      - {$ref: '#/components/parameters/Graph'}
+      - {name: unitId, in: path, required: true, schema: {type: string, maxLength: 128}}
+    delete:
+      operationId: deleteTacitMemoryUnit
+      description: Delete a quarantined tacit memory unit by identity.
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/graphs/{graph}/queries/spring-truth-regions:
+    parameters:
+      - {$ref: '#/components/parameters/Graph'}
+    post:
+      operationId: querySpringTruthRegions
+      description: Inspect Spring MUST/MAY/NEVER/UNKNOWN conditional truth regions, exact Projected #SAT mayExposureRatio, minimal SAT witnesses, and 2-sided SpEL PB lowering metadata.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                context: {type: string}
+                truthFilter: {type: string, enum: [MUST, MAY, NEVER, UNKNOWN]}
+                limit: {type: integer, minimum: 1, maximum: 500}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/graphs/{graph}/queries/spring-proxy-traps:
+    parameters:
+      - {$ref: '#/components/parameters/Graph'}
+    post:
+      operationId: querySpringProxyTraps
+      description: Detect variability-aware Spring AOP/CGLIB/JDK proxy traps (self-invocation bypass, CGLIB private/final traps, JDK proxy concrete type traps) and ProxyModeTruth.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                context: {type: string}
+                ruleFilter: {type: string}
+                limit: {type: integer, minimum: 1, maximum: 500}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/graphs/{graph}/queries/fail-close-cascade:
+    parameters:
+      - {$ref: '#/components/parameters/Graph'}
+    post:
+      operationId: queryFailCloseCascade
+      description: Analyze transitive multi-hop Fail-Close vs Fail-Open RPC cascade chains and retry-amplification storms across services.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                seedService: {type: string}
+                maxHops: {type: integer, minimum: 1, maximum: 8}
+                retryMultipliers: {type: object}
+                limit: {type: integer, minimum: 1, maximum: 500}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/graphs/{graph}/queries/pre-edit-config-gate:
+    parameters:
+      - {$ref: '#/components/parameters/Graph'}
+    post:
+      operationId: queryPreEditConfigGate
+      description: Evaluate PreEditConfigGate to detect CONFIG_ONLY_RESOLUTION before modifying source code.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [taskPrompt]
+              properties:
+                context: {type: string}
+                taskPrompt: {type: string, maxLength: 4096}
+                citedPaths: {type: array, items: {type: string}}
+                targetEntityId: {type: string}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
 components:
   # The semantic adapter has its own version and does not add queryVersion.
   requestBodies:

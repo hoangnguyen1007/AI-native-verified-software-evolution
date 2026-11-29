@@ -1,6 +1,7 @@
 package com.evolution.backend.query.advisory;
 
 import com.evolution.analysis.contract.common.ContentDigest;
+import com.evolution.analysis.contract.semantic.TrustTier;
 import com.evolution.analysis.graph.GraphEvidence;
 import com.evolution.analysis.graph.GraphJson;
 import com.evolution.analysis.graph.KnowledgeGraph;
@@ -11,6 +12,8 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Passively reads static runtime service-dependency exports (Ripple {@code post.csv} {@code src,dst}
@@ -51,8 +54,15 @@ public final class RuntimeDriftOverlayExtractor {
 
     public enum InputFormat {
         RIPPLE_CSV,
-        OTEL_SERVICE_MAP_JSON
+        OTEL_SERVICE_MAP_JSON,
+        ACTUATOR_JSON,
+        PROMETHEUS_TEXT
     }
+
+    private static final Pattern PROM_METRIC_LINE = Pattern.compile(
+            "^([a-zA-Z_:][a-zA-Z0-9_:]*)\\{([^}]*)\\}\\s+([+-]?[0-9]+(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|NaN|[+-]?Inf)(?:\\s+[0-9]+)?\\s*$");
+    private static final Pattern PROM_LABEL = Pattern.compile(
+            "([a-zA-Z_][a-zA-Z0-9_]*)\\s*=\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
 
     public enum DriftClassification {
         /** {@code E_runtime \ E_static}: runtime call absent from static architecture graph. */
@@ -135,7 +145,12 @@ public final class RuntimeDriftOverlayExtractor {
             m.put("target", target);
             if (!sourceNodeId.isEmpty()) m.put("sourceNodeId", sourceNodeId);
             if (!targetNodeId.isEmpty()) m.put("targetNodeId", targetNodeId);
-            if (runtimeWeight.isPresent()) m.put("runtimeWeight", runtimeWeight.getAsDouble());
+            if (runtimeWeight.isPresent()) {
+                double w = runtimeWeight.getAsDouble();
+                m.put("runtimeWeight", Double.isFinite(w)
+                        ? java.math.BigDecimal.valueOf(w).stripTrailingZeros()
+                        : java.math.BigDecimal.ZERO);
+            }
             if (runtimeLine > 0) m.put("runtimeLine", runtimeLine);
             m.put("sourcePath", sourcePath);
             m.put("contentSha256", contentSha256);
@@ -163,11 +178,17 @@ public final class RuntimeDriftOverlayExtractor {
             m.put("concordantCount", concordantCount);
             m.put("shadowRuntimeCount", shadowRuntimeCount);
             m.put("unexercisedStaticCount", unexercisedStaticCount);
-            m.put("precision", precision);
-            m.put("recall", recall);
-            m.put("f1", f1);
-            m.put("jaccard", jaccard);
+            m.put("precision", canonicalDecimal(precision));
+            m.put("recall", canonicalDecimal(recall));
+            m.put("f1", canonicalDecimal(f1));
+            m.put("jaccard", canonicalDecimal(jaccard));
             return Collections.unmodifiableMap(m);
+        }
+
+        private static java.math.BigDecimal canonicalDecimal(double value) {
+            return Double.isFinite(value)
+                    ? java.math.BigDecimal.valueOf(value).setScale(4, java.math.RoundingMode.HALF_UP)
+                    : java.math.BigDecimal.ZERO;
         }
     }
 
@@ -212,6 +233,7 @@ public final class RuntimeDriftOverlayExtractor {
             var m = new LinkedHashMap<String, Object>();
             m.put("schema", schema);
             m.put("trust", trust);
+            m.put("canonicalTrustTier", TrustTier.ADVISORY_UNVERIFIED.name());
             m.put("derivation", derivation);
             m.put("quarantined", quarantined);
             m.put("canonicalLeakage", 0);
@@ -258,9 +280,61 @@ public final class RuntimeDriftOverlayExtractor {
         String sha256 = ContentDigest.sha256(bytes).value();
         String normPath = CapturedFileIndex.normalizePath(runtimeFile.getFileName().toString());
         InputFormat format = detectFormat(normPath, content);
-        return format == InputFormat.OTEL_SERVICE_MAP_JSON
-                ? extractFromJsonInternal(staticGraph, content, normPath, sha256)
-                : extractFromCsvInternal(staticGraph, content, normPath, sha256);
+        return extractByFormat(staticGraph, content, format, normPath, sha256);
+    }
+
+    /** Auto-detects or applies an explicit format hint (OTel JSON, Actuator JSON, Prometheus text, or Ripple CSV). */
+    public static DriftOverlaySnapshot extractAuto(
+            KnowledgeGraph staticGraph, String payload, String formatHint, String sourcePath) {
+        Objects.requireNonNull(staticGraph, "staticGraph");
+        String safe = payload == null ? "" : payload;
+        String sha256 = ContentDigest.sha256Utf8(safe).value();
+        InputFormat format = parseFormatHint(formatHint).orElseGet(() -> detectFormat(sourcePath, safe));
+        String normPath = (sourcePath == null || sourcePath.isBlank())
+                ? defaultSourcePath(format)
+                : CapturedFileIndex.normalizePath(sourcePath);
+        return extractByFormat(staticGraph, safe, format, normPath, sha256);
+    }
+
+    private static DriftOverlaySnapshot extractByFormat(
+            KnowledgeGraph staticGraph, String content, InputFormat format, String sourcePath, String sha256) {
+        return switch (format) {
+            case OTEL_SERVICE_MAP_JSON -> extractFromJsonInternal(staticGraph, content, sourcePath, sha256);
+            case ACTUATOR_JSON -> {
+                var parsed = parseActuatorJson(content);
+                yield diff(staticGraph, parsed.edges(), parsed.warnings(), InputFormat.ACTUATOR_JSON, sourcePath, sha256);
+            }
+            case PROMETHEUS_TEXT -> {
+                var parsed = parsePrometheusText(content);
+                yield diff(staticGraph, parsed.edges(), parsed.warnings(), InputFormat.PROMETHEUS_TEXT, sourcePath, sha256);
+            }
+            case RIPPLE_CSV -> extractFromCsvInternal(staticGraph, content, sourcePath, sha256);
+        };
+    }
+
+    private static Optional<InputFormat> parseFormatHint(String hint) {
+        if (hint == null || hint.isBlank()) return Optional.empty();
+        String norm = hint.trim().toUpperCase(Locale.ROOT).replace('-', '_');
+        return switch (norm) {
+            case "OTEL", "OTEL_JSON", "OTEL_SERVICE_MAP", "OTEL_SERVICE_MAP_JSON", "JAEGER", "TEMPO" ->
+                    Optional.of(InputFormat.OTEL_SERVICE_MAP_JSON);
+            case "ACTUATOR", "ACTUATOR_JSON", "HTTPTRACE", "HTTPEXCHANGES" ->
+                    Optional.of(InputFormat.ACTUATOR_JSON);
+            case "PROM", "PROMETHEUS", "PROMETHEUS_TEXT", "OPENMETRICS" ->
+                    Optional.of(InputFormat.PROMETHEUS_TEXT);
+            case "CSV", "RIPPLE", "RIPPLE_CSV" ->
+                    Optional.of(InputFormat.RIPPLE_CSV);
+            default -> Optional.empty();
+        };
+    }
+
+    private static String defaultSourcePath(InputFormat format) {
+        return switch (format) {
+            case OTEL_SERVICE_MAP_JSON -> "otel-service-map.json";
+            case ACTUATOR_JSON -> "actuator-httpexchanges.json";
+            case PROMETHEUS_TEXT -> "metrics.prom";
+            case RIPPLE_CSV -> "post.csv";
+        };
     }
 
     /** Extracts quarantined runtime drift from Ripple {@code post.csv} ({@code src,dst[,weight]}) content. */
@@ -306,14 +380,25 @@ public final class RuntimeDriftOverlayExtractor {
 
     private static InputFormat detectFormat(String fileName, String content) {
         String lower = fileName == null ? "" : fileName.toLowerCase(Locale.ROOT);
-        if (lower.endsWith(".json")) {
-            return InputFormat.OTEL_SERVICE_MAP_JSON;
+        String trimmed = stripBom(content == null ? "" : content).stripLeading();
+        if (lower.endsWith(".prom") || lower.endsWith(".openmetrics")) {
+            return InputFormat.PROMETHEUS_TEXT;
         }
         if (lower.endsWith(".csv") || lower.endsWith(".tsv")) {
             return InputFormat.RIPPLE_CSV;
         }
-        String trimmed = stripBom(content == null ? "" : content).stripLeading();
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            if (trimmed.contains("\"exchanges\"") || trimmed.contains("\"traces\"")
+                    || trimmed.contains("\"contexts\"") || lower.contains("actuator")) {
+                return InputFormat.ACTUATOR_JSON;
+            }
+            return InputFormat.OTEL_SERVICE_MAP_JSON;
+        }
+        if (trimmed.startsWith("# HELP") || trimmed.startsWith("# TYPE")
+                || PROM_METRIC_LINE.matcher(trimmed.split("\\R", 2)[0].trim()).matches()) {
+            return InputFormat.PROMETHEUS_TEXT;
+        }
+        if (lower.endsWith(".json")) {
             return InputFormat.OTEL_SERVICE_MAP_JSON;
         }
         return InputFormat.RIPPLE_CSV;
@@ -717,6 +802,125 @@ public final class RuntimeDriftOverlayExtractor {
             mergeRuntimeEdge(edges, new EdgePair(normSrc, normDst), weight, idx, rawSrc, rawDst);
         }
         return new ParsedRuntimeInput(edges, warnings);
+    }
+
+    /** Parses Spring Boot Actuator HTTP exchanges/traces or service bean/mapping payloads into runtime edges. */
+    private static ParsedRuntimeInput parseActuatorJson(String rawJson) {
+        var edges = new TreeMap<EdgePair, RuntimeEdge>();
+        var warnings = new ArrayList<String>();
+        if (rawJson == null || rawJson.isBlank()) {
+            return new ParsedRuntimeInput(edges, warnings);
+        }
+        Object parsed;
+        try {
+            parsed = GraphJson.read(stripBom(rawJson), JSON_LIMITS);
+        } catch (RuntimeException invalid) {
+            warnings.add("Invalid Actuator JSON: " + invalid.getMessage());
+            return new ParsedRuntimeInput(edges, warnings);
+        }
+        if (!(parsed instanceof Map<?, ?> map)) {
+            return parseOtelJson(rawJson);
+        }
+        var root = GraphJson.object(map);
+        String defaultSource = firstString(root, "service", "serviceName", "application", "app");
+        Object exchangesObj = root.get("exchanges") != null ? root.get("exchanges") : root.get("traces");
+        if (exchangesObj instanceof List<?> list) {
+            int line = 0;
+            for (Object item : list) {
+                line++;
+                if (!(item instanceof Map<?, ?> rowMap)) continue;
+                var row = GraphJson.object(rowMap);
+                String src = firstString(row, "source", "caller", "client", "service", "from");
+                String dst = firstString(row, "target", "destination", "targetService", "server");
+                if (row.get("request") instanceof Map<?, ?> reqRaw) {
+                    var req = GraphJson.object(reqRaw);
+                    if (src.isEmpty() && req.get("headers") instanceof Map<?, ?> hdrsRaw) {
+                        var hdrs = GraphJson.object(hdrsRaw);
+                        src = firstHeaderString(hdrs, "x-source-service", "x-caller-service", "user-agent");
+                    }
+                    if (dst.isEmpty()) {
+                        String uri = str(req.get("uri"));
+                        if (!uri.isEmpty()) dst = uri;
+                        if (dst.isEmpty() && req.get("headers") instanceof Map<?, ?> hdrsRaw) {
+                            dst = firstHeaderString(GraphJson.object(hdrsRaw), "host", "x-target-service");
+                        }
+                    }
+                }
+                if (src.isEmpty()) src = defaultSource;
+                String normSrc = normalizeServiceName(src);
+                String normDst = normalizeServiceName(dst);
+                if (normSrc.isEmpty() || normDst.isEmpty() || normSrc.equals(normDst)) continue;
+                mergeRuntimeEdge(edges, new EdgePair(normSrc, normDst), OptionalDouble.of(1.0), line, src, dst);
+            }
+            return new ParsedRuntimeInput(edges, warnings);
+        }
+        if (root.get("contexts") instanceof Map<?, ?>) {
+            // /actuator/beans shape: no inter-service trace edges unless edges/dependencies list exists
+            List<?> fallback = locateEdgeArray(parsed);
+            if (fallback != null) return parseOtelJson(rawJson);
+            warnings.add("Actuator contexts payload contains bean wiring but no runtime trace exchanges.");
+            return new ParsedRuntimeInput(edges, warnings);
+        }
+        return parseOtelJson(rawJson);
+    }
+
+    private static String firstHeaderString(Map<String, Object> headers, String... keys) {
+        for (var e : headers.entrySet()) {
+            for (String key : keys) {
+                if (!e.getKey().equalsIgnoreCase(key)) continue;
+                Object val = e.getValue();
+                if (val instanceof List<?> l && !l.isEmpty()) return String.valueOf(l.getFirst()).trim();
+                if (val instanceof String s && !s.isBlank()) return s.trim();
+            }
+        }
+        return "";
+    }
+
+    /** Parses Prometheus / OpenMetrics exposition lines into weighted service edges. */
+    private static ParsedRuntimeInput parsePrometheusText(String rawText) {
+        var edges = new TreeMap<EdgePair, RuntimeEdge>();
+        var warnings = new ArrayList<String>();
+        if (rawText == null || rawText.isBlank()) {
+            return new ParsedRuntimeInput(edges, warnings);
+        }
+        String[] lines = stripBom(rawText).replace("\r\n", "\n").split("\n");
+        for (int idx = 0; idx < lines.length; idx++) {
+            String line = lines[idx].trim();
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            Matcher m = PROM_METRIC_LINE.matcher(line);
+            if (!m.matches()) {
+                warnings.add("Prometheus line " + (idx + 1) + ": ignored unrecognized metric syntax");
+                continue;
+            }
+            var labels = new TreeMap<String, String>();
+            Matcher lm = PROM_LABEL.matcher(m.group(2));
+            while (lm.find()) {
+                labels.put(lm.group(1), lm.group(2).replace("\\\"", "\"").replace("\\\\", "\\"));
+            }
+            String rawSrc = firstLabelString(labels,
+                    "source_workload", "source_app", "source_service", "source", "src", "client", "service", "app");
+            String rawDst = firstLabelString(labels,
+                    "destination_workload", "destination_service", "destination_app", "destination",
+                    "target_service", "target", "dst", "server", "peer_service", "peer", "uri");
+            String normSrc = normalizeServiceName(rawSrc);
+            String normDst = normalizeServiceName(rawDst);
+            if (normSrc.isEmpty() || normDst.isEmpty() || normSrc.equals(normDst)) continue;
+            OptionalDouble weight = OptionalDouble.empty();
+            try {
+                double val = Double.parseDouble(m.group(3));
+                if (Double.isFinite(val) && val >= 0.0) weight = OptionalDouble.of(val);
+            } catch (NumberFormatException ignored) {}
+            mergeRuntimeEdge(edges, new EdgePair(normSrc, normDst), weight, idx + 1, rawSrc, rawDst);
+        }
+        return new ParsedRuntimeInput(edges, warnings);
+    }
+
+    private static String firstLabelString(Map<String, String> labels, String... keys) {
+        for (String key : keys) {
+            String v = labels.get(key);
+            if (v != null && !v.isBlank()) return v.trim();
+        }
+        return "";
     }
 
     private static List<?> locateEdgeArray(Object parsed) {

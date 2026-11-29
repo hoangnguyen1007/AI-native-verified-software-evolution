@@ -419,6 +419,19 @@ class WorkbenchApiMainTest {
             assertTrue(((Number) acqSummary.get("pomAttempts")).longValue() >= 0L);
             assertEquals("strict", acqSummary.get("projectionProfile"));
         }
+
+        // Persistent TacitMemoryStore wiring matches WorkbenchApiMain (${EVO_STATE_DIR}/tacit-memory.db)
+        Path tacitDb = storeDir.resolve("tacit-memory.db");
+        try (var tacitStore = new com.evolution.backend.query.advisory.TacitMemoryStore(tacitDb)) {
+            var unit = tacitStore.ingest("ent-1", "ADR-001 retry budget", "Prefer bounded 2-retry policy",
+                    List.of(), 0.65,
+                    com.evolution.backend.query.advisory.TacitMemoryStore.SourceKind.PASSIVE_GIT_ADR,
+                    "abc123");
+            assertEquals(1, tacitStore.count());
+            assertTrue(Files.isRegularFile(tacitDb));
+            assertTrue(tacitStore.delete(unit.unitId()));
+            assertEquals(0, tacitStore.count());
+        }
     }
 
     private static String submitHttp(com.evolution.backend.query.ArchitectureQueryApi api, String json) {

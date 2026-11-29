@@ -54,26 +54,15 @@
       document.head.append(asset);
     });
   }
-  async function updateWorkspaceTool() {
-    if (!state.capabilities) return;
-    const parsedHash = M.parseToolHash ? M.parseToolHash(location.hash) : { baseHash: location.hash, params: {} };
-    const selected = workspaceTools[parsedHash.baseHash], panel = $('workbench-tool'), content = $('workbench-tool-content');
-    $('workspace-tools').open = false;
-    $('repository-workspace').hidden = Boolean(selected);
-    panel.hidden = !selected;
-    if (!selected) {
-      if (state.openTool) $('repository-title').focus({ preventScroll: true });
-      state.openTool = null;
-      return;
-    }
-    const previous = state.openTool;
-    state.openTool = selected;
+  async function ensureWorkspaceToolNode(hashKey, { container = $('workbench-tool-content'), params = null } = {}) {
+    const selected = workspaceTools[hashKey];
+    if (!selected) return null;
     let tool = toolPanels.get(selected);
     if (!tool) {
       tool = el('section', 'embedded-tool ' + selected.className);
-      content.append(tool);
+      if (container) container.append(tool);
       toolPanels.set(selected, tool);
-      if (!state.capabilities[selected.capability]) {
+      if (!state.capabilities?.[selected.capability]) {
         tool.append(empty(selected.name + ' unavailable', 'This Workbench server has no data service for this view.'));
       } else {
         tool.append(empty('Opening ' + selected.name.toLowerCase() + '…', 'Loading the local view.'));
@@ -91,17 +80,37 @@
           window[selected.mount](tool);
         } catch (error) {
           tool.replaceChildren(empty('Could not open ' + selected.name.toLowerCase(), error.message),
-            btn('Retry', () => { toolPanels.delete(selected); tool.remove(); return updateWorkspaceTool(); }));
+            btn('Retry', () => { toolPanels.delete(selected); tool.remove(); return ensureWorkspaceToolNode(hashKey, { container, params }); }));
         }
       }
-    } else if (parsedHash.baseHash === '#compare' && parsedHash.params && Object.keys(parsedHash.params).length) {
+    } else if (container && tool.parentElement !== container) {
+      container.append(tool);
+    }
+    if (hashKey === '#compare' && params && Object.keys(params).length) {
       tool.EvoApplyCompareParams?.({
-        left: parsedHash.params.left || '',
-        right: parsedHash.params.right || '',
-        repo: parsedHash.params.repo || '',
-        autorun: parsedHash.params.autorun === '1' || parsedHash.params.autorun === 'true'
+        left: params.left || '',
+        right: params.right || '',
+        repo: params.repo || '',
+        autorun: params.autorun === '1' || params.autorun === 'true'
       });
     }
+    return tool;
+  }
+  async function updateWorkspaceTool() {
+    if (!state.capabilities) return;
+    const parsedHash = M.parseToolHash ? M.parseToolHash(location.hash) : { baseHash: location.hash, params: {} };
+    const selected = workspaceTools[parsedHash.baseHash], panel = $('workbench-tool'), content = $('workbench-tool-content');
+    $('workspace-tools').open = false;
+    $('repository-workspace').hidden = Boolean(selected);
+    panel.hidden = !selected;
+    if (!selected) {
+      if (state.openTool) $('repository-title').focus({ preventScroll: true });
+      state.openTool = null;
+      return;
+    }
+    const previous = state.openTool;
+    state.openTool = selected;
+    await ensureWorkspaceToolNode(parsedHash.baseHash, { container: content, params: parsedHash.params });
     for (const [key, item] of toolPanels) item.hidden = key !== state.openTool;
     if (selected !== previous && state.openTool === selected) {
       $('main').scrollTop = 0;
@@ -2140,13 +2149,14 @@
     document.querySelectorAll('[data-group-panel]').forEach(n => n.hidden = n !== panel);
     panel.hidden = false;
 
-    if (!state.context) { if (panel) { panel.setAttribute('aria-busy', 'false'); panel.replaceChildren(empty('Choose an analysis context', 'Select the module or repository context above. Results are scoped to that selection.')); } return; }
+    const contextFreeTab = ['evolution', 'bridges'].includes(tab);
+    if (!state.context && !contextFreeTab) { if (panel) { panel.setAttribute('aria-busy', 'false'); panel.replaceChildren(empty('Choose an analysis context', 'Select the module or repository context above. Results are scoped to that selection.')); } return; }
     state.view = new AbortController(); const signal = state.view.signal; if (panel) { panel.setAttribute('aria-busy', 'true'); panel.replaceChildren(empty('Loading…', 'Reading the captured analysis.')); }
     const tabName = $('view-' + tab)?.textContent ?? $('tab-' + tab)?.textContent ?? tab;
     $('view-status').textContent = 'Loading ' + tabName + '…';
     try {
       const reports = ['policy', 'metrics'].includes(tab) ? loadReports() : null;
-      if (tab !== 'overview') {
+      if (tab !== 'overview' && state.context) {
         await labelContext(state.context);
         void labelContextOptions();
       }
@@ -3324,7 +3334,9 @@
       const grid = el('div', 'overview-layout');
       if (useV2) {
         grid.append(architectureScoreV2Card(env, { detailed: false }));
-        node.append(grid);
+        const trendV2 = window.EvoWave3?.renderArchitectureTrendCard?.(state.jobs || []);
+        if (trendV2) node.append(grid, trendV2);
+        else node.append(grid);
         return node;
       }
       const next = append(el('section', 'workbench-next'),
@@ -3379,6 +3391,8 @@
       }
       health.append(healthActions);
       grid.append(health);
+      const trendLegacy = window.EvoWave3?.renderArchitectureTrendCard?.(state.jobs || []);
+      if (trendLegacy) node.append(trendLegacy);
       return node;
     },
     async coverage(env) {
@@ -3927,7 +3941,20 @@
         field('View', select),
         btn('Compare configurations (MUST / MAY) →', () => loadTab('configurations'), 'button subtle'));
       node.append(pills, toolbar);
-      const results = el('div'); node.append(results); let version = 0;
+      const wave3Host = el('div');
+      const results = el('div');
+      node.append(wave3Host, results);
+      let version = 0;
+      const loadWave3 = () => {
+        wave3Host.replaceChildren();
+        const queryCtx = ctxSelect ? ctxSelect.value : activeCtx;
+        return window.EvoWave3?.renderSpringEnhancements?.(
+          wave3Host,
+          { ...env, context: queryCtx },
+          api,
+          { onOpenSource: (p, ln) => openCapturedSourceModal(env, p, ln) }
+        );
+      };
       async function load() {
         syncPills();
         const current = ++version, category = select.value, target = el('div');
@@ -3950,8 +3977,8 @@
           if (!env.signal.aborted && current === version) results.replaceChildren(target);
         } catch (error) { if (!env.signal.aborted && current === version) results.replaceChildren(empty('Spring evidence unavailable', error.message), btn('Retry', load)); }
       }
-      if (ctxSelect) ctxSelect.addEventListener('change', () => { activeCtx = ctxSelect.value; safe(load); });
-      select.addEventListener('change', () => safe(load)); await load(); return node;
+      if (ctxSelect) ctxSelect.addEventListener('change', () => { activeCtx = ctxSelect.value; safe(load); safe(loadWave3); });
+      select.addEventListener('change', () => safe(load)); await Promise.all([load(), loadWave3()]); return node;
     },
     async configurations(env) {
       const node = card('Compare configurations', 'Compare dependencies within this captured analysis. Recorded configurations and modeled examples are distinct from a running application.');
@@ -4137,6 +4164,30 @@
         return window.EvoCommunityAdvisory.renderAdvisoryView(env, api);
       }
       return empty('Advisory links unavailable', 'The advisory overlay module could not be loaded.');
+    },
+    async evolution() {
+      const tool = await ensureWorkspaceToolNode('#compare', { container: $('panel-evolution') });
+      if (!tool) return empty('Evolution diff unavailable', 'The compare workspace tool is not registered.');
+      tool.hidden = false;
+      return { node: tool, status: 'Evolution Diff view ready.' };
+    },
+    async bridges() {
+      const tool = await ensureWorkspaceToolNode('#bridge-evidence', { container: $('panel-bridges') });
+      if (!tool) return empty('Cross-service bridges unavailable', 'The bridge workspace tool is not registered.');
+      tool.hidden = false;
+      return { node: tool, status: 'Cross-Service Bridges view ready.' };
+    },
+    compose(env) {
+      if (window.EvoWave3?.renderComposeBuilderView) {
+        return window.EvoWave3.renderComposeBuilderView(env, api, item => inspectEntity(item, env));
+      }
+      return empty('Compose query unavailable', 'The Wave 3 module could not be loaded.');
+    },
+    'tacit-memory'(env) {
+      if (window.EvoWave3?.renderTacitMemoryManagerView) {
+        return window.EvoWave3.renderTacitMemoryManagerView(env, api);
+      }
+      return empty('Tacit memory unavailable', 'The Wave 3 module could not be loaded.');
     },
     insights(env) {
       const root = el('div', 'insights-view');

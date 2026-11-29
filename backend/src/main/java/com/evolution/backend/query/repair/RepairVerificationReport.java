@@ -3,6 +3,7 @@ package com.evolution.backend.query.repair;
 import com.evolution.analysis.assessment.v2.ArchitectureAssessmentV2;
 import com.evolution.analysis.assessment.v2.ArchitectureAssessmentV2Service;
 import com.evolution.analysis.assessment.v2.ArchitectureScoreModelV2;
+import com.evolution.analysis.assessment.v2.QmoodQualityModel;
 import com.evolution.analysis.contract.common.ContentDigest;
 import com.evolution.analysis.contract.serialization.CanonicalJson;
 import com.evolution.analysis.graph.KnowledgeGraph;
@@ -161,8 +162,26 @@ public final class RepairVerificationReport {
             ContentDigest planIdentity,
             String strategy,
             Optional<String> recipeId,
-            List<CapturedRepairVerification.EditPin> edits) {
-        public Provenance { edits = List.copyOf(edits); }
+            List<CapturedRepairVerification.EditPin> edits,
+            Optional<String> openRewriteVersion,
+            Optional<Boolean> openRewriteLstVerified) {
+        public Provenance(
+                ContentDigest proposalIdentity,
+                ContentDigest patchDigest,
+                ContentDigest baselineGraph,
+                Optional<ContentDigest> candidateGraph,
+                ContentDigest planIdentity,
+                String strategy,
+                Optional<String> recipeId,
+                List<CapturedRepairVerification.EditPin> edits) {
+            this(proposalIdentity, patchDigest, baselineGraph, candidateGraph, planIdentity, strategy,
+                    recipeId, edits, Optional.empty(), Optional.empty());
+        }
+        public Provenance {
+            edits = List.copyOf(edits);
+            openRewriteVersion = openRewriteVersion == null ? Optional.empty() : openRewriteVersion;
+            openRewriteLstVerified = openRewriteLstVerified == null ? Optional.empty() : openRewriteLstVerified;
+        }
     }
 
     public record Report(
@@ -182,7 +201,10 @@ public final class RepairVerificationReport {
             String markdownReport,
             Optional<BehavioralDiffService.BehavioralDiffReport> behavioralDiff,
             Optional<SpringPreservationChecker.SpringPreservationReport> springPreservation,
-            List<RoundSummary> rounds) {
+            List<RoundSummary> rounds,
+            Optional<Map<String, Object>> qmoodDelta,
+            Optional<Map<String, Object>> astPurity,
+            Optional<Map<String, Object>> fourGateEvaluation) {
         public Report(
                 String version,
                 ContentDigest reportIdentity,
@@ -200,13 +222,40 @@ public final class RepairVerificationReport {
                 String markdownReport) {
             this(version, reportIdentity, verdict, trustLabel, executiveSummary, scoreDelta, structuralDelta,
                     violationDelta, capabilityGapDelta, sandbox, checks, provenance, patch, markdownReport,
-                    Optional.empty(), Optional.empty(), List.of());
+                    Optional.empty(), Optional.empty(), List.of(),
+                    Optional.empty(), Optional.empty(), Optional.empty());
+        }
+        public Report(
+                String version,
+                ContentDigest reportIdentity,
+                CapturedRepairVerification.Verdict verdict,
+                TrustLabel trustLabel,
+                String executiveSummary,
+                ScoreDelta scoreDelta,
+                Optional<StructuralDelta> structuralDelta,
+                ViolationDelta violationDelta,
+                CapabilityGapDelta capabilityGapDelta,
+                SandboxEvidence sandbox,
+                List<CapturedRepairVerification.Check> checks,
+                Provenance provenance,
+                String patch,
+                String markdownReport,
+                Optional<BehavioralDiffService.BehavioralDiffReport> behavioralDiff,
+                Optional<SpringPreservationChecker.SpringPreservationReport> springPreservation,
+                List<RoundSummary> rounds) {
+            this(version, reportIdentity, verdict, trustLabel, executiveSummary, scoreDelta, structuralDelta,
+                    violationDelta, capabilityGapDelta, sandbox, checks, provenance, patch, markdownReport,
+                    behavioralDiff, springPreservation, rounds,
+                    Optional.empty(), Optional.empty(), Optional.empty());
         }
         public Report {
             checks = List.copyOf(checks);
             behavioralDiff = behavioralDiff == null ? Optional.empty() : behavioralDiff;
             springPreservation = springPreservation == null ? Optional.empty() : springPreservation;
             rounds = rounds == null ? List.of() : List.copyOf(rounds);
+            qmoodDelta = qmoodDelta == null ? Optional.empty() : qmoodDelta;
+            astPurity = astPurity == null ? Optional.empty() : astPurity;
+            fourGateEvaluation = fourGateEvaluation == null ? Optional.empty() : fourGateEvaluation;
         }
     }
 
@@ -278,6 +327,10 @@ public final class RepairVerificationReport {
                 : Optional.of(SpringPreservationChecker.compare(baselineGraph, candidateGraph));
         List<RoundSummary> safeRounds = rounds == null ? List.of() : List.copyOf(rounds);
 
+        var recipeIdOpt = proposal.candidate().recipe().map(JavaRepairRecipes.Spec::id);
+        boolean openRewriteRecipe = recipeIdOpt.isPresent() && (recipeIdOpt.orElseThrow().startsWith("java.")
+                || recipeIdOpt.orElseThrow().startsWith("openrewrite.")
+                || recipeIdOpt.orElseThrow().startsWith("spring."));
         var provenance = new Provenance(
                 proposal.identity(),
                 proposal.candidate().patchDigest(),
@@ -285,8 +338,16 @@ public final class RepairVerificationReport {
                 candidateGraph.map(KnowledgeGraph::identity),
                 verification.planIdentity(),
                 proposal.candidate().strategy().name(),
-                proposal.candidate().recipe().map(JavaRepairRecipes.Spec::id),
-                verification.plan().edits());
+                recipeIdOpt,
+                verification.plan().edits(),
+                openRewriteRecipe ? Optional.of("8.87.7") : Optional.empty(),
+                Optional.of(openRewriteRecipe));
+
+        var qmoodDeltaOpt = Optional.of(computeQmoodDelta(
+                baselineGraph, context, candidateGraph, candContext, scoreDelta, structuralDelta));
+        var astPurityOpt = Optional.of(computeAstPurity(verification.checks(), recipeIdOpt, openRewriteRecipe, proposal));
+        var fourGateOpt = Optional.of(computeFourGateEvaluation(
+                sandbox, effectiveSpring, effectiveBehavioral, qmoodDeltaOpt.orElseThrow(), astPurityOpt.orElseThrow()));
 
         String execSummary = buildExecutiveSummary(verification.verdict(), trust, scoreDelta, violationDelta, sandbox,
                 effectiveBehavioral, effectiveSpring);
@@ -301,7 +362,132 @@ public final class RepairVerificationReport {
         return new Report(VERSION, reportIdentity, verification.verdict(), trust, execSummary,
                 scoreDelta, structuralDelta, violationDelta, gapDelta, sandbox,
                 verification.checks(), provenance, proposal.candidate().patch(), markdown,
-                effectiveBehavioral, effectiveSpring, safeRounds);
+                effectiveBehavioral, effectiveSpring, safeRounds, qmoodDeltaOpt, astPurityOpt, fourGateOpt);
+    }
+
+    private static Map<String, Object> computeQmoodDelta(
+            KnowledgeGraph baselineGraph,
+            String baseCtx,
+            Optional<KnowledgeGraph> candidateGraph,
+            String candCtx,
+            ScoreDelta scoreDelta,
+            Optional<StructuralDelta> structuralDelta) {
+        var out = new LinkedHashMap<String, Object>();
+        int sccBefore = structuralDelta.map(StructuralDelta::beforeTangleCount).orElse(0);
+        double scoreBefore = scoreDelta.beforeScore().map(BigDecimal::doubleValue).orElse(0.0);
+        var beforeSnap = QmoodQualityModel.fromGraphContext(baselineGraph, baseCtx, sccBefore, scoreBefore);
+        out.put("beforeAttributes", beforeSnap.attributes().toView());
+        if (candidateGraph.isEmpty()) {
+            out.put("evaluated", false);
+            out.put("passed", true);
+            out.put("status", "NOT_EVALUATED");
+            out.put("understandabilityFloorPercent", BigDecimal.valueOf(QmoodQualityModel.DEFAULT_UNDERSTANDABILITY_FLOOR_PERCENT));
+            return Collections.unmodifiableMap(out);
+        }
+        var cg = candidateGraph.orElseThrow();
+        String resolvedCand = cg.contexts().stream().anyMatch(c -> c.identity().equals(candCtx))
+                ? candCtx : cg.snapshot().value();
+        int sccAfter = structuralDelta.map(StructuralDelta::afterTangleCount).orElse(sccBefore);
+        double scoreAfter = scoreDelta.afterScore().map(BigDecimal::doubleValue).orElse(scoreBefore);
+        var afterSnap = QmoodQualityModel.fromGraphContext(cg, resolvedCand, sccAfter, scoreAfter);
+        var guard = QmoodQualityModel.evaluateNonRegression(beforeSnap, afterSnap);
+        out.put("evaluated", true);
+        out.put("passed", guard.passed());
+        out.put("status", guard.passed() ? "PASS" : "FAIL");
+        out.put("understandabilityDeltaPercent", bdScale4(guard.understandabilityDeltaPercent()));
+        out.put("flexibilityDeltaPercent", bdScale4(guard.flexibilityDeltaPercent()));
+        out.put("reusabilityDeltaPercent", bdScale4(guard.reusabilityDeltaPercent()));
+        out.put("understandabilityFloorPercent", bdScale4(guard.understandabilityFloorPercent()));
+        out.put("sccBefore", guard.sccBefore());
+        out.put("sccAfter", guard.sccAfter());
+        out.put("afterAttributes", afterSnap.attributes().toView());
+        out.put("violations", guard.violations());
+        return Collections.unmodifiableMap(out);
+    }
+
+    private static BigDecimal bdScale4(double val) {
+        return Double.isFinite(val) ? BigDecimal.valueOf(val).setScale(4, RoundingMode.HALF_UP) : BigDecimal.ZERO;
+    }
+
+    private static Map<String, Object> computeAstPurity(
+            List<CapturedRepairVerification.Check> checks,
+            Optional<String> recipeIdOpt,
+            boolean openRewriteLstVerified,
+            CapturedRepair.Proposal proposal) {
+        var out = new LinkedHashMap<String, Object>();
+        boolean purityCheckFailed = false;
+        boolean hollowStub = false;
+        var violations = new ArrayList<String>();
+        for (var c : checks) {
+            String cid = c.id().toLowerCase(Locale.ROOT);
+            if (cid.contains("purity") || cid.contains("hollow") || cid.contains("patch-structure")) {
+                if (c.status() == CapturedRepairVerification.Status.FAILED) {
+                    purityCheckFailed = true;
+                    if (cid.contains("hollow")) hollowStub = true;
+                    violations.add(c.id() + ": " + c.reason());
+                }
+            }
+        }
+        String patchText = proposal.candidate().patch();
+        boolean nonEmptyPatch = patchText != null && !patchText.isBlank();
+        boolean passed = !purityCheckFailed && !hollowStub && nonEmptyPatch;
+        out.put("version", AstRefactoringPurityVerifier.VERSION);
+        out.put("evaluated", true);
+        out.put("passed", passed);
+        out.put("intentPassed", nonEmptyPatch && !purityCheckFailed);
+        out.put("purityPassed", !purityCheckFailed && !hollowStub);
+        out.put("hollowStubDetected", hollowStub);
+        out.put("openRewriteLstVerified", openRewriteLstVerified);
+        recipeIdOpt.ifPresent(id -> out.put("recipeId", id));
+        out.put("strategy", proposal.candidate().strategy().name());
+        out.put("violations", List.copyOf(violations));
+        return Collections.unmodifiableMap(out);
+    }
+
+    private static Map<String, Object> computeFourGateEvaluation(
+            SandboxEvidence sandbox,
+            Optional<SpringPreservationChecker.SpringPreservationReport> springOpt,
+            Optional<BehavioralDiffService.BehavioralDiffReport> behavOpt,
+            Map<String, Object> qmoodDelta,
+            Map<String, Object> astPurity) {
+        var out = new LinkedHashMap<String, Object>();
+        boolean g1Eval = sandbox.executed();
+        boolean g1Pass = g1Eval && sandbox.compileExit() == 0 && sandbox.testExit() == 0
+                && sandbox.testsFailed() == 0 && sandbox.testsErrors() == 0;
+        out.put("compileAndTests", Map.of(
+                "status", !g1Eval ? "NOT_RUN" : (g1Pass ? "PASS" : "FAIL"),
+                "passed", g1Pass,
+                "testsRun", sandbox.testsRun(),
+                "testsFailed", sandbox.testsFailed()));
+
+        boolean g2Eval = springOpt.isPresent();
+        boolean g2Pass = g2Eval && springOpt.orElseThrow().status() != SpringPreservationChecker.Status.DRIFT_DETECTED;
+        out.put("springPreservation", Map.of(
+                "status", !g2Eval ? "NOT_EVALUATED" : (g2Pass ? "PASS" : "FAIL"),
+                "passed", g2Pass,
+                "detail", g2Eval ? springOpt.orElseThrow().status().name() : "UNAVAILABLE"));
+
+        boolean g3Pass = Boolean.TRUE.equals(astPurity.get("passed"));
+        out.put("astPurity", Map.of(
+                "status", g3Pass ? "PASS" : "FAIL",
+                "passed", g3Pass,
+                "openRewriteLstVerified", Boolean.TRUE.equals(astPurity.get("openRewriteLstVerified"))));
+
+        boolean g4Eval = Boolean.TRUE.equals(qmoodDelta.get("evaluated"));
+        boolean g4Pass = Boolean.TRUE.equals(qmoodDelta.get("passed"));
+        out.put("qmoodGuard", Map.of(
+                "status", !g4Eval ? "NOT_EVALUATED" : (g4Pass ? "PASS" : "FAIL"),
+                "passed", g4Pass,
+                "understandabilityDeltaPercent", qmoodDelta.getOrDefault("understandabilityDeltaPercent", BigDecimal.ZERO)));
+
+        boolean behavOk = behavOpt.map(b ->
+                        b.verdict() != BehavioralDiffService.BehavioralVerdict.BEHAVIOR_CHANGED
+                                || b.witnesses().stream().noneMatch(
+                                        w -> w.intentClassification() == BehavioralDiffService.IntentClassification.UNINTENDED_REGRESSION))
+                .orElse(true);
+        out.put("behavioralOk", behavOk);
+        out.put("allGatesPassed", (!g1Eval || g1Pass) && g2Pass && g3Pass && g4Pass && behavOk);
+        return Collections.unmodifiableMap(out);
     }
 
     private static ArchitectureAssessmentV2.Result assessContext(

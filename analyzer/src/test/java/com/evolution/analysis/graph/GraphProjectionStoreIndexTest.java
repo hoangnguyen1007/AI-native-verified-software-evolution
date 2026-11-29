@@ -64,6 +64,14 @@ class GraphProjectionStoreIndexTest {
         // Clear resets all buckets cleanly.
         nodes.clear();
         assertEquals(List.of(), keysForKinds(store, Set.of("TYPE", "METHOD", "ANNOTATION")));
+
+        // Verify valuesByKind never invokes decode() when Node objects are already stored in memory()
+        nodes.put("node-a", nA);
+        var codecTypes = new ArrayList<String>();
+        for (KnowledgeGraph.Node n : store.valuesByKind("nodes", Set.of("TYPE"), GraphSnapshotCodec::node, KnowledgeGraph.Node::kind)) {
+            codecTypes.add(n.identity());
+        }
+        assertEquals(List.of(nA.identity()), codecTypes);
     }
 
     @Test

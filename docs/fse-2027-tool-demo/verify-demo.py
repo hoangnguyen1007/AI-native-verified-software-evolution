@@ -92,11 +92,11 @@ def verify_live_workbench(base_url: str) -> dict:
 
     _, tools_doc, _ = mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, origin=base, session_id=sid)
     tools = tools_doc["result"]["tools"]
-    assert len(tools) == 23, f"Expected 23 MCP tools, got {len(tools)}"
+    assert len(tools) == 28, f"Expected 28 MCP tools, got {len(tools)}"
 
     _, res_doc, _ = mcp_post(mcp_url, {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}}, origin=base, session_id=sid)
     resources = res_doc["result"]["resources"]
-    assert len(resources) == 7, f"Expected 7 MCP resources, got {len(resources)}"
+    assert len(resources) == 8, f"Expected 8 MCP resources, got {len(resources)}"
 
     _, schema_doc, _ = mcp_post(
         mcp_url,

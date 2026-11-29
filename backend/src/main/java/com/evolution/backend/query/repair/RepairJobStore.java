@@ -696,6 +696,21 @@ public final class RepairJobStore implements AutoCloseable {
         if (json == null || json.isBlank()) return Optional.empty();
         try {
             Object parsed = GraphJson.read(json, REPORT_LIMITS);
+            if (parsed instanceof Map<?, ?> rawMap) {
+                var mutable = new LinkedHashMap<String, Object>();
+                rawMap.forEach((k, v) -> mutable.put(String.valueOf(k), v));
+                mutable.putIfAbsent("qmoodDelta", null);
+                mutable.putIfAbsent("astPurity", null);
+                mutable.putIfAbsent("fourGateEvaluation", null);
+                if (mutable.get("provenance") instanceof Map<?, ?> provRaw) {
+                    var provMut = new LinkedHashMap<String, Object>();
+                    provRaw.forEach((k, v) -> provMut.put(String.valueOf(k), v));
+                    provMut.putIfAbsent("openRewriteVersion", null);
+                    provMut.putIfAbsent("openRewriteLstVerified", null);
+                    mutable.put("provenance", provMut);
+                }
+                parsed = mutable;
+            }
             return Optional.of(CanonicalRecordReader.read(parsed, RepairVerificationReport.Report.class));
         } catch (RuntimeException ignored) {
             return Optional.empty();
@@ -844,7 +859,8 @@ public final class RepairJobStore implements AutoCloseable {
                 safeViolations, r.capabilityGapDelta(), safeSandbox,
                 safeChecks, r.provenance(),
                 redact(r.patch()), redact(r.markdownReport()),
-                safeBehav, safeSpring, redactRounds(r.rounds()));
+                safeBehav, safeSpring, redactRounds(r.rounds()),
+                r.qmoodDelta(), r.astPurity(), r.fourGateEvaluation());
     }
 
     private static List<RepairVerificationReport.FindingItem> redactFindings(
@@ -917,7 +933,8 @@ public final class RepairJobStore implements AutoCloseable {
         var prov = report.provenance();
         var cappedProv = new RepairVerificationReport.Provenance(
                 prov.proposalIdentity(), prov.patchDigest(), prov.baselineGraph(), prov.candidateGraph(),
-                prov.planIdentity(), prov.strategy(), prov.recipeId(), capList(prov.edits(), 200));
+                prov.planIdentity(), prov.strategy(), prov.recipeId(), capList(prov.edits(), 200),
+                prov.openRewriteVersion(), prov.openRewriteLstVerified());
         var pass3 = withBoundedFields(report,
                 "[omitted: exceeded 2 MiB persisted report cap]",
                 truncateStr(report.executiveSummary(), 4096),
@@ -934,7 +951,8 @@ public final class RepairJobStore implements AutoCloseable {
                 List.of(), List.of(), List.of(), vd.unknownBefore(), vd.unknownAfter());
         var minimalProv = new RepairVerificationReport.Provenance(
                 prov.proposalIdentity(), prov.patchDigest(), prov.baselineGraph(), prov.candidateGraph(),
-                prov.planIdentity(), prov.strategy(), prov.recipeId(), List.of());
+                prov.planIdentity(), prov.strategy(), prov.recipeId(), List.of(),
+                prov.openRewriteVersion(), prov.openRewriteLstVerified());
         var minimalGaps = new RepairVerificationReport.CapabilityGapDelta(
                 report.capabilityGapDelta().beforeCount(), report.capabilityGapDelta().afterCount(),
                 report.capabilityGapDelta().delta(), Map.of(), Map.of());
@@ -957,7 +975,8 @@ public final class RepairJobStore implements AutoCloseable {
                 "", truncateStr(report.executiveSummary(), 2048),
                 capBehavioral(report.behavioralDiff(), 0, 0),
                 capSpring(report.springPreservation(), 0),
-                List.of());
+                List.of(),
+                report.qmoodDelta(), report.astPurity(), report.fourGateEvaluation());
         json = CanonicalJson.write(pass4);
         if (json.getBytes(StandardCharsets.UTF_8).length > MAX_REPORT_JSON_BYTES) {
             throw new IllegalStateException("Persisted repair report exceeded 2 MiB budget even after compaction");
@@ -979,7 +998,8 @@ public final class RepairJobStore implements AutoCloseable {
         return new RepairVerificationReport.Report(
                 base.version(), base.reportIdentity(), base.verdict(), base.trustLabel(),
                 base.executiveSummary(), base.scoreDelta(), base.structuralDelta(),
-                vd, base.capabilityGapDelta(), sandbox, checks, prov, patch, markdown, behav, spring, rounds);
+                vd, base.capabilityGapDelta(), sandbox, checks, prov, patch, markdown, behav, spring, rounds,
+                base.qmoodDelta(), base.astPurity(), base.fourGateEvaluation());
     }
 
     private static RepairVerificationReport.SandboxEvidence capSandbox(

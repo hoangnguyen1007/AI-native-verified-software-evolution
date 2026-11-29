@@ -2,7 +2,7 @@
 
 Connect AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Codex**, **Windsurf**, or any generic MCP client) directly to the **Online Evo Architecture Workbench** over **Streamable HTTP (`POST /mcp`)**.
 
-Evo's MCP server is strictly **read-only**, exposes **21 architecture intelligence tools** and **6 `evo://` resources**, enforces `Host`/`Origin` DNS-rebinding guards, scopes authentication via SHA-256-hashed Personal Access Tokens (PATs), and applies **Shannon-entropy secret redaction** before returning any captured source or search snippet.
+Evo's MCP server is strictly **read-only**, exposes **28 architecture intelligence tools** and **8 `evo://` resources**, enforces `Host`/`Origin` DNS-rebinding guards, scopes authentication via SHA-256-hashed Personal Access Tokens (PATs), and applies **Shannon-entropy secret redaction** before returning any captured source or search snippet.
 
 ---
 
@@ -142,7 +142,7 @@ SESSION_ID=$(curl -si -X POST http://127.0.0.1:8080/mcp \
     }
   }' | awk -F': ' 'tolower($1)=="mcp-session-id"{gsub(/\r/,"",$2); print $2}')
 
-# 2. List all 21 registered read-only tools
+# 2. List all 28 registered read-only tools
 curl -fsS -X POST http://127.0.0.1:8080/mcp \
   -H 'Content-Type: application/json' \
   -H 'Accept: application/json' \
@@ -172,9 +172,9 @@ curl -fsS -X DELETE http://127.0.0.1:8080/mcp \
 
 ---
 
-## 3. Registered Read-Only MCP Tools (`21` Tools)
+## 3. Registered Read-Only MCP Tools (`28` Tools)
 
-All 21 tools are registered canonically in [McpToolDispatcher.java](../backend/src/main/java/com/evolution/backend/query/mcp/McpToolDispatcher.java). When a default graph is auto-bound in the MCP session, `graph` and `context` arguments are optional.
+All 28 tools are registered canonically in [McpToolDispatcher.java](../backend/src/main/java/com/evolution/backend/query/mcp/McpToolDispatcher.java). When a default graph is auto-bound in the MCP session, `graph` and `context` arguments are optional.
 
 | # | Tool Name | Purpose |
 |---|---|---|
@@ -199,10 +199,17 @@ All 21 tools are registered canonically in [McpToolDispatcher.java](../backend/s
 | 19 | `connections` | Inspect cross-service HTTP, gRPC, and async event bridge relationships in the selected snapshot or context. |
 | 20 | `vertical_trace` | Trace full-stack execution and data flow across 8 architectural layers (Frontend, API Route, Spring Controller, Spring DI, Service, JPA Entity, plus quarantined `ADVISORY_UNVERIFIED` SQL Table and Terraform Resource overlays). |
 | 21 | `trace_slice` | Compute a lazy, pre-redacted intra-method CFG/DFG/CDG program slice for a captured Java file at a 1-based line number (`SOURCE_SYNTAX`, zero secret leakage). |
+| 22 | `symbol_ego_graph` | Extract a deterministic k=1 flattened Symbol Ego-Graph (`<= 2,500` tokens) or k>=2 signature-compressed ego-graph. |
+| 23 | `graph_compose_query` | Execute a typed JSON-AST compositional multi-hop graph query (`1..4` hops, limit `<= 50`, pointer-indexed). |
+| 24 | `spring_truth_regions` | Inspect Spring `MUST`/`MAY`/`NEVER`/`UNKNOWN` conditional truth regions, exact Projected `#SAT` `mayExposureRatio`, minimal SAT witnesses, and 2-sided SpEL PB lowering metadata. |
+| 25 | `spring_proxy_traps` | Detect variability-aware Spring AOP/CGLIB/JDK proxy traps with `ProxyModeTruth`. |
+| 26 | `fail_close_cascade` | Analyze transitive multi-hop Fail-Close vs Fail-Open RPC cascade chains and retry-amplification storms. |
+| 27 | `pre_edit_config_gate` | Check whether a task resolves purely via existing config properties, profiles, or feature flags (`CONFIG_ONLY_RESOLUTION`) before editing source code. |
+| 28 | `runtime_drift_diff` | Passively diff static architecture against OTel JSON, Actuator JSON, Prometheus text, or Ripple CSV in quarantined `RUNTIME_OBSERVED` overlay. |
 
 ---
 
-## 4. Registered `evo://` MCP Resources (`6` Resources)
+## 4. Registered `evo://` MCP Resources (`8` Resources)
 
 | URI | Name | MIME Type | Description |
 |---|---|---|---|
@@ -211,7 +218,9 @@ All 21 tools are registered canonically in [McpToolDispatcher.java](../backend/s
 | `evo://gaps` | Capability Gaps | `application/json` | Active capability gaps and evidence obligations for the default graph. |
 | `evo://hotspots` | Architecture Hotspots | `application/json` | Top blast-radius and complexity hotspots plus misplaced types. |
 | `evo://cycles` | Dependency Cycles & Tangles | `application/json` | Tarjan SCC dependency cycles and minimal cycle-breaking edge candidates. |
-| `evo://spring-summary` | Spring Wiring Summary | `application/json` | Spring bean candidates, producers, endpoints, and conditional realizations. |
+| `evo://spring-summary` | Spring Wiring Summary | `application/json` | Spring bean candidates, producers, endpoints, realizations, Projected `#SAT` truth regions, and proxy traps. |
+| `evo://schema` | Live Graph Schema View | `application/json` | Pointer-indexed live node kinds, edge kinds, trust tiers, and queryable fields for `graph_compose_query`. |
+| `evo://tacit-memory` | Quarantined Tacit Memory Units | `application/json` | SHA-256 span-pinned procedural tacit memory units (`advisory.tacit-memory:v1`, `ADVISORY_TACIT`, `canonicalLeakage=0`). |
 
 ---
 

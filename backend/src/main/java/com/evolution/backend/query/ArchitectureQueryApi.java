@@ -15,6 +15,7 @@ import com.evolution.analysis.policy.PolicyEvaluator;
 import com.evolution.analysis.policy.PolicyGraphMapper;
 import com.evolution.analysis.policy.PolicyImpactService;
 import com.evolution.analysis.javaparser.slice.JavaMethodSlicer;
+import com.evolution.analysis.polyglot.FailCloseResilienceAnalyzer;
 import com.evolution.analysis.query.*;
 import com.evolution.analysis.query.projection.DsmMatrixBuilder;
 import com.evolution.analysis.query.projection.GraphProjectionService;
@@ -743,6 +744,9 @@ public final class ArchitectureQueryApi {
             }
             if (rawPath.startsWith("/api/v1/graphs/") && rawPath.endsWith("/conversations")) {
                 return handleGraphConversations(method, rawPath, rawQuery, contentType, body);
+            }
+            if (isTacitMemoryRoute(rawPath)) {
+                return handleGraphTacitMemory(method, rawPath, rawQuery, contentType, body);
             }
             if (rawPath.startsWith("/api/v1/conversations/")) {
                 return handleConversationById(method, rawPath, body);
@@ -1538,11 +1542,11 @@ public final class ArchitectureQueryApi {
 
     private static final Set<String> MCP_GET_GRAPH_SUFFIXES = Set.of(
             "codeowners", "advisory-links", "wiki-dossier", "captured-files", "repo-map", "repository-score",
-            "conversations", "schema");
+            "conversations", "schema", "tacit-memory");
     private static final Set<String> MCP_POST_GRAPH_SUFFIXES = Set.of(
             "architecture-insights", "architecture-score", "captured-files", "captured-source",
             "search-captured-source", "markdown-section", "repo-map", "suggested-policy",
-            "community-evolution", "repository-score", "visual-graph");
+            "community-evolution", "repository-score", "visual-graph", "runtime-drift");
     private static final Set<String> MCP_POST_REPORT_READ_OPS = Set.of(
             "rules", "findings", "finding", "bundle", "assessment", "policy-metrics", "policy-impact",
             "visual-graph", "replay", "repair-options");
@@ -1636,6 +1640,11 @@ public final class ArchitectureQueryApi {
             String[] parts = path.split("/", -1);
             return parts.length == 7 && !parts[5].isEmpty()
                     && ("gaps".equals(parts[6]) || "input-diagnostics".equals(parts[6]));
+        }
+        if (path.startsWith("/api/v1/projects/")) {
+            String[] parts = path.split("/", -1);
+            return parts.length == 6 && "projects".equals(parts[3])
+                    && !parts[4].isEmpty() && "runtime-drift".equals(parts[5]);
         }
         return path.startsWith("/api/v1/bridges/") || path.startsWith("/api/v1/semantic/")
                 || path.startsWith("/api/v1/graph-pages/");
@@ -1740,6 +1749,18 @@ public final class ArchitectureQueryApi {
         }
         if (path.startsWith("/api/v1/graphs/") && path.endsWith("/conversations")) {
             return "GET, POST";
+        }
+        if (path.startsWith("/api/v1/graphs/") && path.endsWith("/tacit-memory")) {
+            return "GET, POST";
+        }
+        if (path.startsWith("/api/v1/graphs/") && path.contains("/tacit-memory/")) {
+            return "DELETE";
+        }
+        if (path.startsWith("/api/v1/graphs/") && path.endsWith("/runtime-drift")) {
+            return "POST";
+        }
+        if (path.startsWith("/api/v1/projects/") && path.endsWith("/runtime-drift")) {
+            return "POST";
         }
         if (path.startsWith("/api/v1/conversations/")) {
             return "GET, DELETE";
@@ -1891,6 +1912,12 @@ public final class ArchitectureQueryApi {
             case "CONVERSATION_NOT_FOUND" -> "The requested chat conversation was not found.";
             case "CONVERSATION_STORE_UNAVAILABLE" ->
                 "Persistent chat conversation storage is not configured on this server.";
+            case "TACIT_MEMORY_UNAVAILABLE" ->
+                "Quarantined tacit memory storage is not configured on this server.";
+            case "TACIT_UNIT_NOT_FOUND" ->
+                "The requested tacit memory unit was not found.";
+            case "PROJECT_NOT_FOUND" ->
+                "The requested project or setup has no published graph snapshot.";
             case "CONVERSATION_GRAPH_MISMATCH" ->
                 "The requested conversation belongs to a different graph snapshot.";
             case "LOCAL_CHECKOUT_DISABLED_IN_MULTI_USER" ->
@@ -2000,9 +2027,18 @@ public final class ArchitectureQueryApi {
             capabilities.put("githubEnterpriseEnabled", github != null && github.hasEnterpriseServices());
             capabilities.put("webhooksEnabled", github != null && github.isWebhookConfigured());
             capabilities.put("sarifExportEnabled", true);
+            capabilities.put("tacitMemoryEnabled", tacitMemoryStore != null);
+            capabilities.put("runtimeDriftEnabled", true);
+            capabilities.put("wave3EnginesEnabled", true);
             return capabilities;
         }
         String[] parts = path.split("/", -1);
+        if (parts.length == 6 && parts[0].isEmpty() && "api".equals(parts[1]) && "v1".equals(parts[2])
+                && "projects".equals(parts[3]) && !parts[4].isEmpty() && "runtime-drift".equals(parts[5])) {
+            requireMethod(method, "POST");
+            ContentDigest resolvedGraph = resolveProjectGraphDigest(parts[4]);
+            return handleRuntimeDrift(resolvedGraph, contentType, body);
+        }
         if (parts.length < 5 || !parts[0].isEmpty() || !parts[1].equals("api") || !parts[2].equals("v1")
                 || !parts[3].equals("graphs"))
             throw new Failure(404, "NOT_FOUND");
@@ -2642,6 +2678,80 @@ public final class ArchitectureQueryApi {
                             graph, tacitMemoryStore, entityIds)
                     : tacitMemoryStore.retrieveInteractionTriggered(graph, entityIds, maxHops, threshold);
             return com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(result.toView());
+        }
+        if (parts.length == 6 && parts[5].equals("runtime-drift")) {
+            requireMethod(method, "POST");
+            return handleRuntimeDrift(graphId, contentType, body);
+        }
+        if (parts.length == 7 && parts[5].equals("queries") && parts[6].equals("spring-truth-regions")) {
+            requireMethod(method, "POST");
+            var input = body.length == 0
+                    ? Map.<String, Object>of()
+                    : QueryJson.object(decode(body, contentType), "context", "truthFilter", "limit");
+            String contextId = QueryJson.optionalText(input, "context").orElse(null);
+            String truthFilter = QueryJson.optionalText(input, "truthFilter")
+                    .map(s -> s.toUpperCase(Locale.ROOT))
+                    .orElse("");
+            int limit = optionalInt(input, "limit", 100, 1, 500);
+            var graph = load(graphId);
+            return com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(
+                    buildSpringTruthRegionsView(graph, contextId, truthFilter, limit));
+        }
+        if (parts.length == 7 && parts[5].equals("queries") && parts[6].equals("spring-proxy-traps")) {
+            requireMethod(method, "POST");
+            var input = body.length == 0
+                    ? Map.<String, Object>of()
+                    : QueryJson.object(decode(body, contentType), "context", "ruleFilter", "limit");
+            String contextId = QueryJson.optionalText(input, "context").orElse(null);
+            String ruleFilter = QueryJson.optionalText(input, "ruleFilter").orElse("");
+            int limit = optionalInt(input, "limit", 100, 1, 500);
+            var graph = load(graphId);
+            return com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(
+                    buildSpringProxyTrapsView(graph, contextId, ruleFilter, limit));
+        }
+        if (parts.length == 7 && parts[5].equals("queries") && parts[6].equals("fail-close-cascade")) {
+            requireMethod(method, "POST");
+            var input = body.length == 0
+                    ? Map.<String, Object>of()
+                    : QueryJson.object(decode(body, contentType),
+                            "seedService", "maxHops", "retryMultipliers", "limit");
+            String seedService = QueryJson.optionalText(input, "seedService").orElse("");
+            int maxHops = optionalInt(input, "maxHops",
+                    FailCloseResilienceAnalyzer.DEFAULT_TRANSITIVE_MAX_HOPS,
+                    1,
+                    FailCloseResilienceAnalyzer.DEFAULT_TRANSITIVE_MAX_HOPS);
+            int limit = optionalInt(input, "limit", 100, 1, 500);
+            var retryMultipliers = parseRetryMultipliers(input.get("retryMultipliers"));
+            var graph = load(graphId);
+            return com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(
+                    buildFailCloseCascadeView(graph, seedService, maxHops, retryMultipliers, limit));
+        }
+        if (parts.length == 7 && parts[5].equals("queries") && parts[6].equals("pre-edit-config-gate")) {
+            requireMethod(method, "POST");
+            var input = QueryJson.object(decode(body, contentType),
+                    "context", "taskPrompt", "citedPaths", "targetEntityId");
+            String taskPrompt = QueryJson.text(input, "taskPrompt");
+            if (taskPrompt.length() > 4096) {
+                throw new IllegalArgumentException("taskPrompt exceeds 4096 characters");
+            }
+            var citedPaths = new ArrayList<String>();
+            if (input.containsKey("citedPaths") && input.get("citedPaths") != null) {
+                for (var item : GraphJson.array(input.get("citedPaths"))) {
+                    String p = CapturedFileIndex.normalizePath(GraphJson.string(item));
+                    if (!p.isEmpty() && citedPaths.size() < 64) {
+                        citedPaths.add(p);
+                    }
+                }
+            }
+            String targetEntityId = QueryJson.optionalText(input, "targetEntityId").orElse("");
+            var graph = load(graphId);
+            String contextId = QueryJson.optionalText(input, "context")
+                    .orElseGet(() -> defaultAnalysisContext(graph));
+            long deadline = System.nanoTime() + limits.queryTimeoutMillis() * 1_000_000L;
+            var guard = ArchitectureQueryService.operationalGuard(cancelled, deadline, 8_000_000);
+            var gateResult = com.evolution.backend.query.repair.PreEditConfigGate.evaluate(
+                    graph, contextId, taskPrompt, citedPaths, targetEntityId, guard);
+            return com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(gateResult.toView());
         }
         if (parts.length == 7 && parts[5].equals("queries") && OPERATIONS.contains(parts[6])) {
             requireMethod(method, "POST");
@@ -4633,6 +4743,9 @@ public final class ArchitectureQueryApi {
                 out.put("springPreservationStatus", sp.status().name());
                 out.put("springPreservation", sp);
             });
+            rep.qmoodDelta().ifPresent(q -> out.put("qmoodDelta", q));
+            rep.astPurity().ifPresent(p -> out.put("astPurity", p));
+            rep.fourGateEvaluation().ifPresent(g -> out.put("fourGateEvaluation", g));
             // UI-aligned aliases for Repair Studio Step 4 card
             var sd = rep.scoreDelta();
             var scoreMap = new LinkedHashMap<String, Object>();
@@ -5058,5 +5171,241 @@ public final class ArchitectureQueryApi {
                 try { java.nio.file.Files.deleteIfExists(p); } catch (java.io.IOException ignored) {}
             });
         } catch (java.io.IOException ignored) {}
+    }
+
+    private static boolean isTacitMemoryRoute(String rawPath) {
+        if (rawPath == null || !rawPath.startsWith("/api/v1/graphs/")) return false;
+        String[] parts = rawPath.split("/", -1);
+        return (parts.length == 6 || parts.length == 7)
+                && "graphs".equals(parts[3])
+                && "tacit-memory".equals(parts[5]);
+    }
+
+    private Response handleGraphTacitMemory(
+            String method, String rawPath, String rawQuery, String contentType, byte[] body) {
+        String[] parts = rawPath.split("/", -1);
+        var graphId = new ContentDigest(parts[4]);
+        var graph = load(graphId);
+        if (parts.length == 7) {
+            requireMethod(method, "DELETE");
+            requireEmpty(body);
+            if (tacitMemoryStore == null) {
+                throw new Failure(503, "TACIT_MEMORY_UNAVAILABLE");
+            }
+            String unitId = java.net.URLDecoder.decode(parts[6], StandardCharsets.UTF_8).strip();
+            if (unitId.isEmpty()) {
+                throw new Failure(404, "NOT_FOUND");
+            }
+            boolean deleted = tacitMemoryStore.delete(unitId);
+            return okEnvelope(200, Map.of(
+                    "schema", com.evolution.backend.query.advisory.TacitMemoryStore.SCHEMA,
+                    "trustTier", com.evolution.backend.query.advisory.TacitMemoryStore.TRUST_TIER,
+                    "canonicalTrustTier", "ADVISORY_UNVERIFIED",
+                    "quarantined", true,
+                    "canonicalLeakage", 0,
+                    "graph", graphId.value(),
+                    "unitId", unitId,
+                    "deleted", deleted));
+        }
+        if ("GET".equals(method)) {
+            requireEmpty(body);
+            Optional<String> entityId = extractQueryParam(rawQuery, "entityId");
+            var out = new LinkedHashMap<String, Object>();
+            out.put("schema", com.evolution.backend.query.advisory.TacitMemoryStore.SCHEMA);
+            out.put("trustTier", com.evolution.backend.query.advisory.TacitMemoryStore.TRUST_TIER);
+            out.put("canonicalTrustTier", "ADVISORY_UNVERIFIED");
+            out.put("quarantined", true);
+            out.put("canonicalLeakage", 0);
+            out.put("header", com.evolution.backend.query.advisory.TacitMemoryStore.HEADER_BANNER);
+            out.put("graph", graphId.value());
+            if (tacitMemoryStore == null) {
+                out.put("enabled", false);
+                out.put("totalUnits", 0);
+                out.put("units", List.of());
+                return okEnvelope(200, out);
+            }
+            tacitMemoryStore.reconcileWithGraph(graph);
+            var units = entityId.isPresent()
+                    ? tacitMemoryStore.listForEntity(entityId.orElseThrow())
+                    : tacitMemoryStore.listAll();
+            out.put("enabled", true);
+            out.put("totalUnits", units.size());
+            out.put("units", units.stream()
+                    .map(com.evolution.backend.query.advisory.TacitMemoryStore.TacitMemoryUnit::toView)
+                    .toList());
+            return okEnvelope(200, com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(out));
+        }
+        if ("POST".equals(method)) {
+            if (body.length > limits.requestBytes()) {
+                throw new Failure(413, "REQUEST_TOO_LARGE");
+            }
+            if (tacitMemoryStore == null) {
+                throw new Failure(503, "TACIT_MEMORY_UNAVAILABLE");
+            }
+            var rawInput = decode(body, contentType);
+            String action = QueryJson.optionalText(rawInput, "action").orElse("ingest").toLowerCase(Locale.ROOT);
+            switch (action) {
+                case "ingest" -> {
+                    var input = QueryJson.object(rawInput, "action", "skgEntityId", "trigger", "content",
+                            "confidence", "sourceKind", "lastVerifiedCommit", "evidenceSpans");
+                    String skgEntityId = QueryJson.text(input, "skgEntityId");
+                    String trigger = QueryJson.text(input, "trigger");
+                    String content = QueryJson.text(input, "content");
+                    double confidence = com.evolution.backend.query.advisory.TacitMemoryStore.PASSIVE_MAX_INITIAL_CONFIDENCE;
+                    if (input.containsKey("confidence") && input.get("confidence") != null) {
+                        if (!(input.get("confidence") instanceof Number n)) {
+                            throw new IllegalArgumentException("confidence must be numeric");
+                        }
+                        confidence = n.doubleValue();
+                    }
+                    String sourceKind = QueryJson.optionalText(input, "sourceKind").orElse("PASSIVE_GIT_ADR");
+                    String commit = QueryJson.optionalText(input, "lastVerifiedCommit").orElse("");
+                    var spans = new ArrayList<com.evolution.backend.query.advisory.TacitMemoryStore.EvidenceSpan>();
+                    if (input.containsKey("evidenceSpans") && input.get("evidenceSpans") != null) {
+                        for (var item : GraphJson.array(input.get("evidenceSpans"))) {
+                            var sm = GraphJson.object(item);
+                            String spPath = QueryJson.text(sm, "path");
+                            int startLine = optionalInt(sm, "startLine", 1, 1, 10_000_000);
+                            int endLine = optionalInt(sm, "endLine", startLine, startLine, 10_000_000);
+                            String sha = QueryJson.text(sm, "fileSha256");
+                            String snippet = QueryJson.optionalText(sm, "snippet").orElse("");
+                            spans.add(new com.evolution.backend.query.advisory.TacitMemoryStore.EvidenceSpan(
+                                    spPath, startLine, endLine, sha, snippet));
+                        }
+                    }
+                    var unit = tacitMemoryStore.ingestWithSourceLabel(
+                            skgEntityId, trigger, content, spans, confidence, sourceKind, commit);
+                    var out = new LinkedHashMap<String, Object>();
+                    out.put("action", "ingest");
+                    out.put("schema", com.evolution.backend.query.advisory.TacitMemoryStore.SCHEMA);
+                    out.put("trustTier", com.evolution.backend.query.advisory.TacitMemoryStore.TRUST_TIER);
+                    out.put("canonicalTrustTier", "ADVISORY_UNVERIFIED");
+                    out.put("quarantined", true);
+                    out.put("canonicalLeakage", 0);
+                    out.put("unit", unit.toView());
+                    return okEnvelope(201, com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(out));
+                }
+                case "verify" -> {
+                    var input = QueryJson.object(rawInput, "action", "unitId", "resolved", "commitSha");
+                    String unitId = QueryJson.text(input, "unitId");
+                    boolean resolved = !input.containsKey("resolved") || !Boolean.FALSE.equals(input.get("resolved"));
+                    String commitSha = QueryJson.optionalText(input, "commitSha").orElse("");
+                    var updated = tacitMemoryStore.recordVerificationOutcome(unitId, resolved, commitSha)
+                            .orElseThrow(() -> new Failure(404, "TACIT_UNIT_NOT_FOUND"));
+                    var out = new LinkedHashMap<String, Object>();
+                    out.put("action", "verify");
+                    out.put("schema", com.evolution.backend.query.advisory.TacitMemoryStore.SCHEMA);
+                    out.put("trustTier", com.evolution.backend.query.advisory.TacitMemoryStore.TRUST_TIER);
+                    out.put("canonicalTrustTier", "ADVISORY_UNVERIFIED");
+                    out.put("quarantined", true);
+                    out.put("canonicalLeakage", 0);
+                    out.put("unit", updated.toView());
+                    return okEnvelope(200, com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(out));
+                }
+                case "delete" -> {
+                    var input = QueryJson.object(rawInput, "action", "unitId");
+                    String unitId = QueryJson.text(input, "unitId");
+                    boolean deleted = tacitMemoryStore.delete(unitId);
+                    return okEnvelope(200, Map.of(
+                            "action", "delete",
+                            "schema", com.evolution.backend.query.advisory.TacitMemoryStore.SCHEMA,
+                            "trustTier", com.evolution.backend.query.advisory.TacitMemoryStore.TRUST_TIER,
+                            "canonicalTrustTier", "ADVISORY_UNVERIFIED",
+                            "quarantined", true,
+                            "canonicalLeakage", 0,
+                            "unitId", unitId,
+                            "deleted", deleted));
+                }
+                default -> throw new IllegalArgumentException("Unsupported tacit-memory action: " + action);
+            }
+        }
+        throw new Failure(405, "METHOD_NOT_ALLOWED");
+    }
+
+    private ContentDigest resolveProjectGraphDigest(String rawId) {
+        String id = rawId == null ? "" : rawId.strip();
+        if (id.isEmpty()) {
+            throw new Failure(404, "PROJECT_NOT_FOUND");
+        }
+        if (id.startsWith("sha256:")) {
+            try {
+                var digest = new ContentDigest(id);
+                load(digest);
+                return digest;
+            } catch (IllegalArgumentException ignored) {
+                throw new Failure(404, "PROJECT_NOT_FOUND");
+            }
+        }
+        if (analysisJobs != null) {
+            var page = analysisJobs.history(200, Optional.empty());
+            for (var item : page.items()) {
+                if ((id.equals(item.setup()) || id.equals(item.id()))
+                        && item.result().isPresent()
+                        && item.result().orElseThrow().graph().isPresent()) {
+                    return item.result().orElseThrow().graph().orElseThrow();
+                }
+            }
+        }
+        throw new Failure(404, "PROJECT_NOT_FOUND");
+    }
+
+    private Map<String, Object> handleRuntimeDrift(ContentDigest graphId, String contentType, byte[] body) {
+        var input = QueryJson.object(decode(body, contentType), "payload", "format", "sourcePath", "limit");
+        if (!input.containsKey("payload") || input.get("payload") == null) {
+            throw new IllegalArgumentException("payload is required");
+        }
+        Object rawPayload = input.get("payload");
+        String payloadText;
+        if (rawPayload instanceof String s) {
+            payloadText = s;
+        } else if (rawPayload instanceof Map<?, ?> || rawPayload instanceof List<?>) {
+            payloadText = CanonicalJson.write(rawPayload);
+        } else {
+            throw new IllegalArgumentException("payload must be a string, JSON object, or JSON array");
+        }
+        if (payloadText.isBlank()) {
+            throw new IllegalArgumentException("payload must not be blank");
+        }
+        String format = QueryJson.optionalText(input, "format").orElse(null);
+        String sourcePath = QueryJson.optionalText(input, "sourcePath").orElse(null);
+        int limit = optionalInt(input, "limit", 200, 1, 2000);
+        var graph = load(graphId);
+        var snapshot = com.evolution.backend.query.advisory.AdvisoryOverlayService
+                .runtimeDriftOverlay(graph, payloadText, format, sourcePath);
+        return com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(snapshot.toView(limit));
+    }
+
+    private static Map<String, Object> buildSpringTruthRegionsView(
+            KnowledgeGraph graph, String requestedContext, String truthFilter, int limit) {
+        return Wave3QueryHelpers.buildSpringTruthRegionsView(graph, requestedContext, truthFilter, limit);
+    }
+
+    private static Map<String, Object> buildSpringProxyTrapsView(
+            KnowledgeGraph graph, String requestedContext, String ruleFilter, int limit) {
+        return Wave3QueryHelpers.buildSpringProxyTrapsView(graph, requestedContext, ruleFilter, limit);
+    }
+
+    private static Map<String, Object> buildFailCloseCascadeView(
+            KnowledgeGraph graph,
+            String seedService,
+            int maxHops,
+            Map<String, Integer> retryMultipliers,
+            int limit) {
+        return Wave3QueryHelpers.buildFailCloseCascadeView(graph, seedService, maxHops, retryMultipliers, limit);
+    }
+
+    private static Map<String, Integer> parseRetryMultipliers(Object raw) {
+        if (raw == null) return Map.of();
+        var map = GraphJson.object(raw);
+        var out = new TreeMap<String, Integer>();
+        for (var e : map.entrySet()) {
+            if (e.getKey() == null || e.getKey().isBlank() || e.getValue() == null) continue;
+            if (!(e.getValue() instanceof Number n)) {
+                throw new IllegalArgumentException("retryMultipliers values must be numeric");
+            }
+            int v = Math.max(1, Math.min(100, n.intValue()));
+            out.put(e.getKey().strip(), v);
+        }
+        return Collections.unmodifiableMap(out);
     }
 }

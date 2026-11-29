@@ -2021,6 +2021,14 @@ public final class CanonicalGraphBuilder {
                         indexPages("spring.symbolic-gap-index-page", truth.gaps(), g -> g.gapIdentity().value()));
                 artifact("spring.symbolic-result", resultPayload);
             });
+            if (plan.proxyTraps() != null && !plan.proxyTraps().findings().isEmpty()) {
+                plan.proxyTraps().gaps().forEach(g -> gapRecord(context, g));
+                for (var trap : plan.proxyTraps().findings()) {
+                    var trapPayload = artifact("spring.proxy-trap", trap.toEvidencePayload());
+                    String trapId = derivedIdentity("spring-proxy-trap", List.of(plan.identity(), trapPayload));
+                    node(trapId, context, "SPRING_PROXY_TRAP", trapPayload);
+                }
+            }
         }
 
         void fact(String context, ConditionalFactKey fact, String region, ContentDigest payload) {

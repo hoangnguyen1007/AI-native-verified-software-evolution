@@ -818,6 +818,21 @@ public final class TacitMemoryStore implements AutoCloseable {
         }
     }
 
+    /** Deletes a single quarantined tacit memory unit by identity. Returns {@code true} if removed. */
+    public boolean delete(String unitId) {
+        String id = Objects.requireNonNull(unitId, "unitId").strip();
+        if (id.isEmpty()) return false;
+        synchronized (lock) {
+            ensureOpen();
+            try (PreparedStatement ps = connection.prepareStatement("DELETE FROM tacit_memory_units WHERE unit_id = ?")) {
+                ps.setString(1, id);
+                return ps.executeUpdate() > 0;
+            } catch (SQLException err) {
+                throw new IllegalStateException("Failed to delete tacit memory unit: " + id, err);
+            }
+        }
+    }
+
     /**
      * SHA-256 span-pinned staleness decay: for every unit whose anchored evidence span's
      * {@code fileSha256} differs from {@code currentSha256ByPath}, decays

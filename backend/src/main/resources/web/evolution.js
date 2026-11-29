@@ -73,13 +73,39 @@ function mountEvolution(root) {
         envelope('/api/v1/analysis/setups'),
         envelope('/api/v1/analysis/jobs/history',{size:30,...(state.historyCursor ? {cursor:state.historyCursor} : {})})
       ]);
-      const repositories = new Map((setups.data?.items || []).map(item => [item.id,item.repository]));
-      for (const entry of page.data?.items || []) {
+      const rawItems = page.data?.items || [];
+      const repositories = new Map((setups.data?.items || []).map(item => [item.id, item.repository]));
+      for (const entry of rawItems) {
         if (!entry.result?.graph || state.history.has(entry.id)) continue;
         const repoId = repositories.get(entry.setup) || entry.repository || entry.setup;
-        state.history.set(entry.id,{...entry,repo:repoId});
-        const title = [entry.setup,new Date(entry.submittedAt).toLocaleString(),short(entry.result.graph)].join(' · ');
-        for (const select of [$('baseline'),$('target')]) select.append(new Option(title,entry.id));
+        state.history.set(entry.id, { ...entry, repo: repoId });
+      }
+      if (window.EvoWave3?.buildSnapshotGroups) {
+        const groups = window.EvoWave3.buildSnapshotGroups([...state.history.values()], setups.data?.items || []);
+        for (const select of [$('baseline'), $('target')]) {
+          const prev = select.value;
+          const placeholder = select.options[0] || new Option('Choose an analysis', '');
+          select.replaceChildren(placeholder);
+          for (const g of groups) {
+            const og = document.createElement('optgroup');
+            og.label = g.repository;
+            for (const item of g.items) {
+              og.append(new Option(item.label, item.jobId));
+            }
+            select.append(og);
+          }
+          if (prev) select.value = prev;
+        }
+        const trendSlot = $('evolution-trend-slot');
+        if (trendSlot && window.EvoWave3?.renderArchitectureTrendCard) {
+          trendSlot.replaceChildren(window.EvoWave3.renderArchitectureTrendCard([...state.history.values()]));
+        }
+      } else {
+        for (const entry of rawItems) {
+          if (!entry.result?.graph) continue;
+          const title = [entry.setup, new Date(entry.submittedAt).toLocaleString(), short(entry.result.graph)].join(' · ');
+          for (const select of [$('baseline'), $('target')]) select.append(new Option(title, entry.id));
+        }
       }
       state.historyCursor = page.data.continuation;
       control('more-analyses',Boolean(state.historyCursor));
