@@ -599,11 +599,12 @@ test('Moonshot #3 EvoBus isolates listener failures, supports unsubscribe, and m
   assert.equal(bus.getState().activeTab, 'dsm');
 });
 
-test('Moonshot #3 EvoTrust enforces 4 canonical TrustTiers, promotion guard, and DOM pill rendering without innerHTML', () => {
+test('Moonshot #3 EvoTrust enforces 5 canonical TrustTiers, promotion guard, and DOM pill rendering without innerHTML', () => {
   const EvoTrust = require('../../main/resources/web/trust-badges.js');
-  assert.deepEqual([...EvoTrust.TIERS], ['COMPILER', 'SPRING_SAT', 'SOURCE_SYNTAX', 'ADVISORY_UNVERIFIED']);
+  assert.deepEqual([...EvoTrust.TIERS], ['COMPILER', 'SPRING_SAT', 'SOURCE_SYNTAX', 'SYNTHETIC_GENERATED_PASSIVE', 'ADVISORY_UNVERIFIED']);
   assert.equal(EvoTrust.normalize('COMPILER'), 'COMPILER');
   assert.equal(EvoTrust.normalize('spring-sat'), 'SPRING_SAT');
+  assert.equal(EvoTrust.normalize('synthetic-passive'), 'SYNTHETIC_GENERATED_PASSIVE');
   assert.equal(EvoTrust.normalize('advisory'), 'ADVISORY_UNVERIFIED');
   assert.equal(EvoTrust.normalize('unknown_random_tier'), 'SOURCE_SYNTAX');
   assert.equal(EvoTrust.meta('ADVISORY_UNVERIFIED').quarantined, true);

@@ -75,6 +75,16 @@ class AnalysisModeReuseTest {
             var full2 = await(jobs, jobs.submit("app", "full-2", false, AnalysisMode.FULL).job().id());
             assertEquals(Optional.of(AnalysisJobs.ReuseDecision.REUSED), full2.reuseDecision());
             assertEquals(Optional.of(fullGraph.identity()), full2.result().orElseThrow().graph());
+
+            var syn1 = await(jobs, jobs.submit("app", "syn-1", false, AnalysisMode.SYNTAX_FAST).job().id());
+            assertEquals(Optional.of(AnalysisJobs.ReuseDecision.NO_MATCH), syn1.reuseDecision());
+            var syn2 = await(jobs, jobs.submit("app", "syn-2", false, AnalysisMode.SYNTAX_FAST).job().id());
+            assertEquals(Optional.of(AnalysisJobs.ReuseDecision.REUSED), syn2.reuseDecision());
+
+            var top1 = await(jobs, jobs.submit("app", "top-1", false, AnalysisMode.TOPOLOGY_FAST).job().id());
+            assertEquals(Optional.of(AnalysisJobs.ReuseDecision.NO_MATCH), top1.reuseDecision());
+            var top2 = await(jobs, jobs.submit("app", "top-2", false, AnalysisMode.TOPOLOGY_FAST).job().id());
+            assertEquals(Optional.of(AnalysisJobs.ReuseDecision.REUSED), top2.reuseDecision());
         }
         try (var disk = new AnalysisJobDiskStore(jobsDir);
              var jobs = new AnalysisJobs(List.of(new AnalysisJobs.Registration(setup, runner)),

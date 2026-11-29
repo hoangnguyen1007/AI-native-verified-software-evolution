@@ -348,9 +348,25 @@
     const busy = state.submitting || (state.job && !M.terminal(state.job));
     const unavailable = !state.online || !state.setup || Boolean(busy);
     $('run-controls').hidden = !state.setup;
-    $('analysis-mode-field').hidden = !state.capabilities?.analysisModes?.includes('FAST_ARCHITECTURE');
-    $('analysis-mode').disabled = unavailable;
-    $('analysis-mode-note').hidden = $('analysis-mode-field').hidden || $('analysis-mode').value !== 'FAST_ARCHITECTURE';
+    const supportedModes = Array.isArray(state.capabilities?.analysisModes) ? state.capabilities.analysisModes : [];
+    const modeSelect = $('analysis-mode');
+    for (const opt of modeSelect.options) {
+      opt.hidden = supportedModes.length > 0 && !supportedModes.includes(opt.value);
+    }
+    if (modeSelect.selectedOptions[0]?.hidden) {
+      const firstVisible = Array.from(modeSelect.options).find(o => !o.hidden);
+      if (firstVisible) modeSelect.value = firstVisible.value;
+    }
+    $('analysis-mode-field').hidden = supportedModes.length <= 1;
+    modeSelect.disabled = unavailable;
+    const modeNotes = {
+      SYNTAX_FAST: 'Syntax-fast runs parallel Tree-sitter indexing + config scan (<10s) and skips JDK, Maven/Gradle, and deep Java semantics.',
+      TOPOLOGY_FAST: 'Topology-fast extracts polyglot routes, Compose/K8s infrastructure, and config wiring without JDK or deep Java symbol resolution.',
+      FAST_ARCHITECTURE: 'Quick analysis inventories the repository, prioritizes project code, and defers supported installed dependency trees and some Java details.'
+    };
+    const activeNote = modeNotes[modeSelect.value] || '';
+    $('analysis-mode-note').textContent = activeNote || 'Quick analysis inventories the repository, prioritizes project code, and defers supported installed dependency trees and some Java details.';
+    $('analysis-mode-note').hidden = $('analysis-mode-field').hidden || !activeNote;
     const profileField = $('projection-profile-field');
     const profileSelect = $('projection-profile');
     const profileNote = $('projection-profile-note');
@@ -715,7 +731,11 @@
     showProgressConnection();
     renderJobProfilePill(projectionProfile);
     const modeNote = $('job-mode');
-    modeNote.textContent = mode === 'FAST_ARCHITECTURE'
+    modeNote.textContent = mode === 'SYNTAX_FAST'
+      ? 'Syntax-fast · 2-pass Tree-sitter + config index · zero JDK/Maven scan'
+      : mode === 'TOPOLOGY_FAST'
+      ? 'Topology-fast · polyglot declarative service graph · zero JDK/Maven scan'
+      : mode === 'FAST_ARCHITECTURE'
       ? 'Quick analysis · reduced Java detail · installed Node packages inventoried'
       : mode === 'FULL' ? 'Deep analysis' : '';
     modeNote.hidden = !modeNote.textContent;
@@ -749,7 +769,7 @@
     const mode = $('analysis-mode-field').hidden ? 'FULL' : $('analysis-mode').value;
     const projectionProfile = normalizeProjectionProfile($('projection-profile')?.value || state.projectionProfile || state.capabilities?.defaultProjectionProfile || 'strict');
     const selectedRef = window.EvoGitHubHub?.getSelectedRef?.(setup) || '';
-    const request = state.retry ||= { setup, idempotencyKey: crypto.randomUUID(), projectionProfile, ...(force ? { force: true } : {}), ...(mode === 'FAST_ARCHITECTURE' ? { mode: 'FAST_ARCHITECTURE' } : {}), ...(selectedRef ? { ref: selectedRef } : {}) };
+    const request = state.retry ||= { setup, idempotencyKey: crypto.randomUUID(), projectionProfile, ...(force ? { force: true } : {}), ...(mode && mode !== 'FULL' ? { mode, analysisProfile: mode } : {}), ...(selectedRef ? { ref: selectedRef } : {}) };
     state.autoOpenLog = true;
     $('run-options').open = false; state.submitting = request; syncRunControls(); updateResultStatus();
     showSubmittingLog(mode, projectionProfile);

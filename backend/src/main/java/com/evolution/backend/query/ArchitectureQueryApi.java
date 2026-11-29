@@ -1945,7 +1945,7 @@ public final class ArchitectureQueryApi {
                             "/api/v2/analysis/jobs/{id}/resume"));
             if (jobs != null)
                 capabilities.put("jobLimits", jobs.limits());
-            capabilities.put("analysisModes", List.of("FULL", "FAST_ARCHITECTURE"));
+            capabilities.put("analysisModes", List.of("FULL", "FAST_ARCHITECTURE", "SYNTAX_FAST", "TOPOLOGY_FAST"));
             capabilities.put("projectionProfiles", com.evolution.backend.analysis.LocalAnalysisRunner.PROJECTION_PROFILES);
             capabilities.put("defaultProjectionProfile",
                     com.evolution.backend.analysis.LocalAnalysisRunner.configuredProjectionProfileName());

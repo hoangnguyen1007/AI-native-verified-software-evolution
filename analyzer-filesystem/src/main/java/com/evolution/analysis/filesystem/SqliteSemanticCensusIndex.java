@@ -50,7 +50,7 @@ public final class SqliteSemanticCensusIndex implements SemanticRootCensus.Index
             try (var statement = connection.createStatement()) {
                 statement.execute("PRAGMA journal_mode=MEMORY");
                 statement.execute("PRAGMA synchronous=OFF");
-                statement.execute("PRAGMA cache_size=-8192");
+                statement.execute("PRAGMA cache_size=-16384");
                 statement.execute("PRAGMA temp_store=MEMORY");
                 statement.execute("CREATE TABLE census_rows(space TEXT NOT NULL,k TEXT NOT NULL,row TEXT NOT NULL,marked INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(space,k)) WITHOUT ROWID");
             }

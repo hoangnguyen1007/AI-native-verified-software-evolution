@@ -23,6 +23,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Supplier;
 
 /**
@@ -55,6 +56,7 @@ public final class CapturedSearchIndex implements AutoCloseable {
     static final int CHUNK_LINES = 80;
     private static final int MAX_SNIPPET_CHARS = 600;
     private static final int MAX_QUERY_TERMS = 16;
+    private static final int CHUNK_BATCH_SIZE = 256;
     private static final Set<String> ADVISORY_LANGUAGES = Set.of("markdown", "sql", "terraform");
     private static final GraphJson.Limits SMALL_EVIDENCE = new GraphJson.Limits(131_072, 32, 8_192);
 
@@ -207,6 +209,7 @@ public final class CapturedSearchIndex implements AutoCloseable {
             st.execute("PRAGMA synchronous=NORMAL");
             st.execute("PRAGMA foreign_keys=ON");
             st.execute("PRAGMA temp_store=MEMORY");
+            st.execute("PRAGMA cache_size=-32768");
         }
         try (Statement st = connection.createStatement()) {
             st.execute("BEGIN IMMEDIATE");
@@ -533,6 +536,7 @@ public final class CapturedSearchIndex implements AutoCloseable {
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """)) {
                     int checked = 0;
+                    int[] pendingChunkBatch = {0};
                     if (fileIndex != null) {
                         for (var entry : fileIndex.entries()) {
                             if ((++checked & 63) == 0 && stop != null && stop.get() != StopReason.NONE) {
@@ -569,7 +573,7 @@ public final class CapturedSearchIndex implements AutoCloseable {
                             }
                             int[] counts = indexOneCapturedDocument(
                                     graphDigest, entry.path(), entry.language(), entry.digest(), rawBytes,
-                                    meta, insDoc, insChunk);
+                                    meta, insDoc, insChunk, pendingChunkBatch);
                             if (counts == null) {
                                 omittedFiles++;
                             } else {
@@ -596,7 +600,7 @@ public final class CapturedSearchIndex implements AutoCloseable {
                         String lang = CapturedFileIndex.inferLanguage(path, List.of());
                         int[] counts = indexOneCapturedDocument(
                                 graphDigest, path, lang, Optional.empty(), rawBytes,
-                                meta, insDoc, insChunk);
+                                meta, insDoc, insChunk, pendingChunkBatch);
                         if (counts == null) {
                             omittedFiles++;
                         } else {
@@ -604,6 +608,10 @@ public final class CapturedSearchIndex implements AutoCloseable {
                             indexedChunks += counts[0];
                             totalRedactedSecrets += counts[1];
                         }
+                    }
+                    if (pendingChunkBatch[0] > 0) {
+                        insChunk.executeBatch();
+                        pendingChunkBatch[0] = 0;
                     }
                 }
 
@@ -689,6 +697,7 @@ public final class CapturedSearchIndex implements AutoCloseable {
                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         """)) {
                     int checked = 0;
+                    int[] pendingChunkBatch = {0};
                     for (var entry : sorted.entrySet()) {
                         if ((++checked & 63) == 0 && stop != null && stop.get() != StopReason.NONE) {
                             tx.execute("ROLLBACK");
@@ -702,7 +711,8 @@ public final class CapturedSearchIndex implements AutoCloseable {
                         }
                         String lang = CapturedFileIndex.inferLanguage(path, List.of());
                         int[] counts = indexOneCapturedDocument(
-                                indexKey, path, lang, Optional.empty(), rawBytes, meta, insDoc, insChunk);
+                                indexKey, path, lang, Optional.empty(), rawBytes, meta, insDoc, insChunk,
+                                pendingChunkBatch);
                         if (counts == null) {
                             omittedFiles++;
                         } else {
@@ -710,6 +720,10 @@ public final class CapturedSearchIndex implements AutoCloseable {
                             indexedChunks += counts[0];
                             totalRedactedSecrets += counts[1];
                         }
+                    }
+                    if (pendingChunkBatch[0] > 0) {
+                        insChunk.executeBatch();
+                        pendingChunkBatch[0] = 0;
                     }
                 }
                 try (PreparedStatement updSnap = connection.prepareStatement("""
@@ -749,7 +763,8 @@ public final class CapturedSearchIndex implements AutoCloseable {
             byte[] rawBytes,
             GraphFileMetadata meta,
             PreparedStatement insDoc,
-            PreparedStatement insChunk) throws SQLException {
+            PreparedStatement insChunk,
+            int[] pendingChunkBatch) throws SQLException {
         if (rawBytes == null || rawBytes.length > MAX_INDEXABLE_FILE_BYTES || containsNul(rawBytes)) {
             return null;
         }
@@ -815,7 +830,11 @@ public final class CapturedSearchIndex implements AutoCloseable {
             insChunk.setString(6, safeSymbols);
             insChunk.setString(7, redactedChunk);
             insChunk.setString(8, splitTokens);
-            insChunk.executeUpdate();
+            insChunk.addBatch();
+            if (++pendingChunkBatch[0] >= CHUNK_BATCH_SIZE) {
+                insChunk.executeBatch();
+                pendingChunkBatch[0] = 0;
+            }
             chunks++;
         }
         return new int[]{chunks, docRedactedCount};

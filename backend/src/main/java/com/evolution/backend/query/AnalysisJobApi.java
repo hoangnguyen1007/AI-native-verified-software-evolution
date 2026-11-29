@@ -71,13 +71,27 @@ final class AnalysisJobApi {
             } else if (path.equals("/api/v1/analysis/jobs")) {
                 if (method.equals("GET")) { empty(body); data = jobs.history(20,Optional.empty()); }
                 else {
-                    method(method,"POST"); var input = decode(body,contentType,"setup","idempotencyKey","force","mode","ref","projectionProfile");
+                    method(method,"POST"); var input = decode(body,contentType,"setup","idempotencyKey","force","mode","analysisProfile","ref","projectionProfile");
                     if (input.containsKey("force") && !(input.get("force") instanceof Boolean))
                         throw new IllegalArgumentException("Expected boolean force");
                     var setup = QueryJson.text(input,"setup");
                     if (connections != null && connections.existsOwnedByOther(setup))
                         throw new Failure(403,"ACCESS_DENIED");
-                    var mode = input.containsKey("mode") ? AnalysisMode.parse(QueryJson.text(input,"mode")) : AnalysisMode.FULL;
+                    AnalysisMode mode = AnalysisMode.FULL;
+                    boolean hasMode = input.containsKey("mode") && input.get("mode") != null && !QueryJson.text(input,"mode").isBlank();
+                    boolean hasProfile = input.containsKey("analysisProfile") && input.get("analysisProfile") != null && !QueryJson.text(input,"analysisProfile").isBlank();
+                    if (hasMode && hasProfile) {
+                        var parsedMode = AnalysisMode.parse(QueryJson.text(input,"mode"));
+                        var parsedProfile = AnalysisMode.parse(QueryJson.text(input,"analysisProfile"));
+                        if (parsedMode != parsedProfile) {
+                            throw new IllegalArgumentException("Conflicting mode and analysisProfile");
+                        }
+                        mode = parsedMode;
+                    } else if (hasProfile) {
+                        mode = AnalysisMode.parse(QueryJson.text(input,"analysisProfile"));
+                    } else if (hasMode) {
+                        mode = AnalysisMode.parse(QueryJson.text(input,"mode"));
+                    }
                     var ref = QueryJson.optionalText(input,"ref");
                     var projectionProfile = parseProjectionProfile(input);
                     var submission = jobs.submit(setup,QueryJson.text(input,"idempotencyKey"),

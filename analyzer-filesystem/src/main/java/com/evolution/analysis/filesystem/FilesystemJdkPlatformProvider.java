@@ -30,6 +30,13 @@ public final class FilesystemJdkPlatformProvider implements PlatformSymbolProvid
     private static final long RELEASE_FILE_LIMIT = 64 * 1024L;
     private static final Pattern PROPERTY = Pattern.compile("(?m)^([A-Z0-9_]+)=\"([^\"\\r\\n]*)\"$");
 
+    private record StatDigestKey(Path realPath, long size, long mtimeNanos, Object fileKey) {}
+
+    private static final java.util.concurrent.ConcurrentHashMap<StatDigestKey, ContentDigest> PLATFORM_STAT_DIGEST_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>(128);
+    private static final java.util.concurrent.ConcurrentHashMap<StatDigestKey, Boolean> VALIDATED_ARCHIVE_CACHE =
+            new java.util.concurrent.ConcurrentHashMap<>(128);
+
     @Override
     public PlatformSymbolResult acquire(Path configuredJdkHome, PlatformSymbolRequest request) {
         List<PlatformSymbolResult.Problem> problems = new ArrayList<>();
@@ -184,6 +191,13 @@ public final class FilesystemJdkPlatformProvider implements PlatformSymbolProvid
         BasicFileAttributes before = Files.readAttributes(real, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         long size = before.size();
         if (size > limit) throw new IOException("limit");
+        var statKey = new StatDigestKey(real, size, before.lastModifiedTime().toInstant().toEpochMilli() * 1_000_000L
+                + (before.lastModifiedTime().toInstant().getNano() % 1_000_000L), before.fileKey());
+        ContentDigest cached = PLATFORM_STAT_DIGEST_CACHE.get(statKey);
+        if (cached != null) {
+            attempts.add(new PlatformSymbolResult.Attempt(logical, PlatformSymbolResult.Outcome.SUCCEEDED, Optional.of(cached)));
+            return cached;
+        }
         byte[] buffer = StreamingContentStore.borrowBuffer();
         MessageDigest sha = StreamingContentStore.borrowSha256();
         long readBytes = 0;
@@ -204,6 +218,9 @@ public final class FilesystemJdkPlatformProvider implements PlatformSymbolProvid
         if (before.size() != after.size() || before.lastModifiedTime().compareTo(after.lastModifiedTime()) != 0
                 || !java.util.Objects.equals(before.fileKey(), after.fileKey()) || readBytes != before.size()) {
             throw new IOException("changed");
+        }
+        if (PLATFORM_STAT_DIGEST_CACHE.size() < 512) {
+            PLATFORM_STAT_DIGEST_CACHE.putIfAbsent(statKey, digest);
         }
         attempts.add(new PlatformSymbolResult.Attempt(logical, PlatformSymbolResult.Outcome.SUCCEEDED, Optional.of(digest)));
         return digest;
@@ -235,11 +252,25 @@ public final class FilesystemJdkPlatformProvider implements PlatformSymbolProvid
     }
 
     private static boolean validArchive(Path path, PlatformInput.Format format) {
-        try (ZipFile archive = new ZipFile(path.toFile())) {
-            String prefix = format == PlatformInput.Format.JMOD ? "classes/" : "";
-            return archive.stream().anyMatch(entry -> !entry.isDirectory()
-                    && entry.getName().startsWith(prefix)
-                    && entry.getName().endsWith(".class"));
+        try {
+            BasicFileAttributes attrs = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            var statKey = new StatDigestKey(path, attrs.size(),
+                    attrs.lastModifiedTime().toInstant().toEpochMilli() * 1_000_000L
+                            + (attrs.lastModifiedTime().toInstant().getNano() % 1_000_000L),
+                    attrs.fileKey());
+            Boolean cached = VALIDATED_ARCHIVE_CACHE.get(statKey);
+            if (cached != null) return cached;
+            boolean ok;
+            try (ZipFile archive = new ZipFile(path.toFile())) {
+                String prefix = format == PlatformInput.Format.JMOD ? "classes/" : "";
+                ok = archive.stream().anyMatch(entry -> !entry.isDirectory()
+                        && entry.getName().startsWith(prefix)
+                        && entry.getName().endsWith(".class"));
+            }
+            if (VALIDATED_ARCHIVE_CACHE.size() < 512) {
+                VALIDATED_ARCHIVE_CACHE.putIfAbsent(statKey, ok);
+            }
+            return ok;
         } catch (IOException exception) {
             return false;
         }

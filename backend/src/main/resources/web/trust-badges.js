@@ -2,7 +2,7 @@
 (() => {
   'use strict';
 
-  const TIERS = Object.freeze(['COMPILER', 'SPRING_SAT', 'SOURCE_SYNTAX', 'ADVISORY_UNVERIFIED']);
+  const TIERS = Object.freeze(['COMPILER', 'SPRING_SAT', 'SOURCE_SYNTAX', 'SYNTHETIC_GENERATED_PASSIVE', 'ADVISORY_UNVERIFIED']);
 
   const DEFINITIONS = Object.freeze({
     COMPILER: Object.freeze({
@@ -41,6 +41,18 @@
       lightColorHex: '#92400e',
       description: 'Passive syntax-only CST/AST extraction without compiler/typechecker binding.'
     }),
+    SYNTHETIC_GENERATED_PASSIVE: Object.freeze({
+      tier: 'SYNTHETIC_GENERATED_PASSIVE',
+      label: 'Synthetic · Passive',
+      shortLabel: 'Synthetic',
+      className: 'evo-trust-badge is-synthetic-passive',
+      tone: 'synthetic-passive',
+      authoritative: false,
+      quarantined: false,
+      colorHex: '#f59e0b',
+      lightColorHex: '#9a3412',
+      description: 'Passive generated-code stub synthesized deterministically (--build=off) without annotation-processor execution.'
+    }),
     ADVISORY_UNVERIFIED: Object.freeze({
       tier: 'ADVISORY_UNVERIFIED',
       label: 'Advisory · Unverified',
@@ -69,6 +81,7 @@
     const cleaned = raw.trim().toUpperCase().replace(/[\s-]+/g, '_');
     if (Object.prototype.hasOwnProperty.call(DEFINITIONS, cleaned)) return cleaned;
     if (cleaned.includes('ADVISORY') || cleaned.includes('UNVERIFIED')) return 'ADVISORY_UNVERIFIED';
+    if (cleaned.includes('SYNTHETIC') || cleaned.includes('PASSIVE')) return 'SYNTHETIC_GENERATED_PASSIVE';
     if (cleaned.includes('SPRING') || cleaned === 'SAT') return 'SPRING_SAT';
     if (cleaned.includes('SYNTAX') || cleaned.includes('PRELIMINARY') || cleaned.includes('TREE_SITTER')) return 'SOURCE_SYNTAX';
     return 'SOURCE_SYNTAX';

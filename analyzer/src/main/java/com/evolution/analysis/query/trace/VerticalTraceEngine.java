@@ -1538,6 +1538,9 @@ public final class VerticalTraceEngine {
         if (a == TrustTier.ADVISORY_UNVERIFIED || b == TrustTier.ADVISORY_UNVERIFIED) {
             return TrustTier.ADVISORY_UNVERIFIED;
         }
+        if (a == TrustTier.SYNTHETIC_GENERATED_PASSIVE || b == TrustTier.SYNTHETIC_GENERATED_PASSIVE) {
+            return TrustTier.SYNTHETIC_GENERATED_PASSIVE;
+        }
         if (a == TrustTier.SOURCE_SYNTAX || b == TrustTier.SOURCE_SYNTAX) {
             return TrustTier.SOURCE_SYNTAX;
         }

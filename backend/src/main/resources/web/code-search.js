@@ -11,6 +11,7 @@
     COMPILER: { label: 'Compiler', cls: 'is-compiler', title: 'Compiler-typed resolution with exact classpath, bytecode, or verified SCIP artifact' },
     SPRING_SAT: { label: 'Spring SAT', cls: 'is-spring-sat', title: 'Bounded phase/order-aware Spring configuration-space SAT truth region' },
     SOURCE_SYNTAX: { label: 'Source Syntax', cls: 'is-source-syntax', title: 'Passive syntax-only CST/AST extraction or captured source text' },
+    SYNTHETIC_GENERATED_PASSIVE: { label: 'Synthetic · Passive', cls: 'is-synthetic-passive', title: 'Passive deterministic stub synthesis (--build=off) for annotation-processed/generated types' },
     ADVISORY_UNVERIFIED: { label: 'Advisory · Unverified', cls: 'is-advisory', title: 'Quarantined non-code / advisory overlay — excluded from canonical graph digests & Score v2' }
   });
 

@@ -1292,7 +1292,8 @@ paths:
                 setup: {$ref: '#/components/schemas/JobIdentifier'}
                 idempotencyKey: {$ref: '#/components/schemas/JobIdentifier'}
                 force: {type: boolean, default: false, description: Recompute even if a matching result is available.}
-                mode: {type: string, enum: [FULL, FAST_ARCHITECTURE], default: FULL, description: Explicit analysis execution profile.}
+                mode: {type: string, enum: [FULL, FAST_ARCHITECTURE, SYNTAX_FAST, TOPOLOGY_FAST], default: FULL, description: Explicit analysis execution profile.}
+                analysisProfile: {type: string, enum: [FULL, FAST_ARCHITECTURE, SYNTAX_FAST, TOPOLOGY_FAST, syntax-fast, topology-fast, full-semantic], description: Optional alias for mode (takes effect identically to mode).}
                 ref: {type: string, maxLength: 256, pattern: '^[A-Za-z0-9._/@+-]{1,256}$', description: 'Optional Git branch, tag, commit SHA, or refs/pull/{n}/head ref for remote Git/GitHub connections.'}
       responses:
         '202': {$ref: '#/components/responses/JobDetail'}
@@ -1534,7 +1535,7 @@ paths:
                 pullNumber: {type: integer, minimum: 1}
                 baseRef: {type: string, maxLength: 256}
                 headRef: {type: string, maxLength: 256}
-                mode: {type: string, enum: [FULL, FAST_ARCHITECTURE], default: FAST_ARCHITECTURE}
+                mode: {type: string, enum: [FULL, FAST_ARCHITECTURE, SYNTAX_FAST, TOPOLOGY_FAST], default: FAST_ARCHITECTURE}
       responses:
         '200': {$ref: '#/components/responses/Success'}
         default: {$ref: '#/components/responses/Error'}
@@ -2957,7 +2958,7 @@ components:
         finishedAt: {type: [string, 'null'], format: date-time}
         elapsedMillis: {type: integer, minimum: 0}
         force: {type: boolean, default: false}
-        mode: {type: [string, 'null'], enum: [FULL, FAST_ARCHITECTURE, null]}
+        mode: {type: [string, 'null'], enum: [FULL, FAST_ARCHITECTURE, SYNTAX_FAST, TOPOLOGY_FAST, null]}
         reuseDecision: {type: [string, 'null'], enum: [INPUTS_UNVERIFIED, NO_MATCH, RESULT_UNAVAILABLE, BYPASSED, REUSED, null]}
         reuse:
           description: Present when this job verified its inputs and reused an earlier published result.
@@ -2995,7 +2996,7 @@ components:
       enum: [NONE, PRELIMINARY_STRUCTURE, PARTIAL_CONTEXTS, DEEP_SEMANTIC_COMPLETE]
     SemanticTrustTier:
       type: string
-      enum: [COMPILER, SPRING_SAT, SOURCE_SYNTAX, ADVISORY_UNVERIFIED]
+      enum: [COMPILER, SPRING_SAT, SOURCE_SYNTAX, SYNTHETIC_GENERATED_PASSIVE, ADVISORY_UNVERIFIED]
     ProjectionLevel:
       type: string
       enum: [AUTO, MACRO, MESO, MICRO]

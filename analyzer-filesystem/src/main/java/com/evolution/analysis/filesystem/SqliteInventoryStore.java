@@ -9,9 +9,12 @@ import com.evolution.analysis.ingestion.UniversalArchitecturePipeline;
 import java.io.*;
 import java.nio.channels.*;
 import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 
 /** Single-writer local index. An fsynced hash-chained operation log is authoritative and rebuildable.
  * No SQL type crosses the acquisition ports. Never place this store on a network filesystem. */
@@ -19,8 +22,18 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
         UniversalArchitecturePipeline.AbiSignatureStore, AutoCloseable {
     static final int MAX_ENTRY_BATCH = 2048;
     private static final ContentDigest INITIAL_HEAD = ContentDigest.sha256Utf8("inventory-journal:m8.4-v2");
+    private static final Map<Path, VerifiedDbStat> VERIFIED_INDEX_STATS = Collections.synchronizedMap(
+            new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Path, VerifiedDbStat> eldest) {
+                    return size() > 64;
+                }
+            });
+
+    private record VerifiedDbStat(long dbSize, long dbMtimeNanos, Object dbFileKey, long walSize, long walMtimeNanos) {}
 
     private final Path root;
+    private final Path databasePath;
     private final StreamingContentStore content;
     private final FileChannel lockChannel;
     private final FileLock lock;
@@ -79,6 +92,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
             lockChannel = null;
             lock = null;
             Path path = this.root.resolve("index.sqlite");
+            this.databasePath = path;
             StreamingContentStore.safeWithin(this.root, path);
             if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw new IOException("JOURNAL_NOT_FOUND");
             try {
@@ -105,28 +119,48 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
         if (lock == null) { lockChannel.close(); throw new IOException("JOURNAL_BUSY"); }
         try {
             Path database = this.root.resolve("index.sqlite");
+            this.databasePath = database;
             StreamingContentStore.safeWithin(this.root, database);
             boolean existed = Files.exists(database, LinkOption.NOFOLLOW_LINKS);
+            boolean ddlVerified = false;
             // The database is derived: rebuild on open when corrupt or out-of-sync, and replay only uncommitted tail operations on clean open.
             if (existed) {
-                try { connect(database); integrity(); }
-                catch (SQLException corrupt) { if (db != null) db.close(); db = null; quarantine(database); existed = false; }
+                Path statKey = database.toAbsolutePath().normalize();
+                VerifiedDbStat currentStat = readDbStat(database);
+                VerifiedDbStat cachedStat = currentStat == null ? null : VERIFIED_INDEX_STATS.get(statKey);
+                boolean skipIntegrity = currentStat != null && currentStat.equals(cachedStat);
+                try {
+                    connect(database);
+                    if (!skipIntegrity) {
+                        integrity();
+                    }
+                    ddlVerified = skipIntegrity;
+                } catch (SQLException corrupt) {
+                    VERIFIED_INDEX_STATS.remove(statKey);
+                    if (db != null) db.close();
+                    db = null;
+                    quarantine(database);
+                    existed = false;
+                    ddlVerified = false;
+                }
             }
             if (db == null) connect(database);
-            try (var sql = db.createStatement()) {
-                sql.execute("CREATE TABLE IF NOT EXISTS inventory(revision TEXT NOT NULL,k TEXT NOT NULL,v BLOB NOT NULL,stamp TEXT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL,v1key TEXT,PRIMARY KEY(revision,k)) WITHOUT ROWID");
-                sql.execute("CREATE INDEX IF NOT EXISTS inventory_v1key ON inventory(revision,v1key)");
-                sql.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,request TEXT NOT NULL,revision INTEGER NOT NULL,state TEXT NOT NULL,reason TEXT NOT NULL,digest TEXT,size INTEGER,sequence INTEGER NOT NULL)");
-                sql.execute("CREATE INDEX IF NOT EXISTS jobs_request ON jobs(request)");
-                sql.execute("CREATE TABLE IF NOT EXISTS seals(revision TEXT PRIMARY KEY,repository TEXT NOT NULL,selection TEXT NOT NULL,digest TEXT NOT NULL,entries INTEGER,files INTEGER,bytes INTEGER,excluded INTEGER,v1snapshot TEXT,v1content TEXT)");
-                sql.execute("CREATE TABLE IF NOT EXISTS repo_heads(revision TEXT PRIMARY KEY,repository TEXT NOT NULL,selection TEXT NOT NULL,sealed_seq INTEGER NOT NULL,sealed_at_ms INTEGER NOT NULL,digest TEXT NOT NULL,v1snapshot TEXT)");
-                sql.execute("CREATE INDEX IF NOT EXISTS repo_heads_lookup ON repo_heads(repository,selection,sealed_seq DESC)");
-                sql.execute("CREATE TABLE IF NOT EXISTS git_oid_map(git_oid TEXT PRIMARY KEY,digest TEXT NOT NULL,size INTEGER NOT NULL)");
-                sql.execute("CREATE TABLE IF NOT EXISTS abi_signatures(revision TEXT NOT NULL,module_key TEXT NOT NULL,qualified_name TEXT NOT NULL,kind TEXT NOT NULL,supertypes TEXT NOT NULL,members TEXT NOT NULL,annotations TEXT NOT NULL,abi_digest TEXT NOT NULL,PRIMARY KEY(revision,module_key,qualified_name)) WITHOUT ROWID");
-                sql.execute("CREATE INDEX IF NOT EXISTS abi_signatures_fqn ON abi_signatures(revision,qualified_name)");
-                sql.execute("CREATE TABLE IF NOT EXISTS journal_meta(id INTEGER PRIMARY KEY CHECK(id=1),sequence INTEGER NOT NULL,head TEXT NOT NULL)");
-                // Upgrade backfill for existing v2 derived databases opened cleanly without replay (monotonic ROWID breaks ties).
-                sql.execute("INSERT OR IGNORE INTO repo_heads(revision,repository,selection,sealed_seq,sealed_at_ms,digest,v1snapshot) SELECT revision,repository,selection,rowid,0,digest,v1snapshot FROM seals");
+            if (!existed || !ddlVerified) {
+                try (var sql = db.createStatement()) {
+                    sql.execute("CREATE TABLE IF NOT EXISTS inventory(revision TEXT NOT NULL,k TEXT NOT NULL,v BLOB NOT NULL,stamp TEXT NOT NULL,kind TEXT NOT NULL,status TEXT NOT NULL,v1key TEXT,PRIMARY KEY(revision,k)) WITHOUT ROWID");
+                    sql.execute("CREATE INDEX IF NOT EXISTS inventory_v1key ON inventory(revision,v1key)");
+                    sql.execute("CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,request TEXT NOT NULL,revision INTEGER NOT NULL,state TEXT NOT NULL,reason TEXT NOT NULL,digest TEXT,size INTEGER,sequence INTEGER NOT NULL)");
+                    sql.execute("CREATE INDEX IF NOT EXISTS jobs_request ON jobs(request)");
+                    sql.execute("CREATE TABLE IF NOT EXISTS seals(revision TEXT PRIMARY KEY,repository TEXT NOT NULL,selection TEXT NOT NULL,digest TEXT NOT NULL,entries INTEGER,files INTEGER,bytes INTEGER,excluded INTEGER,v1snapshot TEXT,v1content TEXT)");
+                    sql.execute("CREATE TABLE IF NOT EXISTS repo_heads(revision TEXT PRIMARY KEY,repository TEXT NOT NULL,selection TEXT NOT NULL,sealed_seq INTEGER NOT NULL,sealed_at_ms INTEGER NOT NULL,digest TEXT NOT NULL,v1snapshot TEXT)");
+                    sql.execute("CREATE INDEX IF NOT EXISTS repo_heads_lookup ON repo_heads(repository,selection,sealed_seq DESC)");
+                    sql.execute("CREATE TABLE IF NOT EXISTS git_oid_map(git_oid TEXT PRIMARY KEY,digest TEXT NOT NULL,size INTEGER NOT NULL)");
+                    sql.execute("CREATE TABLE IF NOT EXISTS abi_signatures(revision TEXT NOT NULL,module_key TEXT NOT NULL,qualified_name TEXT NOT NULL,kind TEXT NOT NULL,supertypes TEXT NOT NULL,members TEXT NOT NULL,annotations TEXT NOT NULL,abi_digest TEXT NOT NULL,PRIMARY KEY(revision,module_key,qualified_name)) WITHOUT ROWID");
+                    sql.execute("CREATE INDEX IF NOT EXISTS abi_signatures_fqn ON abi_signatures(revision,qualified_name)");
+                    sql.execute("CREATE TABLE IF NOT EXISTS journal_meta(id INTEGER PRIMARY KEY CHECK(id=1),sequence INTEGER NOT NULL,head TEXT NOT NULL)");
+                    // Upgrade backfill for existing v2 derived databases opened cleanly without replay (monotonic ROWID breaks ties).
+                    sql.execute("INSERT OR IGNORE INTO repo_heads(revision,repository,selection,sealed_seq,sealed_at_ms,digest,v1snapshot) SELECT revision,repository,selection,rowid,0,digest,v1snapshot FROM seals");
+                }
             }
             prepareStatements(false);
             Path operations = StreamingContentStore.directory(this.root.resolve("operations"));
@@ -139,6 +173,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
                 sequence = 0;
             }
             replayFrom(operations, startNext);
+            recordVerifiedStat(database);
         } catch (SQLException | IOException | RuntimeException failure) {
             try { close(); } catch (IOException ignored) { }
             throw new IOException("JOURNAL_UNAVAILABLE", failure);
@@ -263,11 +298,43 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
     }
 
     private void quarantine(Path database) throws IOException {
+        VERIFIED_INDEX_STATS.remove(database.toAbsolutePath().normalize());
         String suffix = ".corrupt-" + UUID.randomUUID();
         for (String sidecar : List.of("", "-wal", "-shm")) {
             Path file = Path.of(database + sidecar);
             StreamingContentStore.safeWithin(root, file);
             if (Files.exists(file)) Files.move(file, Path.of(file + suffix));
+        }
+    }
+
+    private static VerifiedDbStat readDbStat(Path database) {
+        try {
+            if (!Files.isRegularFile(database, LinkOption.NOFOLLOW_LINKS)) return null;
+            var attrs = Files.readAttributes(database, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            Path wal = Path.of(database + "-wal");
+            long walSize = -1L;
+            long walMtime = -1L;
+            if (Files.isRegularFile(wal, LinkOption.NOFOLLOW_LINKS)) {
+                var walAttrs = Files.readAttributes(wal, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                walSize = walAttrs.size();
+                walMtime = walAttrs.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS);
+            }
+            return new VerifiedDbStat(
+                    attrs.size(),
+                    attrs.lastModifiedTime().to(java.util.concurrent.TimeUnit.NANOSECONDS),
+                    attrs.fileKey(),
+                    walSize,
+                    walMtime);
+        } catch (IOException ignored) {
+            return null;
+        }
+    }
+
+    private static void recordVerifiedStat(Path database) {
+        if (database == null) return;
+        VerifiedDbStat stat = readDbStat(database);
+        if (stat != null) {
+            VERIFIED_INDEX_STATS.put(database.toAbsolutePath().normalize(), stat);
         }
     }
 
@@ -1093,9 +1160,14 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
     }
 
     @Override public synchronized void close() throws IOException {
+        boolean recordCleanClose = !readOnly && db != null;
         closeStatements();
         try { if (db != null) { db.close(); db = null; } }
-        catch (SQLException failure) { throw new IOException("JOURNAL_CLOSE_FAILED", failure); }
-        finally { if (lock != null && lock.isValid()) lock.release(); if (lockChannel != null) lockChannel.close(); }
+        catch (SQLException failure) { recordCleanClose = false; throw new IOException("JOURNAL_CLOSE_FAILED", failure); }
+        finally {
+            if (recordCleanClose) recordVerifiedStat(databasePath);
+            if (lock != null && lock.isValid()) lock.release();
+            if (lockChannel != null) lockChannel.close();
+        }
     }
 }

@@ -218,6 +218,35 @@ public final class PolyglotScan {
         project(result,store,profile,cancelled);
     }
 
+    /** Projects declarative & polyglot service topology without JDK/Maven/JavaParser semantic analysis. */
+    public void projectTopologyFastRoot(
+            Result result,
+            GraphProjectionStore store,
+            ServiceArchitectureProjection.ProjectionProfile profile,
+            CapabilityGapRecord skippedSemanticGap,
+            BooleanSupplier cancelled) throws IOException {
+        if (!result.readiness().inventory().inventory().equals(result.inventory().inventory())) {
+            throw new IOException("INVENTORY_GRAPH_SNAPSHOT_MISMATCH");
+        }
+        var writer = new Projection(store);
+        String context = result.context().snapshotIdentity().value();
+        var evidence = writer.evidence("repository.inventory-snapshot", Map.of(
+                "snapshot", result.context().snapshotIdentity(),
+                "inventory", result.inventory().inventory(),
+                "readiness", result.readiness().identity(),
+                "javaAttribution", "SKIPPED_TOPOLOGY_FAST"));
+        writer.contexts.put(context, new KnowledgeGraph.Context(
+                context, result.context().snapshotIdentity(), Optional.empty(), evidence));
+        writer.node(KnowledgeGraph.derivedIdentity("inventory-root",
+                List.of(result.inventory().inventory(), result.readiness().inventory().repository())),
+                context, "REPOSITORY", evidence);
+        if (skippedSemanticGap != null) {
+            writer.node(skippedSemanticGap.gapIdentity().value(), context, "CAPABILITY_GAP",
+                    writer.evidence("evidence.gap", skippedSemanticGap));
+        }
+        project(result, store, profile, cancelled);
+    }
+
     /** Project inventory and captured native rows without collecting an aggregate graph or export. */
     public void project(Result result,GraphProjectionStore store,BooleanSupplier cancelled)throws IOException {
         project(result,store,result.context().snapshotIdentity(),ServiceArchitectureProjection.ProjectionProfile.STRICT,cancelled);

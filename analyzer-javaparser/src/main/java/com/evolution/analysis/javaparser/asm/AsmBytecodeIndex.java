@@ -87,9 +87,10 @@ public final class AsmBytecodeIndex {
     }
 
     /**
-     * S4 compact archive constructor: parses each selected {@code .class} into an immutable {@link AsmClassStub}
-     * immediately and discards raw method bytecode bytes (retaining raw bytes only for corrupt entries that
-     * require Javassist fallback). Keeps zero open {@link ZipFile} handles so Windows temp cleanup never locks.
+     * S4 compact archive constructor: indexes all {@code .class} FQNs and parses {@code module-info}
+     * eagerly while keeping raw entry bytes for lazy on-demand {@link AsmClassStub} parsing via
+     * {@link #loadStub(String)}. Eliminates eager parsing of ~30,000 unused JDK classes per cold JMOD load
+     * while preserving zero open {@link ZipFile} handles on Windows and bit-identical stubs (I2).
      */
     public static AsmBytecodeIndex fromCompactArchiveEntries(
             Path backingArchivePath,
@@ -100,8 +101,8 @@ public final class AsmBytecodeIndex {
             return EMPTY;
         }
         var known = new LinkedHashMap<String, String>(Math.max(16, selectedClassBytes.size() * 2));
-        var preloaded = new HashMap<String, Optional<AsmClassStub>>(Math.max(16, selectedClassBytes.size() * 2));
-        var fallbackRaw = new HashMap<String, byte[]>(4);
+        var preloaded = new HashMap<String, Optional<AsmClassStub>>(4);
+        var rawByPool = new HashMap<String, byte[]>(Math.max(16, selectedClassBytes.size() * 2));
         var poolToEntry = new HashMap<String, String>(Math.max(16, selectedClassBytes.size() * 2));
         long weight = 128L + manifestClasspath.map(s -> (long) s.length() * 2).orElse(0L);
         Optional<Pair<String, List<String>>> modInfo = Optional.empty();
@@ -118,24 +119,25 @@ public final class AsmBytecodeIndex {
                 poolToEntry.put(poolName, physicalName);
             }
             byte[] raw = entry.getValue();
-            try {
-                AsmClassStub stub = AsmClassStub.parse(raw);
-                preloaded.put(poolName, Optional.of(stub));
-                if ("module-info".equals(poolName) && stub.moduleExport() != null) {
-                    modInfo = Optional.of(new Pair<>(
-                            stub.moduleExport().moduleName(),
-                            stub.moduleExport().exportedPackages()));
+            rawByPool.put(poolName, raw);
+            weight += raw.length + (long) poolName.length() * 4 + 96L;
+            if ("module-info".equals(poolName)) {
+                try {
+                    AsmClassStub stub = AsmClassStub.parse(raw);
+                    preloaded.put(poolName, Optional.of(stub));
+                    if (stub.moduleExport() != null) {
+                        modInfo = Optional.of(new Pair<>(
+                                stub.moduleExport().moduleName(),
+                                stub.moduleExport().exportedPackages()));
+                    }
+                } catch (RuntimeException corrupt) {
+                    preloaded.put(poolName, Optional.empty());
                 }
-                weight += estimateStubBytes(stub) + (long) poolName.length() * 4 + 96L;
-            } catch (RuntimeException corrupt) {
-                preloaded.put(poolName, Optional.empty());
-                fallbackRaw.put(poolName, raw);
-                weight += raw.length + (long) poolName.length() * 4 + 96L;
             }
         }
         return new AsmBytecodeIndex(
                 Collections.unmodifiableMap(known),
-                Collections.unmodifiableMap(fallbackRaw),
+                Collections.unmodifiableMap(rawByPool),
                 preloaded,
                 backingArchivePath,
                 Collections.unmodifiableMap(poolToEntry),

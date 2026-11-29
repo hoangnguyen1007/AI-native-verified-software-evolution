@@ -855,10 +855,11 @@ final class Moonshot1ClosedLoopRepairTest {
     @Test
     void springTruthRegionPreservationAndMarkdownReportAndCanonicalTrustTier(@TempDir Path tempDir) {
         // Canonical TrustTier enum contract check
-        assertEquals(4, TrustTier.values().length);
+        assertEquals(5, TrustTier.values().length);
         assertNotNull(TrustTier.valueOf("COMPILER"));
         assertNotNull(TrustTier.valueOf("SPRING_SAT"));
         assertNotNull(TrustTier.valueOf("SOURCE_SYNTAX"));
+        assertNotNull(TrustTier.valueOf("SYNTHETIC_GENERATED_PASSIVE"));
         assertNotNull(TrustTier.valueOf("ADVISORY_UNVERIFIED"));
 
         // Non-Spring graph -> NOT_APPLICABLE

@@ -1506,6 +1506,7 @@ public final class ArchitectureQueryService {
                 case COMPILER -> 1.00;
                 case SPRING_SAT -> 0.95;
                 case SOURCE_SYNTAX -> 0.80;
+                case SYNTHETIC_GENERATED_PASSIVE -> 0.72;
                 case ADVISORY_UNVERIFIED -> 0.50;
             };
             var np = patternByAlias.get(e.getKey());
@@ -1808,6 +1809,7 @@ public final class ArchitectureQueryService {
         boolean hasSpring = false;
         boolean hasCompiler = false;
         boolean hasSyntax = false;
+        boolean hasSyntheticPassive = false;
         boolean hasAdvisory = false;
         for (var ref : node.evidence()) {
             var ev = targetGraph.evidence(ref).orElse(null);
@@ -1819,6 +1821,7 @@ public final class ArchitectureQueryService {
                 try {
                     TrustTier parsed = TrustTier.valueOf(explicit.strip().toUpperCase(Locale.ROOT));
                     if (parsed == TrustTier.ADVISORY_UNVERIFIED) hasAdvisory = true;
+                    else if (parsed == TrustTier.SYNTHETIC_GENERATED_PASSIVE) hasSyntheticPassive = true;
                     else if (parsed == TrustTier.SPRING_SAT) hasSpring = true;
                     else if (parsed == TrustTier.COMPILER) hasCompiler = true;
                     else if (parsed == TrustTier.SOURCE_SYNTAX) hasSyntax = true;
@@ -1829,6 +1832,8 @@ public final class ArchitectureQueryService {
             }
             if (fam.startsWith("advisory.")) {
                 hasAdvisory = true;
+            } else if (fam.equals("java.passive-generated-stub") || fam.startsWith("java.passive-generated-stub.")) {
+                hasSyntheticPassive = true;
             } else if (fam.startsWith("spring.")) {
                 hasSpring = true;
             } else if (fam.startsWith("polyglot.source-syntax") || fam.startsWith("polyglot.inventory")) {
@@ -1841,7 +1846,8 @@ public final class ArchitectureQueryService {
                 hasSyntax = true;
             }
         }
-        if (hasAdvisory && !hasCompiler && !hasSpring) return TrustTier.ADVISORY_UNVERIFIED;
+        if (hasAdvisory && !hasCompiler && !hasSpring && !hasSyntheticPassive) return TrustTier.ADVISORY_UNVERIFIED;
+        if (hasSyntheticPassive && !hasCompiler && !hasSpring) return TrustTier.SYNTHETIC_GENERATED_PASSIVE;
         if (hasSpring) return TrustTier.SPRING_SAT;
         if (hasCompiler) return TrustTier.COMPILER;
         if (hasSyntax) return TrustTier.SOURCE_SYNTAX;

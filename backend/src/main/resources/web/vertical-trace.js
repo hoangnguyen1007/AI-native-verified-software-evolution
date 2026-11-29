@@ -20,7 +20,7 @@
   const VALID_CLASSIFICATIONS = new Set(['MUST', 'MAY', 'NEVER', 'UNKNOWN']);
   const VALID_SLICE_DIRS = new Set(['BACKWARD', 'FORWARD', 'BOTH']);
   const VALID_DEP_KINDS = new Set(['SEED', 'DATA', 'CONTROL', 'BOTH']);
-  const VALID_TIERS = new Set(['COMPILER', 'SPRING_SAT', 'SOURCE_SYNTAX', 'ADVISORY_UNVERIFIED']);
+  const VALID_TIERS = new Set(['COMPILER', 'SPRING_SAT', 'SOURCE_SYNTAX', 'SYNTHETIC_GENERATED_PASSIVE', 'ADVISORY_UNVERIFIED']);
 
   let pendingTracePayload = null;
   let activeTraceController = null;
@@ -50,6 +50,7 @@
     const cleaned = raw.trim().toUpperCase().replace(/[\s-]+/g, '_');
     if (VALID_TIERS.has(cleaned)) return cleaned;
     if (cleaned.includes('ADVISORY') || cleaned.includes('UNVERIFIED')) return 'ADVISORY_UNVERIFIED';
+    if (cleaned.includes('SYNTHETIC') || cleaned.includes('PASSIVE')) return 'SYNTHETIC_GENERATED_PASSIVE';
     if (cleaned.includes('SPRING') || cleaned === 'SAT') return 'SPRING_SAT';
     return 'SOURCE_SYNTAX';
   }

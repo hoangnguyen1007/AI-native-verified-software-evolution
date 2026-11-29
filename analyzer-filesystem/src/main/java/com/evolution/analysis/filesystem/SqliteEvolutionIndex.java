@@ -13,6 +13,7 @@ import java.util.function.BooleanSupplier;
 final class SqliteEvolutionIndex implements EvolutionIndex {
     private static final int ROW_LIMIT=64_000_000;
     private static final int PAGE_CHARACTERS=1_048_576;
+    private static final int PUT_BATCH_SIZE=512;
     private final Path file;
     private final Connection connection;
     private final PreparedStatement get,put,page;
@@ -20,6 +21,7 @@ final class SqliteEvolutionIndex implements EvolutionIndex {
     private final CheckpointSink checkpoint;
     private final boolean durable;
     private int completedScopes;
+    private int pendingPuts;
     private boolean closed;
 
     @FunctionalInterface interface CheckpointSink { void save(Path database) throws IOException; }
@@ -37,10 +39,15 @@ final class SqliteEvolutionIndex implements EvolutionIndex {
         try {
             opened=DriverManager.getConnection("jdbc:sqlite:"+file);
             try(var sql=opened.createStatement()) {
-                sql.execute("PRAGMA journal_mode=DELETE");
-                if (durable) sql.execute("PRAGMA synchronous=FULL");
-                sql.execute("PRAGMA cache_size=-2048");
-                sql.execute("PRAGMA temp_store=FILE");
+                if (durable) {
+                    sql.execute("PRAGMA journal_mode=DELETE");
+                    sql.execute("PRAGMA synchronous=FULL");
+                } else {
+                    sql.execute("PRAGMA journal_mode=MEMORY");
+                    sql.execute("PRAGMA synchronous=OFF");
+                }
+                sql.execute("PRAGMA cache_size=-16384");
+                sql.execute("PRAGMA temp_store=MEMORY");
                 if (!restore)
                     sql.execute("CREATE TABLE comparison_rows (space TEXT NOT NULL, k TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(space,k)) WITHOUT ROWID");
             }
@@ -59,6 +66,7 @@ final class SqliteEvolutionIndex implements EvolutionIndex {
 
     public Optional<Map<String,Object>> get(String table,String key)throws IOException {
         check();
+        flushPuts();
         try {
             get.setString(1,table);get.setString(2,key);
             try(var rows=get.executeQuery()){return rows.next()?Optional.of(decode(rows.getString(1))):Optional.empty();}
@@ -70,12 +78,14 @@ final class SqliteEvolutionIndex implements EvolutionIndex {
         String encoded=CanonicalJson.write(value);
         if(encoded.length()>ROW_LIMIT)throw new IOException("EVOLUTION_INDEX_ROW_RESOURCE_LIMIT");
         try {
-            put.setString(1,table);put.setString(2,key);put.setString(3,encoded);put.executeUpdate();
+            put.setString(1,table);put.setString(2,key);put.setString(3,encoded);put.addBatch();
+            if (++pendingPuts >= PUT_BATCH_SIZE) flushPuts();
         }catch(SQLException failure){throw storage(failure);}
     }
 
     public Batch page(String table,String after,int size)throws IOException {
         check();
+        flushPuts();
         var result=new ArrayList<Entry>();
         try {
             page.setString(1,table);page.setString(2,after);page.setInt(3,size+1);
@@ -94,9 +104,20 @@ final class SqliteEvolutionIndex implements EvolutionIndex {
     @Override public void checkpoint() throws IOException {
         if (!durable || completedScopes++ % 8 != 0) return;
         check();
+        flushPuts();
         try {
             connection.commit();
             checkpoint.save(file);
+        } catch (SQLException failure) {
+            throw storage(failure);
+        }
+    }
+
+    private void flushPuts() throws IOException {
+        if (pendingPuts <= 0) return;
+        try {
+            put.executeBatch();
+            pendingPuts = 0;
         } catch (SQLException failure) {
             throw storage(failure);
         }

@@ -1741,7 +1741,9 @@ public final class EvoApp {
         boolean syntaxFast = "syntax-fast".equals(norm) || "syntaxfast".equals(norm);
         com.evolution.backend.analysis.AnalysisMode analysisMode;
         if (syntaxFast) {
-            analysisMode = com.evolution.backend.analysis.AnalysisMode.FAST_ARCHITECTURE;
+            analysisMode = com.evolution.backend.analysis.AnalysisMode.SYNTAX_FAST;
+        } else if ("topology-fast".equals(norm) || "topologyfast".equals(norm)) {
+            analysisMode = com.evolution.backend.analysis.AnalysisMode.TOPOLOGY_FAST;
         } else {
             try {
                 analysisMode = com.evolution.backend.analysis.AnalysisMode.parse(rawMode);
@@ -1752,10 +1754,14 @@ public final class EvoApp {
         if (fastFlag && explicitModeOption && !analysisMode.isFastArchitecture()) {
             throw new InputFailure("ANALYSIS_MODE_CONFLICT");
         }
-        if (fastFlag && !syntaxFast) {
+        if (fastFlag && !analysisMode.skipsJavaSemanticAnalysis()) {
             analysisMode = com.evolution.backend.analysis.AnalysisMode.FAST_ARCHITECTURE;
         }
-        String label = syntaxFast ? "syntax-fast" : (analysisMode.isFastArchitecture() ? "fast" : "full");
+        String label = syntaxFast
+                ? "syntax-fast"
+                : (analysisMode.isTopologyFast()
+                        ? "topology-fast"
+                        : (analysisMode.isFastArchitecture() ? "fast" : "full"));
         return new ParsedScanMode(analysisMode, syntaxFast, label);
     }
 
@@ -1809,7 +1815,7 @@ public final class EvoApp {
         String buildMode;
         @Option(names = "--build-profile", defaultValue = "default", paramLabel = "NAME", description = "Operator-registered Hyper-V build profile")
         String buildProfile;
-        @Option(names = "--mode", defaultValue = "full", paramLabel = "full|fast|syntax-fast", description = "Analysis profile: full deep evidence, fast architecture, or syntax-fast / Chế độ phân tích")
+        @Option(names = "--mode", defaultValue = "full", paramLabel = "full|fast|syntax-fast|topology-fast", description = "Analysis profile: full deep evidence, fast architecture, syntax-fast, or topology-fast / Chế độ phân tích")
         String mode = "full";
         @Option(names = "--fast", description = "Fast architecture profile (shorthand for --mode fast) / Chế độ kiến trúc nhanh")
         boolean fastFlag;
@@ -2226,6 +2232,102 @@ public final class EvoApp {
                             : outcome.completion() == com.evolution.backend.analysis.AnalysisJobs.Completion.COMPLETE
                                     && gaps.isEmpty() ? 0 : 3);
                 }
+                // True short-circuit for --mode=syntax-fast / --mode=topology-fast (skip JDK, Maven, Gradle, & JavaParser)
+                if (syntaxFast || analysisMode.isTopologyFast()) {
+                    var fastSnapId = acquisition.snapshot().orElseThrow().identity();
+                    var fastContext = com.evolution.analysis.evidence.EvidenceContext.forSnapshot(fastSnapId);
+                    var data = new TreeMap<String, Object>();
+                    data.put("status", "PARTIAL");
+                    data.put("acquisition", acquisitionInfo);
+                    data.put("selection", selection);
+                    if (resolvedProfile != com.evolution.analysis.polyglot.ServiceArchitectureProjection.ProjectionProfile.STRICT)
+                        data.put("projectionProfile", "dfd-export");
+                    data.put("execution", Map.of("mode", "PASSIVE", "isolatedBuildExecuted", false));
+                    data.put("dependencies", Map.of("mode", syntaxFast ? "SKIPPED_SYNTAX_FAST" : "SKIPPED_TOPOLOGY_FAST"));
+                    data.put("readiness",
+                            Map.of("identity", readiness.identity(), "selection", readiness.selection().identity(),
+                                    "roots", readiness.roots().size(), "contexts", readiness.contexts().size(),
+                                    "requirements", readiness.requirements().size(), "ownership",
+                                    readiness.ownership()));
+                    com.evolution.analysis.filesystem.PartitionedGraphStore.Publication publishedFast;
+                    List<com.evolution.analysis.evidence.CapabilityGapRecord> fastGaps;
+                    if (syntaxFast) {
+                        r.stage = "syntax-fast";
+                        progress(r, "[2/3] Indexing Tree-sitter symbols & configs (--mode=syntax-fast)…",
+                                "[2/3] Đánh chỉ mục Tree-sitter & cấu hình…");
+                        var filesByPath = new TreeMap<String, byte[]>();
+                        for (var file : acquisition.files()) {
+                            if (file.path() != null && file.size() <= 16L * 1024 * 1024) {
+                                filesByPath.put(file.path(), file.bytes());
+                            }
+                        }
+                        var baseSyntaxGraph = new com.evolution.backend.analysis.StaticPolyglotScan()
+                                .buildSyntaxFastGraph(repo, fastSnapId, filesByPath,
+                                        () -> Thread.currentThread().isInterrupted());
+                        var cfgResult = com.evolution.backend.analysis.LocalAnalysisRunner
+                                .ingestLightweightConfig(acquisition.snapshot().orElseThrow(), filesByPath);
+                        var skippedGap = com.evolution.backend.analysis.LocalAnalysisRunner.fastModeSkippedGap(
+                                fastContext, repo, "SYNTAX_FAST_SEMANTIC_SKIPPED",
+                                "CLI --mode=syntax-fast skipped JDK, Maven/Gradle, and deep Java semantics.");
+                        var finalFastGraph = com.evolution.backend.analysis.LocalAnalysisRunner
+                                .augmentSyntaxFastGraph(baseSyntaxGraph, cfgResult, skippedGap);
+                        r.stage = "graph";
+                        progress(r, "[3/3] Saving syntax-fast snapshot…", "[3/3] Lưu snapshot syntax-fast…");
+                        publishedFast = r.storage().publish(finalFastGraph, store -> {});
+                        fastGaps = List.of(skippedGap);
+                        data.put("analysisMode", "SYNTAX_FAST");
+                        data.put("syntaxFast", true);
+                        data.put("evidenceTier", "SYNTAX_ONLY");
+                    } else {
+                        r.stage = "topology-fast";
+                        progress(r, "[2/3] Projecting polyglot topology (--mode=topology-fast)…",
+                                "[2/3] Chiếu topology đa ngôn ngữ…");
+                        var topoPolyglotBytes = new HashMap<ContentDigest, byte[]>();
+                        for (var file : acquisition.files()) {
+                            topoPolyglotBytes.putIfAbsent(file.contentDigest(), file.bytes());
+                        }
+                        try (var attached = artifactSession.attach();
+                             var roIntake = new RepositoryIntake(r.storage().root.resolve("acquisition"), true)) {
+                            polyglot = new PolyglotScan().run(intakeRevision, roIntake, readiness, fastContext,
+                                    languageEvidence, r.storage().root.resolve("semantic-work"),
+                                    () -> Thread.currentThread().isInterrupted(),
+                                    topoPolyglotBytes::get, true,
+                                    roIntake.installedNodeDependencies(intakeRevision),
+                                    incrementalDisabled ? Optional.empty()
+                                            : Optional.of(r.storage().root.resolve("incremental-cache")),
+                                    false);
+                        }
+                        var skippedGap = com.evolution.backend.analysis.LocalAnalysisRunner.fastModeSkippedGap(
+                                fastContext, repo, "TOPOLOGY_FAST_SEMANTIC_SKIPPED",
+                                "CLI --mode=topology-fast skipped JDK, Maven/Gradle, and deep Java semantics.");
+                        var gList = new ArrayList<>(polyglot.gaps());
+                        gList.add(skippedGap);
+                        fastGaps = List.copyOf(gList);
+                        var finalTopoPolyglot = polyglot;
+                        r.stage = "graph";
+                        progress(r, "[3/3] Saving topology-fast snapshot…", "[3/3] Lưu snapshot topology-fast…");
+                        publishedFast = r.storage().publish(fastSnapId, store -> new PolyglotScan()
+                                .projectTopologyFastRoot(finalTopoPolyglot, store, resolvedProfile, skippedGap,
+                                        () -> Thread.currentThread().isInterrupted()));
+                        data.put("polyglot", polyglot.summary());
+                        data.put("analysisMode", "TOPOLOGY_FAST");
+                        data.put("evidenceTier", "TOPOLOGY_SYNTAX_ONLY");
+                    }
+                    Optional<String> selected = autoContext(publishedFast.contexts());
+                    r.storage().select(publishedFast, selected);
+                    if (interactiveDefaults != null) {
+                        interactiveDefaults.graph = null;
+                        interactiveDefaults.context = null;
+                        sessionGraph = null;
+                    }
+                    data.put("graph", publishedFast.graph());
+                    data.put("snapshotSelected", true);
+                    data.put("contexts", contextRows(publishedFast.contexts()));
+                    data.put("selectedContext", selected);
+                    data.put("gapSummary", graphGapSummary(publishedFast, fastGaps.size()));
+                    return emit(r, "scan", envelope(data), 3);
+                }
+
                 var verifiedPolyglotBytes = new HashMap<ContentDigest, byte[]>();
                 for (var file : acquisition.files()) {
                     String p = file.path();

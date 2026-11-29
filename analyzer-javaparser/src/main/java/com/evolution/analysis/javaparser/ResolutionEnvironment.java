@@ -26,11 +26,14 @@ import java.util.zip.ZipFile;
 
 /** Sources, platform loader and verified JAR snapshots only; no application classloader or directory scanning. */
 public final class ResolutionEnvironment {
-    private static final WeightedLruCache<PlatformCacheKey, AsmBytecodeIndex> PLATFORM_CACHE = new WeightedLruCache<>(384L << 20);
+    private static final WeightedLruCache<PlatformCacheKey, AsmBytecodeIndex> PLATFORM_CACHE = new WeightedLruCache<>(512L << 20);
     private static final WeightedLruCache<JarCacheKey, AsmBytecodeIndex> JAR_CACHE = new WeightedLruCache<>(512L << 20);
     private static final GroupIndexLruCache GROUP_INDEX_CACHE = new GroupIndexLruCache(128L << 20);
     private static final AtomicLong ARCHIVE_BUILDS = new AtomicLong();
     private static volatile RuntimeModulesDigest cachedRuntimeModules;
+
+    private record StatVerifiedDigestKey(Path realPath, long size, long mtimeNanos, Object fileKey) {}
+    private static final ConcurrentHashMap<StatVerifiedDigestKey, ContentDigest> VERIFIED_PATH_STAT_CACHE = new ConcurrentHashMap<>(256);
 
     /**
      * Scoped per-job artifact SHA-256 verification cache unified with {@link com.evolution.analysis.input.VerifiedArtifactSession}.
@@ -171,6 +174,7 @@ public final class ResolutionEnvironment {
             CombinedTypeSolver.ExceptionHandlers.IGNORE_NONE, List.of(), platformSolverCache);
     final MemoryTypeSolver androidProject = new MemoryTypeSolver();
     final MemoryTypeSolver androidPlatform = new MemoryTypeSolver();
+    final MemoryTypeSolver passiveGeneratedStubs = new MemoryTypeSolver();
     final ExplicitImportTypeSolver explicitImports = new ExplicitImportTypeSolver();
     final CombinedTypeSolver solver = new CombinedTypeSolver(
             CombinedTypeSolver.ExceptionHandlers.IGNORE_NONE, List.of(project, platform), rootSolverCache);
@@ -367,6 +371,7 @@ public final class ResolutionEnvironment {
             }
             solver.add(androidProject);
             solver.add(androidPlatform);
+            solver.add(passiveGeneratedStubs);
             if (request.sourceRecovery()) {
                 solver.add(explicitImports);
             }
@@ -410,6 +415,17 @@ public final class ResolutionEnvironment {
             MemoryTypeSolver workerAndroidProject,
             MemoryTypeSolver workerAndroidPlatform,
             ExplicitImportTypeSolver workerExplicitImports) {
+        return buildIsolatedWorkerSolver(workerProjectSolver, workerReactorSolvers,
+                workerAndroidProject, workerAndroidPlatform, null, workerExplicitImports);
+    }
+
+    CombinedTypeSolver buildIsolatedWorkerSolver(
+            TypeSolver workerProjectSolver,
+            Map<Integer, TypeSolver> workerReactorSolvers,
+            MemoryTypeSolver workerAndroidProject,
+            MemoryTypeSolver workerAndroidPlatform,
+            MemoryTypeSolver workerPassiveStubs,
+            ExplicitImportTypeSolver workerExplicitImports) {
         var workerPlatformCache = new StrongTypeSolverCache();
         var workerPlatform = new CombinedTypeSolver(
                 CombinedTypeSolver.ExceptionHandlers.IGNORE_NONE, List.of(), workerPlatformCache);
@@ -448,6 +464,9 @@ public final class ResolutionEnvironment {
         }
         if (workerAndroidPlatform != null) {
             workerRoot.add(workerAndroidPlatform);
+        }
+        if (workerPassiveStubs != null) {
+            workerRoot.add(workerPassiveStubs);
         }
         if (request.sourceRecovery() && workerExplicitImports != null) {
             workerRoot.add(workerExplicitImports);
@@ -571,8 +590,7 @@ public final class ResolutionEnvironment {
                 session.verifiedDigests.put(path, verified.digest());
                 return;
             }
-            ContentDigest computed = computeDigest(path);
-            session.diskHashCount.incrementAndGet();
+            ContentDigest computed = statVerifiedDigest(path, session);
             if (!expected.equals(computed)) {
                 throw new FrontendInputException("frontend.artifact-digest", "Artifact bytes differ from the manifest");
             }
@@ -590,6 +608,25 @@ public final class ResolutionEnvironment {
         if (!expected.equals(computeDigest(path))) {
             throw new FrontendInputException("frontend.artifact-digest", "Artifact bytes differ from the manifest");
         }
+    }
+
+    private static ContentDigest statVerifiedDigest(Path path, VerificationSession session) throws IOException {
+        Path real = path.toRealPath(LinkOption.NOFOLLOW_LINKS);
+        var attrs = Files.readAttributes(real, java.nio.file.attribute.BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        long mtimeNanos = attrs.lastModifiedTime().toInstant().toEpochMilli() * 1_000_000L
+                + (attrs.lastModifiedTime().toInstant().getNano() % 1_000_000L);
+        var statKey = new StatVerifiedDigestKey(real, attrs.size(), mtimeNanos, attrs.fileKey());
+        ContentDigest cached = VERIFIED_PATH_STAT_CACHE.get(statKey);
+        if (cached != null) {
+            session.sessionHitCount.incrementAndGet();
+            return cached;
+        }
+        ContentDigest computed = computeDigest(real);
+        session.diskHashCount.incrementAndGet();
+        if (VERIFIED_PATH_STAT_CACHE.size() < 1024) {
+            VERIFIED_PATH_STAT_CACHE.putIfAbsent(statKey, computed);
+        }
+        return computed;
     }
 
     private static void verify(ContentDigest expected, byte[] bytes) {
@@ -1221,15 +1258,23 @@ public final class ResolutionEnvironment {
     }
 
     boolean isRecoveryScaffold(com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration type) {
-        return isRecoveryScaffold(type, androidProject, androidPlatform);
+        return isRecoveryScaffold(type, androidProject, androidPlatform, passiveGeneratedStubs);
     }
 
     boolean isRecoveryScaffold(
             com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration type,
             MemoryTypeSolver activeAndroidProject,
             MemoryTypeSolver activeAndroidPlatform) {
+        return isRecoveryScaffold(type, activeAndroidProject, activeAndroidPlatform, passiveGeneratedStubs);
+    }
+
+    boolean isRecoveryScaffold(
+            com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration type,
+            MemoryTypeSolver activeAndroidProject,
+            MemoryTypeSolver activeAndroidPlatform,
+            MemoryTypeSolver activePassiveStubs) {
         if (type instanceof ExplicitImportTypeSolver.ExplicitImportTypeDeclaration) return true;
-        for (var memory : List.of(activeAndroidProject, activeAndroidPlatform)) {
+        for (var memory : new MemoryTypeSolver[] { activeAndroidProject, activeAndroidPlatform, activePassiveStubs }) {
             if (memory == null) continue;
             var candidate = memory.tryToSolveType(type.getQualifiedName());
             if (!candidate.isSolved()) continue;
@@ -1240,13 +1285,22 @@ public final class ResolutionEnvironment {
     }
 
     Origin origin(String qualifiedName) {
-        return origin(qualifiedName, androidProject, androidPlatform, explicitImports);
+        return origin(qualifiedName, androidProject, androidPlatform, passiveGeneratedStubs, explicitImports);
     }
 
     Origin origin(
             String qualifiedName,
             MemoryTypeSolver activeAndroidProject,
             MemoryTypeSolver activeAndroidPlatform,
+            ExplicitImportTypeSolver activeExplicitImports) {
+        return origin(qualifiedName, activeAndroidProject, activeAndroidPlatform, passiveGeneratedStubs, activeExplicitImports);
+    }
+
+    Origin origin(
+            String qualifiedName,
+            MemoryTypeSolver activeAndroidProject,
+            MemoryTypeSolver activeAndroidPlatform,
+            MemoryTypeSolver activePassiveStubs,
             ExplicitImportTypeSolver activeExplicitImports) {
         if (isKnownInPlatform(qualifiedName)) return origin(EntityOrigin.JDK, platformEntry);
         Artifact selectedArtifact = firstArtifact(qualifiedName);
@@ -1259,6 +1313,7 @@ public final class ResolutionEnvironment {
         }
         if ((activeAndroidProject != null && activeAndroidProject.tryToSolveType(qualifiedName).isSolved())
                 || (activeAndroidPlatform != null && activeAndroidPlatform.tryToSolveType(qualifiedName).isSolved())
+                || (activePassiveStubs != null && activePassiveStubs.tryToSolveType(qualifiedName).isSolved())
                 || (activeExplicitImports != null && activeExplicitImports.isRecoveredType(qualifiedName)))
             throw new com.github.javaparser.resolution.UnsolvedSymbolException(qualifiedName);
         throw new IllegalArgumentException("selected declaration has no verified origin");
@@ -1300,13 +1355,22 @@ public final class ResolutionEnvironment {
     }
 
     com.evolution.analysis.contract.semantic.Derivation nativeDerivation(String qualifiedName) {
-        return nativeDerivation(qualifiedName, androidProject, androidPlatform, explicitImports);
+        return nativeDerivation(qualifiedName, androidProject, androidPlatform, passiveGeneratedStubs, explicitImports);
     }
 
     com.evolution.analysis.contract.semantic.Derivation nativeDerivation(
             String qualifiedName,
             MemoryTypeSolver activeAndroidProject,
             MemoryTypeSolver activeAndroidPlatform,
+            ExplicitImportTypeSolver activeExplicitImports) {
+        return nativeDerivation(qualifiedName, activeAndroidProject, activeAndroidPlatform, passiveGeneratedStubs, activeExplicitImports);
+    }
+
+    com.evolution.analysis.contract.semantic.Derivation nativeDerivation(
+            String qualifiedName,
+            MemoryTypeSolver activeAndroidProject,
+            MemoryTypeSolver activeAndroidPlatform,
+            MemoryTypeSolver activePassiveStubs,
             ExplicitImportTypeSolver activeExplicitImports) {
         if (!isKnownInPlatform(qualifiedName)) {
             Artifact art = firstArtifact(qualifiedName);
@@ -1326,6 +1390,12 @@ public final class ResolutionEnvironment {
             return new com.evolution.analysis.contract.semantic.Derivation(
                     com.evolution.analysis.contract.semantic.DerivationKind.DERIVED,
                     new com.evolution.analysis.contract.common.VersionedIdentifier("java.android-synthetic-recovery", "m8.4-v1"),
+                    List.of(request.manifest().snapshot().identity().value()));
+        }
+        if (activePassiveStubs != null && activePassiveStubs.tryToSolveType(qualifiedName).isSolved()) {
+            return new com.evolution.analysis.contract.semantic.Derivation(
+                    com.evolution.analysis.contract.semantic.DerivationKind.DERIVED,
+                    PassiveGeneratedStubSynthesizer.PROVIDER,
                     List.of(request.manifest().snapshot().identity().value()));
         }
         if ((activeAndroidPlatform != null && activeAndroidPlatform.tryToSolveType(qualifiedName).isSolved())

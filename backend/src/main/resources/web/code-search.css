@@ -235,6 +235,12 @@
   color: var(--warn);
 }
 
+.evo-trust-badge.is-synthetic-passive {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px dashed rgba(245, 158, 11, 0.55);
+  color: #f59e0b;
+}
+
 .evo-trust-badge.is-advisory {
   background: var(--cyan-s);
   border: 1px dashed color-mix(in srgb, var(--cyan) 55%, transparent);
@@ -397,6 +403,7 @@
 }
 
 :root[data-theme=light] .evo-trust-badge.is-source-syntax,
+:root[data-theme=light] .evo-trust-badge.is-synthetic-passive,
 :root[data-theme=light] .evo-cs-redact-pill,
 :root[data-theme=light] .evo-rrf-pill.is-trigram {
   color: var(--raw-amber-700, #7c3d04);

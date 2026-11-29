@@ -134,6 +134,8 @@
             <label class="control-field" id="analysis-mode-field" hidden>
               <span>Analysis depth</span>
               <select id="analysis-mode" aria-describedby="analysis-mode-note">
+                <option value="SYNTAX_FAST">Syntax-fast (&lt;10s, Tree-sitter + config)</option>
+                <option value="TOPOLOGY_FAST">Topology-fast (Polyglot + Compose/K8s)</option>
                 <option value="FAST_ARCHITECTURE" selected>Quick analysis</option>
                 <option value="FULL">Deep analysis</option>
               </select>

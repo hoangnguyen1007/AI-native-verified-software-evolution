@@ -15,6 +15,8 @@ public enum TrustTier {
     SPRING_SAT,
     /** Passive syntax-only CST/AST extraction without compiler/typechecker binding. */
     SOURCE_SYNTAX,
+    /** Passive deterministic stub synthesis (--build=off) for annotation-processed/generated code (Lombok, MapStruct, Proto, OpenAPI). */
+    SYNTHETIC_GENERATED_PASSIVE,
     /** Quarantined deterministic non-code & heuristic cross-layer overlays (never enters canonical KnowledgeGraph). */
     ADVISORY_UNVERIFIED
 }

@@ -269,7 +269,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
     private record PlatformCacheKey(Path jdk, int release) {
     }
 
-    private static final int PLATFORM_CACHE_CAPACITY = 6;
+    private static final int PLATFORM_CACHE_CAPACITY = 16;
     private static final Map<PlatformCacheKey, PlatformSymbolResult> PLATFORM_CACHE = Collections
             .synchronizedMap(new LinkedHashMap<>(8, 0.75f, true) {
                 @Override
@@ -827,6 +827,11 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         boolean progressiveEnabled = control.supportsProgressivePreviews()
                 && !Boolean.getBoolean("evo.progressive.disabled")
                 && acquisition.snapshot().isPresent();
+        var snapshotId = acquisition.snapshot().orElseThrow().identity();
+        if (control.mode().skipsJavaSemanticAnalysis()) {
+            return runFastNonJavaSemanticMode(acquisition, readiness, verifiedInventory, deltaCtx,
+                    artifactSession, localSourceRoot, control);
+        }
         var cache = safe(input.mavenCache());
         boolean fast = control.mode().isFastArchitecture();
         var platform = acquirePlatform(safe(input.jdk()), input.release());
@@ -845,7 +850,6 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             resolvedAndroidSdk = Optional.of(safe(nativeConfig.androidSdk().orElseThrow()));
         }
         var languageEvidence = loadSemanticPublication(localSourceRoot, control);
-        var snapshotId = acquisition.snapshot().orElseThrow().identity();
 
         var deltaCache = incrementalEnabled ? sharedCaches.buildDelta().forRun() : null;
         var beforeBuildStats = sharedCaches.buildDelta().stats();
@@ -1126,29 +1130,13 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                 if (!progressiveEnabled || finalStage1Skeleton == null) {
                     return;
                 }
-                // Build partial module graph OUTSIDE stage2Lock so parallel JavaParser workers never stall each other.
-                KnowledgeGraph builtModuleGraph = null;
-                if (stage2ModuleGraphSlots.getAndIncrement() < MAX_STAGE2_PREVIEW_GRAPHS) {
-                    try {
-                        builtModuleGraph = new CanonicalGraphBuilder().build(
-                                manifest, result, List.of(), List.of(), fast);
-                    } catch (RuntimeException ignored) {
-                        /* Best-effort partial context projection; authoritative Stage 3 remains unaffected. */
-                    }
-                }
                 boolean firstCompletion;
-                List<String> completedList;
-                List<String> pendingList;
-                List<KnowledgeGraph> graphsSnapshot;
-                int totalCtx;
+                boolean claimBuildSlot = false;
                 long now = System.nanoTime();
                 stage2Lock.lock();
                 try {
                     stage2CompletedModules.add(modulePath);
                     stage2PendingModules.remove(modulePath);
-                    if (builtModuleGraph != null && stage2ModuleGraphs.size() < MAX_STAGE2_PREVIEW_GRAPHS) {
-                        stage2ModuleGraphs.add(builtModuleGraph);
-                    }
                     firstCompletion = stage2CompletedModules.size() == 1;
                     boolean shouldPublish = firstCompletion
                             || (now - lastStage2PublishNanos[0] >= stage2IntervalNanos);
@@ -1156,6 +1144,31 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                         return;
                     }
                     lastStage2PublishNanos[0] = now;
+                    if (stage2ModuleGraphs.size() < MAX_STAGE2_PREVIEW_GRAPHS) {
+                        claimBuildSlot = stage2ModuleGraphSlots.getAndIncrement() < MAX_STAGE2_PREVIEW_GRAPHS;
+                    }
+                } finally {
+                    stage2Lock.unlock();
+                }
+                // Build partial module graph OUTSIDE stage2Lock so parallel JavaParser workers never stall each other.
+                KnowledgeGraph builtModuleGraph = null;
+                if (claimBuildSlot) {
+                    try {
+                        builtModuleGraph = new CanonicalGraphBuilder().build(
+                                manifest, result, List.of(), List.of(), fast);
+                    } catch (RuntimeException ignored) {
+                        /* Best-effort partial context projection; authoritative Stage 3 remains unaffected. */
+                    }
+                }
+                List<String> completedList;
+                List<String> pendingList;
+                List<KnowledgeGraph> graphsSnapshot;
+                int totalCtx;
+                stage2Lock.lock();
+                try {
+                    if (builtModuleGraph != null && stage2ModuleGraphs.size() < MAX_STAGE2_PREVIEW_GRAPHS) {
+                        stage2ModuleGraphs.add(builtModuleGraph);
+                    }
                     completedList = List.copyOf(stage2CompletedModules);
                     pendingList = List.copyOf(stage2PendingModules);
                     graphsSnapshot = List.copyOf(stage2ModuleGraphs);
@@ -1422,9 +1435,18 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                     captured.repository(), captured.build(), captured.ingestion(), captured.spring(),
                     captured.issues(), List.copyOf(gaps), captured.acquisition(), captured.javaEvidence());
 
-            Map<Path, ContentDigest> preverifiedMemo = deltaCache != null
-                    ? deltaCache.runVerifiedDigestMemo()
-                    : null;
+            var preverifiedMemo = new HashMap<Path, ContentDigest>(
+                    deltaCache != null ? deltaCache.runVerifiedDigestMemo() : Map.of());
+            for (var platformResult : allPlatforms) {
+                platformResult.platform().ifPresent(platformView -> {
+                    for (var artifact : platformView.artifacts()) {
+                        preverifiedMemo.putIfAbsent(artifact.path(), artifact.contentDigest());
+                        preverifiedMemo.putIfAbsent(
+                                artifact.path().toAbsolutePath().normalize(),
+                                artifact.contentDigest());
+                    }
+                });
+            }
             var projectionProfile = control.projectionProfile();
 
             if (useDiskSpill && graphStoreDirectory.isPresent()) {
@@ -1894,6 +1916,255 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         if (value <= 0L)
             return 0;
         return (int) Math.min(Integer.MAX_VALUE, value);
+    }
+
+    private AnalysisJobs.RunResult runFastNonJavaSemanticMode(
+            RepositoryAcquisitionResult acquisition,
+            ReadinessPlan readiness,
+            boolean verifiedInventory,
+            AcquisitionDeltaContext deltaCtx,
+            VerifiedArtifactSession artifactSession,
+            Optional<Path> localSourceRoot,
+            Progress control) throws Exception {
+        boolean incrementalEnabled = !Boolean.getBoolean("evo.incremental.disabled");
+        var snapshotId = acquisition.snapshot().orElseThrow().identity();
+        var evContext = EvidenceContext.forSnapshot(snapshotId);
+        var projectionProfile = control.projectionProfile();
+        Optional<ContentDigest> reuseKey = Optional.empty();
+        if (verifiedInventory) {
+            reuseKey = Optional.of(CanonicalJson.sha256(List.of(
+                    "workbench-fast-nonjava-mode:v1",
+                    acquisition.identity(),
+                    readiness.identity(),
+                    control.mode().name(),
+                    projectionProfileName(projectionProfile),
+                    input.policy().map(p -> List.of(ContentDigest.sha256(p.bytes()), p.scoreScope())).orElse(List.of()))));
+            var reusable = control.reuse(reuseKey.orElseThrow());
+            if (reusable.isPresent()) {
+                return reusable.orElseThrow();
+            }
+        }
+
+        control.stage(AnalysisJobs.Stage.ANALYSIS);
+        control.checkpoint();
+        KnowledgeGraph graph;
+        var gaps = new ArrayList<CapabilityGapRecord>();
+        long polyHits = 0L;
+        long polyMisses = 0L;
+
+        if (control.mode().isSyntaxFast()) {
+            var filesByPath = new TreeMap<String, byte[]>();
+            for (var file : acquisition.files()) {
+                if (file.path() != null && file.size() <= 16L * 1024 * 1024) {
+                    filesByPath.put(file.path(), file.bytes());
+                }
+            }
+            control.reportProgress(0, Math.max(1, filesByPath.size()),
+                    "Running Tree-sitter 2-pass syntax-fast scan");
+            KnowledgeGraph baseSyntaxGraph = new StaticPolyglotScan().buildSyntaxFastGraph(
+                    input.repository(), snapshotId, filesByPath, control);
+            var cfgResult = ingestLightweightConfig(acquisition.snapshot().orElseThrow(), filesByPath);
+            CapabilityGapRecord skippedGap = fastModeSkippedGap(
+                    evContext, input.repository(),
+                    "SYNTAX_FAST_SEMANTIC_SKIPPED",
+                    "Syntax-fast profile executed 2-pass Tree-sitter & config indexing only; JDK, Maven/Gradle, and deep Java semantics were skipped.");
+            gaps.add(skippedGap);
+            graph = augmentSyntaxFastGraph(baseSyntaxGraph, cfgResult, skippedGap);
+            control.reportProgress(Math.max(1, filesByPath.size()), Math.max(1, filesByPath.size()),
+                    "Syntax-fast index complete");
+        } else {
+            var languageEvidence = loadSemanticPublication(localSourceRoot, control);
+            var verifiedPolyglotBytes = extractPolyglotBytes(acquisition);
+            var incrementalRoot = incrementalEnabled
+                    ? Optional.of(intakeDirectory.resolve("incremental-cache"))
+                    : Optional.<Path>empty();
+            PolyglotScan.Result polyglot;
+            try (var attached = artifactSession.attach();
+                 var roIntake = new RepositoryIntake(intakeDirectory, true)) {
+                polyglot = new PolyglotScan().run(
+                        control.id(), roIntake, readiness, evContext, languageEvidence,
+                        intakeDirectory.resolve("semantic-work"), control,
+                        digest -> {
+                            var f = verifiedPolyglotBytes.get(digest);
+                            return f == null ? null : f.bytes();
+                        },
+                        true, roIntake.installedNodeDependencies(control.id()), incrementalRoot);
+            }
+            polyHits = polyglot.syntax().cacheHits();
+            polyMisses = polyglot.syntax().cacheMisses();
+            gaps.addAll(polyglot.gaps());
+            CapabilityGapRecord skippedGap = fastModeSkippedGap(
+                    evContext, input.repository(),
+                    "TOPOLOGY_FAST_SEMANTIC_SKIPPED",
+                    "Topology-fast profile projected polyglot, Compose/K8s, and config topology only; JDK, Maven/Gradle, and deep Java semantics were skipped.");
+            gaps.add(skippedGap);
+            var memStore = GraphProjectionStore.memory();
+            new PolyglotScan().projectTopologyFastRoot(polyglot, memStore, projectionProfile, skippedGap, control);
+            graph = materializeStoreGraph(snapshotId, memStore);
+        }
+
+        control.stage(AnalysisJobs.Stage.GRAPH);
+        control.checkpoint();
+        var reports = evaluateOptionalPolicyOnGraph(graph, control, gaps);
+        var summary = buildIncrementalSummary(incrementalEnabled, deltaCtx,
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                polyHits, polyMisses, 0, graph.contexts().size());
+        control.recordIncrementalMetrics(toIncrementalMetrics(summary));
+        if (incrementalEnabled) {
+            sharedCaches.recordPublished(input.repository(), graph.snapshot(), graph.identity(), control.id());
+        }
+
+        boolean shouldSpill = graphStoreDirectory.isPresent()
+                && UniversalArchitecturePipeline.shouldUseDiskSpill(
+                        acquisition.files().stream().mapToLong(com.evolution.analysis.acquisition.AcquiredFile::size).sum(),
+                        acquisition.files().size(), 0);
+        if (shouldSpill) {
+            var storeDir = graphStoreDirectory.orElseThrow();
+            var pagesStore = new PartitionedGraphStore(storeDir.resolve("graph-pages"));
+            var pub = pagesStore.build(graph, storeDir, control, store -> {});
+            return new AnalysisJobs.Outcome(AnalysisJobs.Completion.PARTIAL, Optional.empty(), reports,
+                    List.copyOf(gaps), Optional.of(acquisition.identity()), Optional.empty(),
+                    inputProblems(acquisition), Optional.of(pub.graph()),
+                    (int) Math.min(Integer.MAX_VALUE, pub.gapNodes()));
+        }
+        return new AnalysisJobs.Outcome(AnalysisJobs.Completion.PARTIAL, Optional.of(graph), reports,
+                List.copyOf(gaps), Optional.of(acquisition.identity()), Optional.empty(),
+                inputProblems(acquisition));
+    }
+
+    public static ConfigDataIngestion.Result ingestLightweightConfig(
+            com.evolution.analysis.contract.source.RepositorySnapshot snapshot,
+            Map<String, byte[]> filesByPath) {
+        var docByPath = new HashMap<String, com.evolution.analysis.contract.source.SourceDocument>();
+        snapshot.documents().forEach(d -> docByPath.put(d.path(), d));
+        var cfgSources = new TreeMap<String, com.evolution.analysis.frontend.SourceInput>();
+        for (var e : filesByPath.entrySet()) {
+            String path = e.getKey();
+            String lower = path.toLowerCase(Locale.ROOT);
+            if (e.getValue().length <= 262_144 && (lower.endsWith(".yml") || lower.endsWith(".yaml")
+                    || lower.endsWith(".properties") || lower.endsWith(".xml"))) {
+                var doc = docByPath.get(path);
+                if (doc != null) {
+                    cfgSources.put(path, new com.evolution.analysis.frontend.SourceInput(doc, e.getValue()));
+                }
+            }
+        }
+        if (cfgSources.isEmpty()) {
+            return new ConfigDataIngestion.Result(
+                    ContentDigest.sha256Utf8("empty-config"), List.of(), Map.of(),
+                    List.of(), Optional.empty(), List.of(), List.of());
+        }
+        return new ConfigDataIngestion().ingest(
+                new RepositoryInputs(snapshot, cfgSources),
+                ConfigDataIngestion.Policy.defaults());
+    }
+
+    public static KnowledgeGraph augmentSyntaxFastGraph(
+            KnowledgeGraph baseGraph,
+            ConfigDataIngestion.Result cfgResult,
+            CapabilityGapRecord skippedGap) {
+        String ctx = baseGraph.contexts().isEmpty()
+                ? baseGraph.snapshot().value()
+                : baseGraph.contexts().getFirst().identity();
+        var evidenceById = new LinkedHashMap<ContentDigest, GraphEvidence>();
+        baseGraph.evidence().forEach(ev -> evidenceById.put(ev.identity(), ev));
+        var nodes = new ArrayList<>(baseGraph.nodes());
+        if (cfgResult != null && !cfgResult.documents().isEmpty()) {
+            var cfgEv = GraphEvidence.capture("spring.config-data-summary", Map.of(
+                    "trustTier", com.evolution.analysis.contract.semantic.TrustTier.SOURCE_SYNTAX.name(),
+                    "configIdentity", cfgResult.identity().value(),
+                    "documents", cfgResult.documents().size(),
+                    "propertyCount", cfgResult.properties().size()));
+            evidenceById.putIfAbsent(cfgEv.identity(), cfgEv);
+            String cfgNodeId = KnowledgeGraph.derivedIdentity("syntax-fast-config", List.of(cfgResult.identity()));
+            nodes.add(new KnowledgeGraph.Node(cfgNodeId, ctx, "CONFIGURATION", List.of(cfgEv.identity())));
+        }
+        if (skippedGap != null) {
+            var gapEv = GraphEvidence.capture("evidence.gap", skippedGap);
+            evidenceById.putIfAbsent(gapEv.identity(), gapEv);
+            nodes.add(new KnowledgeGraph.Node(
+                    skippedGap.gapIdentity().value(), ctx, "CAPABILITY_GAP", List.of(gapEv.identity())));
+        }
+        return new KnowledgeGraph(baseGraph.snapshot(), baseGraph.contexts(),
+                List.copyOf(nodes), baseGraph.edges(), List.copyOf(evidenceById.values()));
+    }
+
+    public static KnowledgeGraph materializeStoreGraph(SnapshotIdentity snapshotId, GraphProjectionStore store) {
+        var contexts = List.copyOf(store.records("contexts", GraphSnapshotCodec::context).values());
+        var nodes = List.copyOf(store.records("nodes", GraphSnapshotCodec::node).values());
+        var edges = List.copyOf(store.records("edges", GraphSnapshotCodec::edge).values());
+        var evidence = List.copyOf(store.records("evidence", GraphSnapshotCodec::evidence).values());
+        return new KnowledgeGraph(snapshotId, contexts, nodes, edges, evidence);
+    }
+
+    public static CapabilityGapRecord fastModeSkippedGap(
+            EvidenceContext evContext,
+            RepositoryIdentity repository,
+            String reasonCode,
+            String explanation) {
+        var subject = new EvidenceSubject(EvidenceSubject.Kind.REPOSITORY, repository.value());
+        var ref = ProviderObservationReference.create(
+                POLICY_EVALUATION_PROVIDER, "analysis.mode-profile",
+                ContentDigest.sha256Utf8(evContext.snapshotIdentity().value()), ContentDigest.sha256Utf8(reasonCode));
+        var req = new EvidenceRequirement(
+                EvidenceRequirement.Kind.CONFIGURATION, "analysis.full-semantic",
+                List.of(subject), EvidenceRequirement.AuthorizationClass.PASSIVE, List.of(explanation));
+        return CapabilityGapRecord.create(
+                evContext, POLICY_EVALUATION_PROVIDER, "analysis.mode-profile", reasonCode,
+                subject, List.of(), List.of(ref), List.of(req), List.of(),
+                List.of(new AffectedOutput(AffectedOutput.Kind.ANALYSIS_COVERAGE, "java.semantic-frontend")),
+                List.of(), List.of(), List.of(explanation));
+    }
+
+    private List<PublishedReports.Report> evaluateOptionalPolicyOnGraph(
+            KnowledgeGraph graph, Progress control, List<CapabilityGapRecord> gaps) {
+        var reports = new ArrayList<PublishedReports.Report>();
+        if (input.policy().isEmpty()) {
+            return reports;
+        }
+        control.stage(AnalysisJobs.Stage.POLICY);
+        var selected = input.policy().orElseThrow();
+        try {
+            var compiled = new PolicyCompiler().compile(selected.bytes(),
+                    EvidenceContext.forSnapshot(graph.snapshot()), PolicyCompiler.Limits.defaults());
+            gaps.addAll(compiled.gaps());
+            var guard = ArchitectureQueryService.operationalGuard(control, 0, 8_000_000);
+            var queries = new ArchitectureMetricsService(graph, ArchitectureMetric.Limits.defaults(), guard,
+                    Optional.empty(), List.of()).queries();
+            for (var context : graph.contexts()) {
+                control.checkpoint();
+                try {
+                    var plan = new PolicyGraphMapper().bind(compiled, queries, context.identity(),
+                            PolicyGraphMapper.Limits.defaults());
+                    var evaluation = new PolicyEvaluator().evaluate(compiled, plan, queries,
+                            PolicyEvaluation.Limits.defaults());
+                    var metrics = new PolicyMetricsService().compute(compiled, plan, evaluation, queries,
+                            PolicyMetrics.Limits.defaults());
+                    var score = new ArchitectureAssessmentService().assess(metrics, evaluation, queries,
+                            Optional.of(ArchitectureScoreModel.candidate(selected.scoreScope())),
+                            plan.limits().query(),
+                            ArchitectureMetric.Limits.defaults(), ArchitectureAssessment.Limits.defaults());
+                    reports.add(new PublishedReports.Report(evaluation, Optional.of(metrics), Optional.of(score)));
+                    gaps.addAll(plan.gaps());
+                    gaps.addAll(evaluation.gaps());
+                    gaps.addAll(metrics.gaps());
+                    gaps.addAll(score.gaps());
+                } catch (CancellationException cancelled) {
+                    throw cancelled;
+                } catch (RuntimeException failure) {
+                    gaps.add(policyDegradedGap(graph.identity(), graph.snapshot(),
+                            new EvidenceSubject(EvidenceSubject.Kind.CONFIGURATION, context.identity()),
+                            selected.scoreScope().name(), failure));
+                }
+            }
+        } catch (CancellationException cancelled) {
+            throw cancelled;
+        } catch (RuntimeException failure) {
+            gaps.add(policyDegradedGap(graph.identity(), graph.snapshot(),
+                    new EvidenceSubject(EvidenceSubject.Kind.REPOSITORY, input.repository().value()),
+                    selected.scoreScope().name(), failure));
+        }
+        return reports;
     }
 
     private static CapabilityGapRecord policyDegradedGap(ContentDigest graphId, SnapshotIdentity snapshot,

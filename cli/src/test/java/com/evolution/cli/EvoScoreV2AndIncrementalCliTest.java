@@ -551,6 +551,15 @@ class EvoScoreV2AndIncrementalCliTest {
                 "--mode=syntax-fast", "--json");
         assertEquals(syntaxFastScan.code(), syntaxFastAnalyze.code(), syntaxFastAnalyze::err);
         assertEquals(syntaxFastScan.out(), syntaxFastAnalyze.out());
+
+        // `evo scan --mode=topology-fast` short-circuits Java/Maven and reports TOPOLOGY_FAST
+        var topologyFastScan = run(ws, "scan", repo.toString(), "-w", ws.toString(),
+                "--maven-cache", cache.toString(), "--offline", "--build", "off",
+                "--mode=topology-fast", "--json");
+        assertTrue(topologyFastScan.code() == 0 || topologyFastScan.code() == 3, topologyFastScan::err);
+        assertEquals("TOPOLOGY_FAST", topologyFastScan.data().get("analysisMode"));
+        assertEquals("TOPOLOGY_SYNTAX_ONLY", topologyFastScan.data().get("evidenceTier"));
+        assertFalse(topologyFastScan.data().containsKey("syntaxFast"));
     }
 
     private static byte[] buildStarterAutoConfigBytecode() {

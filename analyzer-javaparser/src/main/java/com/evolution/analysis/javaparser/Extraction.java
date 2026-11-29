@@ -84,6 +84,7 @@ final class Extraction {
     private com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver activeSolver;
     private com.github.javaparser.symbolsolver.resolution.typesolvers.MemoryTypeSolver activeAndroidProject;
     private com.github.javaparser.symbolsolver.resolution.typesolvers.MemoryTypeSolver activeAndroidPlatform;
+    private com.github.javaparser.symbolsolver.resolution.typesolvers.MemoryTypeSolver activePassiveStubs;
     private ExplicitImportTypeSolver activeExplicitImports;
     private final Map<CompilationUnit, Unit> units = new IdentityHashMap<>();
     private final Map<Unit, Unit> retainedFullUnits = new IdentityHashMap<>();
@@ -155,6 +156,7 @@ final class Extraction {
     private boolean reactorResolutionDegraded;
     final LombokExtraction lombok = new LombokExtraction(this);
     private final AndroidSyntheticDeclarations android = new AndroidSyntheticDeclarations();
+    private final PassiveGeneratedStubSynthesizer passiveStubs = new PassiveGeneratedStubSynthesizer();
     private final HttpClientConstants.WrapperFoldingIndex.Builder wrapperIndexBuilder = HttpClientConstants.WrapperFoldingIndex.builder();
     private HttpClientConstants.WrapperFoldingIndex wrapperIndex;
     private NativeMemberExtraction nativeMembers;
@@ -221,6 +223,7 @@ final class Extraction {
         this.activeSolver = sharedEnvironment.solver;
         this.activeAndroidProject = sharedEnvironment.androidProject;
         this.activeAndroidPlatform = sharedEnvironment.androidPlatform;
+        this.activePassiveStubs = sharedEnvironment.passiveGeneratedStubs;
         this.activeExplicitImports = sharedEnvironment.explicitImports;
         diagnostics.addAll(environment.diagnostics);
     }
@@ -322,7 +325,7 @@ final class Extraction {
                     Set.copyOf(duplicateDeclarations),
                     Map.copyOf(nextUnitEntries),
                     Map.copyOf(reactorAbis),
-                    android.isAndroidUsed(),
+                    android.isAndroidUsed() || passiveStubs.synthesizedCount() > 0,
                     request.sourceRecovery() ? activeExplicitImports.materializedSignatures() : Map.of()));
         }
         progress.onModuleCompleted(
@@ -509,14 +512,17 @@ final class Extraction {
                 }));
             }
 
+            var workerPassiveStubs = new com.github.javaparser.symbolsolver.resolution.typesolvers.MemoryTypeSolver();
             worker.activeSolver = environment.buildIsolatedWorkerSolver(
                     workerProjectSolver, workerReactorSolvers, workerAndroidProject, workerAndroidPlatform,
-                    workerExplicitImports);
+                    workerPassiveStubs, workerExplicitImports);
             worker.activeAndroidProject = workerAndroidProject;
             worker.activeAndroidPlatform = workerAndroidPlatform;
+            worker.activePassiveStubs = workerPassiveStubs;
             worker.activeExplicitImports = workerExplicitImports;
             workerSymbolSolverRef[0] = new JavaSymbolSolver(worker.activeSolver);
             android.populateWorkerSolvers(workerAndroidProject, workerAndroidPlatform, workerSymbolSolverRef[0]);
+            passiveStubs.populateWorkerSolvers(workerPassiveStubs, workerSymbolSolverRef[0]);
             worker.nativeMembers = new NativeMemberExtraction(worker, request, environment);
             workerImplicitRef[0] = new ImplicitExtraction(worker);
             JavaParser workerParser = worker.parser();
@@ -1097,7 +1103,8 @@ final class Extraction {
                 return Optional.empty();
             }
             android.observeUnit(raw.ast());
-            if (android.isAndroidUsed()) {
+            passiveStubs.observeUnit(raw.ast());
+            if (android.isAndroidUsed() || passiveStubs.isActive()) {
                 incrementalStats = ModuleIncrementalCache.IncrementalStats.cold(0, "android-detected-in-change");
                 return Optional.empty();
             }
@@ -1309,7 +1316,8 @@ final class Extraction {
                     return Optional.empty();
                 }
                 android.observeUnit(raw.ast());
-                if (android.isAndroidUsed()) {
+                passiveStubs.observeUnit(raw.ast());
+                if (android.isAndroidUsed() || passiveStubs.isActive()) {
                     incrementalStats = ModuleIncrementalCache.IncrementalStats.cold(0, "android-detected-in-dependent");
                     return Optional.empty();
                 }
@@ -2409,6 +2417,7 @@ final class Extraction {
                 var unit = new Unit(input, ast, raw.translated());
                 units.put(ast, unit);
                 android.observeUnit(unit.ast);
+                passiveStubs.observeUnit(unit.ast);
                 wrapperIndexBuilder.addUnit(input.document().path(), unit.ast);
                 if (request.sourceRecovery()) {
                     unitRecoveryObservations.put(input.document().identity(),
@@ -2480,6 +2489,7 @@ final class Extraction {
                         var unit = new Unit(input, cloned, cached.translated());
                         units.put(cloned, unit);
                         android.observeUnit(unit.ast);
+                        passiveStubs.observeUnit(unit.ast);
                         if (request.sourceRecovery()) {
                             unitRecoveryObservations.put(input.document().identity(),
                                     environment.explicitImports.observeUnitWithSummary(unit.ast,
@@ -2497,6 +2507,7 @@ final class Extraction {
                 if (parsedOpt.isPresent()) {
                     var unit = parsedOpt.orElseThrow();
                     android.observeUnit(unit.ast);
+                    passiveStubs.observeUnit(unit.ast);
                     wrapperIndexBuilder.addUnit(input.document().path(), unit.ast);
                     if (request.sourceRecovery()) {
                         unitRecoveryObservations.put(input.document().identity(),
@@ -2887,6 +2898,8 @@ final class Extraction {
         }
         environment.setReactorTypeIndex(allReactorFqns, duplicateReactorFqns);
         android.populate(request, environment, parser());
+        passiveStubs.populate(request, environment, parser());
+        passiveStubs.diagnostic().ifPresent(diagnostics::add);
         if (request.sourceRecovery()) {
             environment.explicitImports.materialize(
                     sourceTypeNames,
@@ -3056,7 +3069,7 @@ final class Extraction {
             unit(ast);
             return typeOwnerName(ast);
         }
-        if (environment.isRecoveryScaffold(type, activeAndroidProject, activeAndroidPlatform))
+        if (environment.isRecoveryScaffold(type, activeAndroidProject, activeAndroidPlatform, activePassiveStubs))
             throw new MappingFailure(SemanticStatus.UNRESOLVED, "java.declaration-evidence-required");
         // ReflectionAnnotationDeclaration does not implement containerType(). Its
         // verified
@@ -3731,7 +3744,7 @@ final class Extraction {
             var declaration = reference.getTypeDeclaration().orElseThrow();
             if (declaration.toAst().filter(this::isSourceOrReactorNode).isEmpty())
                 environment.origin(declaration.getQualifiedName(), activeAndroidProject, activeAndroidPlatform,
-                        activeExplicitImports);
+                        activePassiveStubs, activeExplicitImports);
             for (var parameter : reference.typeParametersValues())
                 requireRecoveryArgumentType(parameter, visited);
         } else if (type.isTypeVariable()) {
@@ -3852,7 +3865,7 @@ final class Extraction {
             return existing(symbol);
         }
         var origin = environment.origin(type.getQualifiedName(), activeAndroidProject, activeAndroidPlatform,
-                activeExplicitImports);
+                activePassiveStubs, activeExplicitImports);
         if (environment.duplicateExternal(type.getQualifiedName())) {
             duplicateTypeWarnings.add(type.getQualifiedName());
             diagnostics.add(new Diagnostic(DiagnosticSeverity.WARNING, "java.duplicate-binary-type",
@@ -3865,7 +3878,7 @@ final class Extraction {
         declarations
                 .putIfAbsent(entity.identity(), new DeclarationRecord(entity, resolved.getName(),
                         SemanticStatus.RESOLVED, environment.nativeDerivation(type.getQualifiedName(),
-                                activeAndroidProject, activeAndroidPlatform, activeExplicitImports),
+                                activeAndroidProject, activeAndroidPlatform, activePassiveStubs, activeExplicitImports),
                         List.of(), List.of()));
         return entity;
     }
@@ -3922,7 +3935,7 @@ final class Extraction {
         if (type.toAst().filter(this::isSourceOrReactorNode).isPresent())
             throw new MappingFailure(SemanticStatus.UNSUPPORTED, "java.implicit-field");
         var origin = environment.origin(type.getQualifiedName(), activeAndroidProject, activeAndroidPlatform,
-                activeExplicitImports);
+                activePassiveStubs, activeExplicitImports);
         if (environment.duplicateExternal(type.getQualifiedName())) {
             duplicateTypeWarnings.add(type.getQualifiedName());
             diagnostics.add(new Diagnostic(DiagnosticSeverity.WARNING, "java.duplicate-binary-type",
@@ -3934,7 +3947,7 @@ final class Extraction {
         declarations
                 .putIfAbsent(entity.identity(), new DeclarationRecord(entity, resolved.getName(),
                         SemanticStatus.RESOLVED, environment.nativeDerivation(type.getQualifiedName(),
-                                activeAndroidProject, activeAndroidPlatform, activeExplicitImports),
+                                activeAndroidProject, activeAndroidPlatform, activePassiveStubs, activeExplicitImports),
                         List.of(), List.of()));
         return entity;
     }
@@ -4003,7 +4016,7 @@ final class Extraction {
             }
             if (declaration.toAst().filter(this::isSourceOrReactorNode).isEmpty())
                 environment.origin(declaration.asReferenceType().getQualifiedName(), activeAndroidProject,
-                        activeAndroidPlatform, activeExplicitImports);
+                        activeAndroidPlatform, activePassiveStubs, activeExplicitImports);
             return true;
         } catch (RuntimeException failure) {
             return false;
@@ -4060,13 +4073,13 @@ final class Extraction {
             throw new MappingFailure(SemanticStatus.UNSUPPORTED, "java.external-type-parameter");
         var reference = type.asReferenceType();
         var origin = environment.origin(reference.getQualifiedName(), activeAndroidProject, activeAndroidPlatform,
-                activeExplicitImports);
+                activePassiveStubs, activeExplicitImports);
         var entity = Entity.create(origin.kind(), origin.scope(), EntityKind.TYPE, typeName(reference).canonicalName(),
                 Optional.empty());
         declarations
                 .putIfAbsent(entity.identity(), new DeclarationRecord(entity, reference.getQualifiedName(),
                         SemanticStatus.RESOLVED, environment.nativeDerivation(reference.getQualifiedName(),
-                                activeAndroidProject, activeAndroidPlatform, activeExplicitImports),
+                                activeAndroidProject, activeAndroidPlatform, activePassiveStubs, activeExplicitImports),
                         List.of(), List.of()));
         return entity;
     }
