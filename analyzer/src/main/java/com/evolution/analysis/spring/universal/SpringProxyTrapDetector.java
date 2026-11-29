@@ -41,6 +41,28 @@ public final class SpringProxyTrapDetector {
 
     public static final String RULE_SELF_INVOCATION_BYPASS = "spring-aop-self-invocation-bypass";
     public static final String RULE_CGLIB_PRIVATE_FINAL_TRAP = "spring-cglib-private-final-trap";
+    public static final String RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP = "spring-jdk-dynamic-proxy-type-trap";
+
+    /** SAT-derived variability state of {@code spring.aop.proxy-target-class}. */
+    public enum ProxyModeTruth {
+        MUST_CGLIB,
+        MUST_JDK_PROXY,
+        MAY_BOTH_MODES
+    }
+
+    private static final Set<String> SPRING_IGNORED_PROXY_INTERFACES = Set.of(
+            "java.io.Serializable", "java.lang.Cloneable", "java.lang.Comparable",
+            "java.lang.AutoCloseable", "java.io.Closeable",
+            "org.springframework.beans.factory.InitializingBean",
+            "org.springframework.beans.factory.DisposableBean",
+            "org.springframework.core.Ordered",
+            "org.springframework.core.PriorityOrdered",
+            "org.springframework.beans.factory.BeanNameAware",
+            "org.springframework.context.ApplicationContextAware",
+            "org.springframework.context.EnvironmentAware",
+            "org.springframework.context.ResourceLoaderAware",
+            "org.springframework.context.ApplicationEventPublisherAware",
+            "org.springframework.beans.factory.BeanFactoryAware");
 
     private static final Set<String> PROXY_INTERCEPTED_ANNOTATIONS = Set.of(
             "org.springframework.transaction.annotation.Transactional",
@@ -162,13 +184,33 @@ public final class SpringProxyTrapDetector {
             boolean springBean,
             List<MethodInfo> methods,
             String sourceFile,
-            int line) {
+            int line,
+            Set<String> implementedInterfaces,
+            Set<String> concreteClassInjectionSites) {
+        public BeanClassInfo(
+                String classFqn,
+                Set<String> classModifiers,
+                Set<String> classAnnotations,
+                boolean springBean,
+                List<MethodInfo> methods,
+                String sourceFile,
+                int line) {
+            this(classFqn, classModifiers, classAnnotations, springBean, methods, sourceFile, line,
+                    Set.of(), Set.of());
+        }
+
         public BeanClassInfo {
             classFqn = safe(classFqn);
             classModifiers = classModifiers == null ? Set.of() : Collections.unmodifiableSet(new TreeSet<>(classModifiers));
             classAnnotations = classAnnotations == null ? Set.of() : Collections.unmodifiableSet(new TreeSet<>(classAnnotations));
             methods = methods == null ? List.of() : List.copyOf(methods);
             sourceFile = normalizePath(sourceFile);
+            implementedInterfaces = implementedInterfaces == null
+                    ? Set.of()
+                    : Collections.unmodifiableSet(new TreeSet<>(implementedInterfaces));
+            concreteClassInjectionSites = concreteClassInjectionSites == null
+                    ? Set.of()
+                    : Collections.unmodifiableSet(new TreeSet<>(concreteClassInjectionSites));
         }
     }
 
@@ -211,6 +253,10 @@ public final class SpringProxyTrapDetector {
 
         public List<ProxyTrapFinding> cglibPrivateFinalFindings() {
             return findingsByRule(RULE_CGLIB_PRIVATE_FINAL_TRAP);
+        }
+
+        public List<ProxyTrapFinding> jdkDynamicProxyTypeFindings() {
+            return findingsByRule(RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP);
         }
 
         public List<ProxyTrapFinding> findingsByRule(String ruleId) {
@@ -267,6 +313,45 @@ public final class SpringProxyTrapDetector {
             }
         }
 
+        var implementedByClass = new HashMap<String, Set<String>>();
+        for (var rel : source.relationships()) {
+            if ("java.implements".equals(rel.kind().value())
+                    && rel.target() instanceof RelationshipTarget.Resolved rt) {
+                String srcFqn = source.typeName(rel.source());
+                String ifaceFqn = source.typeName(rt.target());
+                if (srcFqn != null && ifaceFqn != null && !SPRING_IGNORED_PROXY_INTERFACES.contains(ifaceFqn)) {
+                    implementedByClass.computeIfAbsent(srcFqn, k -> new TreeSet<>()).add(ifaceFqn);
+                }
+            }
+        }
+
+        var concreteSitesByBeanClass = new HashMap<String, Set<String>>();
+        for (var tu : source.frontend().types()) {
+            if (tu.owner().isEmpty() || tu.type().target().isEmpty()) {
+                continue;
+            }
+            String role = tu.role().value();
+            if ("java.implements".equals(role) || "java.extends".equals(role)) {
+                continue;
+            }
+            String targetFqn = source.typeName(tu.type().target().orElseThrow());
+            if (targetFqn == null || implementedByClass.getOrDefault(targetFqn, Set.of()).isEmpty()) {
+                continue;
+            }
+            EntityIdentity ownerId = tu.owner().orElseThrow();
+            String ownerClass = source.typeName(ownerId);
+            if (ownerClass == null) {
+                ownerClass = source.owner(ownerId).map(source::typeName).orElse(null);
+            }
+            if (ownerClass != null && !ownerClass.equals(targetFqn)) {
+                String siteFile = docPaths.getOrDefault(tu.span().document(), "");
+                String site = (siteFile.isEmpty() ? ownerClass : siteFile) + ":" + tu.span().startLine();
+                concreteSitesByBeanClass.computeIfAbsent(targetFqn, k -> new TreeSet<>()).add(site);
+            }
+        }
+
+        ProxyModeTruth inferredProxyMode = inferProxyModeTruth(source);
+
         for (DeclarationRecord decl : source.declarations().values()) {
             if (decl.entity().origin() != EntityOrigin.PROJECT || decl.entity().kind() != EntityKind.TYPE) {
                 continue;
@@ -315,7 +400,10 @@ public final class SpringProxyTrapDetector {
                 classByMember.put(memberId, classFqn);
                 mSpanOpt.ifPresent(sp -> methodSpans.add(new MethodSpanEntry(classFqn, mName, sp)));
             }
-            classes.add(new BeanClassInfo(classFqn, classMods, classAnns, isBean, methods, file, line));
+            classes.add(new BeanClassInfo(
+                    classFqn, classMods, classAnns, isBean, methods, file, line,
+                    implementedByClass.getOrDefault(classFqn, Set.of()),
+                    concreteSitesByBeanClass.getOrDefault(classFqn, Set.of())));
         }
 
         var seenMethodSpans = new HashSet<com.evolution.analysis.contract.source.SourceSpan>();
@@ -407,7 +495,34 @@ public final class SpringProxyTrapDetector {
             }
         }
 
-        return detect(snapshot, classes, intraCalls, aopResult);
+        return detectVariabilityAware(snapshot, classes, intraCalls, aopResult, inferredProxyMode);
+    }
+
+    private static ProxyModeTruth inferProxyModeTruth(SpringSourceEvidence source) {
+        boolean sawTrue = false;
+        boolean sawFalse = false;
+        for (DeclarationRecord decl : source.declarations().values()) {
+            if (decl.entity().origin() != EntityOrigin.PROJECT || decl.entity().kind() != EntityKind.TYPE) {
+                continue;
+            }
+            for (var ann : source.annotations(decl.entity().identity())) {
+                String name = ann.name().orElse("");
+                if ("org.springframework.context.annotation.EnableAspectJAutoProxy".equals(name)
+                        || "org.springframework.transaction.annotation.EnableTransactionManagement".equals(name)
+                        || "org.springframework.cache.annotation.EnableCaching".equals(name)
+                        || "org.springframework.scheduling.annotation.EnableAsync".equals(name)) {
+                    String sp = ann.use().spelling().replaceAll("\\s+", "");
+                    if (sp.contains("proxyTargetClass=false")) {
+                        sawFalse = true;
+                    } else if (sp.contains("proxyTargetClass=true")) {
+                        sawTrue = true;
+                    }
+                }
+            }
+        }
+        if (sawFalse && !sawTrue) return ProxyModeTruth.MUST_JDK_PROXY;
+        if (sawTrue && !sawFalse) return ProxyModeTruth.MUST_CGLIB;
+        return ProxyModeTruth.MAY_BOTH_MODES;
     }
 
     private record TypeSpanEntry(String classFqn, com.evolution.analysis.contract.source.SourceSpan span) {}
@@ -578,7 +693,23 @@ public final class SpringProxyTrapDetector {
             List<BeanClassInfo> beanClasses,
             List<IntraClassCall> intraClassCalls,
             SpringAopMetadataExtractor.Result aopResult) {
+        return detectVariabilityAware(snapshot, beanClasses, intraClassCalls, aopResult, ProxyModeTruth.MAY_BOTH_MODES);
+    }
+
+    /**
+     * Variability-aware proxy trap detector combining static AOP/CGLIB proxy rules with
+     * SAT truth on {@code spring.aop.proxy-target-class} ({@link ProxyModeTruth}):
+     * disambiguates JDK Dynamic Proxy ({@code java.lang.reflect.Proxy}) concrete-class injection
+     * traps from CGLIB subclass {@code private}/{@code final} traps without false positives.
+     */
+    public static Result detectVariabilityAware(
+            SnapshotIdentity snapshot,
+            List<BeanClassInfo> beanClasses,
+            List<IntraClassCall> intraClassCalls,
+            SpringAopMetadataExtractor.Result aopResult,
+            ProxyModeTruth proxyModeTruth) {
         Objects.requireNonNull(snapshot, "snapshot");
+        Objects.requireNonNull(proxyModeTruth, "proxyModeTruth");
         var safeClasses = beanClasses == null ? List.<BeanClassInfo>of() : beanClasses;
         var safeCalls = intraClassCalls == null ? List.<IntraClassCall>of() : intraClassCalls;
 
@@ -608,7 +739,7 @@ public final class SpringProxyTrapDetector {
 
         var findings = new ArrayList<ProxyTrapFinding>();
 
-        // 1. Detect spring-aop-self-invocation-bypass
+        // 1. Detect spring-aop-self-invocation-bypass (applies to both JDK Dynamic Proxy and CGLIB)
         for (IntraClassCall call : safeCalls) {
             if (!call.directSelfReceiver()) {
                 continue; // Calls through an injected proxy field (e.g. selfProxy.m()) do not bypass Spring AOP.
@@ -643,7 +774,7 @@ public final class SpringProxyTrapDetector {
             }
         }
 
-        // 2. Detect spring-cglib-private-final-trap
+        // 2. Detect spring-cglib-private-final-trap AND variability-aware spring-jdk-dynamic-proxy-type-trap
         for (BeanClassInfo cls : safeClasses) {
             boolean classHasProxyAnnotations = hasProxyTriggerAnnotation(cls.classAnnotations());
             boolean classProxied = proxiedClasses.contains(cls.classFqn())
@@ -652,6 +783,46 @@ public final class SpringProxyTrapDetector {
                             hasProxyTriggerAnnotation(m.annotations())
                                     || advisedByMethod.containsKey(cls.classFqn() + "#" + m.methodName()));
             boolean classIsFinal = cls.classModifiers().contains("final");
+            boolean hasBusinessInterfaces = !cls.implementedInterfaces().isEmpty();
+
+            // Spring selects JDK Dynamic Proxy ONLY when proxy-target-class=false AND bean implements >=1 interface
+            boolean cglibPossible = proxyModeTruth == ProxyModeTruth.MUST_CGLIB
+                    || proxyModeTruth == ProxyModeTruth.MAY_BOTH_MODES
+                    || !hasBusinessInterfaces;
+            boolean jdkProxyPossible = hasBusinessInterfaces
+                    && (proxyModeTruth == ProxyModeTruth.MUST_JDK_PROXY || proxyModeTruth == ProxyModeTruth.MAY_BOTH_MODES);
+
+            if (jdkProxyPossible && (cls.springBean() || classProxied) && classProxied
+                    && !cls.concreteClassInjectionSites().isEmpty()) {
+                String satWitness = proxyModeTruth == ProxyModeTruth.MUST_JDK_PROXY
+                        ? "MUST[proxy-target-class=false]"
+                        : "MAY[spring.aop.proxy-target-class=false]";
+                var triggers = new TreeSet<String>();
+                triggers.add("SAT_TRUTH:" + satWitness);
+                for (String iface : cls.implementedInterfaces()) {
+                    triggers.add("JDK_PROXY_INTERFACE:" + iface);
+                }
+                for (String site : cls.concreteClassInjectionSites()) {
+                    findings.add(new ProxyTrapFinding(
+                            RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP,
+                            proxyModeTruth == ProxyModeTruth.MUST_JDK_PROXY ? "HIGH" : "MEDIUM",
+                            cls.classFqn(),
+                            site,
+                            "<concrete-class-injection>",
+                            triggers,
+                            cls.sourceFile(),
+                            cls.line(),
+                            TrustTier.SOURCE_SYNTAX,
+                            "JDK Dynamic Proxy (" + satWitness + ") only exposes interfaces "
+                                    + cls.implementedInterfaces() + "; concrete-class injection of "
+                                    + cls.classFqn() + " at " + site
+                                    + " fails with BeanNotOfRequiredTypeException / ClassCastException."));
+                }
+            }
+
+            if (!cglibPossible) {
+                continue;
+            }
 
             for (MethodInfo m : cls.methods()) {
                 if (m.modifiers().contains("static")) continue;

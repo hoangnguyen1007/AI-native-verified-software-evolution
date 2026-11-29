@@ -114,6 +114,11 @@ class TestComprehensionChecklistBenchmark(unittest.TestCase):
         self.assertIn("RATIONALE-FIRST", prompt)
         self.assertIn("allowed_scores=[0, 2, 4]", prompt)
         self.assertIn("EDIT_BIAS", prompt)
+        self.assertNotIn("CONFIG_ONLY_RESOLUTION", prompt.split("CANDIDATE ANSWER:", 1)[1])
+        self.assertNotIn(
+            "[ADVISORY_TACIT",
+            bench.strip_internal_evo_markers("[ADVISORY_TACIT — UNVERIFIED] [PRE_EDIT_CONFIG_GATE] Check yml."),
+        )
 
         valid_raw = json.dumps(
             {

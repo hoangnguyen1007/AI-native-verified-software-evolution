@@ -230,4 +230,53 @@ class SpringAopMetadataExtractorTest {
         // "..ping(..)" matches HealthController#ping across any package
         assertEquals(1, result.advicesForMethod("com.acme.other.HealthController", "ping").size());
     }
+
+    @Test
+    void variabilityAwareProxyDetectorDisambiguatesJdkDynamicProxyVsCglibModes() {
+        var paymentService = new SpringProxyTrapDetector.BeanClassInfo(
+                "com.acme.PaymentServiceImpl",
+                Set.of("public"),
+                Set.of("org.springframework.stereotype.Service"),
+                true,
+                List.of(new SpringProxyTrapDetector.MethodInfo(
+                        "com.acme.PaymentServiceImpl", "charge",
+                        Set.of("public", "final"),
+                        Set.of("org.springframework.transaction.annotation.Transactional"),
+                        "PaymentServiceImpl.java", 18)),
+                "PaymentServiceImpl.java",
+                10,
+                Set.of("com.acme.PaymentService"),
+                Set.of("CheckoutController.java:24"));
+
+        // 1. MUST_JDK_PROXY: concrete injection is flagged as HIGH JDK Dynamic Proxy trap; CGLIB final-method trap is suppressed
+        var jdkMode = SpringProxyTrapDetector.detectVariabilityAware(
+                SNAPSHOT, List.of(paymentService), List.of(),
+                SpringAopMetadataExtractor.Result.empty(),
+                SpringProxyTrapDetector.ProxyModeTruth.MUST_JDK_PROXY);
+        assertEquals(1, jdkMode.jdkDynamicProxyTypeFindings().size());
+        assertEquals("HIGH", jdkMode.jdkDynamicProxyTypeFindings().getFirst().severity());
+        assertTrue(jdkMode.jdkDynamicProxyTypeFindings().getFirst().triggers()
+                .contains("SAT_TRUTH:MUST[proxy-target-class=false]"));
+        assertTrue(jdkMode.cglibPrivateFinalFindings().isEmpty(),
+                "MUST_JDK_PROXY with business interface must suppress CGLIB final-method false positive");
+
+        // 2. MUST_CGLIB: CGLIB final-method trap fires; JDK Dynamic Proxy type trap does NOT fire
+        var cglibMode = SpringProxyTrapDetector.detectVariabilityAware(
+                SNAPSHOT, List.of(paymentService), List.of(),
+                SpringAopMetadataExtractor.Result.empty(),
+                SpringProxyTrapDetector.ProxyModeTruth.MUST_CGLIB);
+        assertEquals(1, cglibMode.cglibPrivateFinalFindings().size());
+        assertTrue(cglibMode.jdkDynamicProxyTypeFindings().isEmpty());
+
+        // 3. MAY_BOTH_MODES: emits both CGLIB trap and MAY-witnessed JDK proxy trap
+        var mayMode = SpringProxyTrapDetector.detectVariabilityAware(
+                SNAPSHOT, List.of(paymentService), List.of(),
+                SpringAopMetadataExtractor.Result.empty(),
+                SpringProxyTrapDetector.ProxyModeTruth.MAY_BOTH_MODES);
+        assertEquals(1, mayMode.cglibPrivateFinalFindings().size());
+        assertEquals(1, mayMode.jdkDynamicProxyTypeFindings().size());
+        assertEquals("MEDIUM", mayMode.jdkDynamicProxyTypeFindings().getFirst().severity());
+        assertTrue(mayMode.jdkDynamicProxyTypeFindings().getFirst().triggers()
+                .contains("SAT_TRUTH:MAY[spring.aop.proxy-target-class=false]"));
+    }
 }

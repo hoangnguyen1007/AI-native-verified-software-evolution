@@ -86,12 +86,7 @@ public final class OpenRewriteCompoundRecipes {
         if (filesByPath == null || filesByPath.isEmpty()) {
             return new CompoundOutcome(false, req.recipe(), List.of(), false, "NO_FILES_PROVIDED");
         }
-        var normFiles = new TreeMap<String, String>();
-        for (var e : filesByPath.entrySet()) {
-            if (e.getKey() != null && e.getValue() != null) {
-                normFiles.put(e.getKey().replace('\\', '/'), e.getValue());
-            }
-        }
+        var normFiles = normalizeFileMap(filesByPath);
         CompoundOutcome raw = switch (req.recipe()) {
             case EXTRACT_METHOD_SAFE -> applyExtractMethodSafe(req, normFiles);
             case MOVE_INSTANCE_METHOD -> applyMoveInstanceMethod(req, normFiles);
@@ -110,6 +105,187 @@ public final class OpenRewriteCompoundRecipes {
             return new CompoundOutcome(false, req.recipe(), List.of(), false, "OPENREWRITE_LST_VALIDATION_FAILED");
         }
         return new CompoundOutcome(true, req.recipe(), raw.changes(), true, raw.reason());
+    }
+
+    /**
+     * Parses a compact LLM JSON parameter descriptor (raw JSON or fenced {@code ```json} block)
+     * into a deterministic {@link CompoundRequest} so LLM reasoning supplies only structured arguments
+     * while OpenRewrite LST executes the syntax-preserving transformation.
+     */
+    public static Optional<CompoundRequest> parseParameterDescriptor(
+            String llmJsonOrDirective, String defaultSourcePath) {
+        if (llmJsonOrDirective == null || llmJsonOrDirective.isBlank()) {
+            return Optional.empty();
+        }
+        String jsonText = extractJsonObjectText(llmJsonOrDirective);
+        if (jsonText == null) {
+            return Optional.empty();
+        }
+        Map<String, Object> obj;
+        try {
+            obj = com.evolution.analysis.graph.GraphJson.object(
+                    com.evolution.analysis.graph.GraphJson.read(
+                            jsonText, com.evolution.analysis.graph.GraphJson.Limits.defaults()));
+        } catch (RuntimeException malformed) {
+            return Optional.empty();
+        }
+        String rawRecipe = stringField(obj, "recipe");
+        if (rawRecipe.isEmpty()) {
+            return Optional.empty();
+        }
+        JavaRepairRecipes.Recipe recipe = resolveCompoundRecipe(rawRecipe);
+        if (recipe == null) {
+            return Optional.empty();
+        }
+        String sourcePath = stringField(obj, "sourcePath");
+        if (sourcePath.isEmpty()) {
+            sourcePath = defaultSourcePath == null ? "" : defaultSourcePath.strip();
+        }
+        if (sourcePath.isEmpty()) {
+            return Optional.empty();
+        }
+        String sourceMethodName = stringField(obj, "sourceMethodName");
+        int startLine = intField(obj, "startLine", 0);
+        int endLine = intField(obj, "endLine", startLine);
+        String targetPath = stringField(obj, "targetPath");
+        String targetClassName = stringField(obj, "targetClassName");
+        String newMethodName = stringField(obj, "newMethodName");
+        String collaboratorFieldName = stringField(obj, "collaboratorFieldName");
+        Set<String> clusterFields = stringSetField(obj, "clusterFields");
+        Set<String> clusterMethods = stringSetField(obj, "clusterMethods");
+        return Optional.of(new CompoundRequest(
+                recipe, sourcePath, sourceMethodName, startLine, endLine,
+                targetPath, targetClassName, newMethodName, collaboratorFieldName,
+                clusterFields, clusterMethods));
+    }
+
+    /**
+     * Executes Hybrid OpenRewrite AST + Dual-Sliced LLM Parameterization: parses the structured
+     * LLM JSON parameter descriptor, snaps minor (+/-2 line) statement boundary drift if needed,
+     * and applies + OpenRewrite-LST verifies the deterministic compound recipe.
+     */
+    public static CompoundOutcome applyParameterizedHybrid(
+            String llmDescriptorText, String defaultSourcePath, Map<String, String> filesByPath) {
+        Optional<CompoundRequest> reqOpt = parseParameterDescriptor(llmDescriptorText, defaultSourcePath);
+        if (reqOpt.isEmpty()) {
+            return fail(JavaRepairRecipes.Recipe.EXTRACT_METHOD_SAFE, "INVALID_HYBRID_RECIPE_DESCRIPTOR");
+        }
+        CompoundRequest req = reqOpt.orElseThrow();
+        CompoundOutcome direct = apply(req, filesByPath);
+        if (direct.applied()) {
+            return direct;
+        }
+        if ("NO_STATEMENTS_IN_LINE_RANGE".equals(direct.reason())
+                && (req.recipe() == JavaRepairRecipes.Recipe.EXTRACT_METHOD_SAFE
+                        || req.recipe() == JavaRepairRecipes.Recipe.EXTRACT_AND_MOVE_METHOD)
+                && filesByPath != null) {
+            var normFiles = normalizeFileMap(filesByPath);
+            String src = normFiles.get(req.sourcePath());
+            Optional<CompoundRequest> snapped = snapStatementBounds(req, src);
+            if (snapped.isPresent()) {
+                return apply(snapped.orElseThrow(), normFiles);
+            }
+        }
+        return direct;
+    }
+
+    private static TreeMap<String, String> normalizeFileMap(Map<String, String> filesByPath) {
+        var normFiles = new TreeMap<String, String>();
+        for (var e : filesByPath.entrySet()) {
+            if (e.getKey() != null && e.getValue() != null) {
+                normFiles.put(e.getKey().replace('\\', '/'), e.getValue());
+            }
+        }
+        return normFiles;
+    }
+
+    private static Optional<CompoundRequest> snapStatementBounds(CompoundRequest req, String src) {
+        if (src == null || src.isBlank() || req.startLine() <= 0 || req.endLine() < req.startLine()) {
+            return Optional.empty();
+        }
+        Optional<CompilationUnit> cuOpt = parse(src);
+        if (cuOpt.isEmpty()) return Optional.empty();
+        MethodDeclaration origin = findMethod(cuOpt.orElseThrow(), req.sourceMethodName());
+        if (origin == null || origin.getBody().isEmpty()) return Optional.empty();
+
+        int tolStart = Math.max(1, req.startLine() - 2);
+        int tolEnd = req.endLine() + 2;
+        int minBegin = Integer.MAX_VALUE;
+        int maxEnd = -1;
+        for (Statement s : origin.getBody().orElseThrow().getStatements()) {
+            int sBegin = s.getBegin().map(p -> p.line).orElse(-1);
+            int sEnd = s.getEnd().map(p -> p.line).orElse(-1);
+            if (sBegin > 0 && sBegin >= tolStart && sEnd <= tolEnd) {
+                if (s instanceof ReturnStmt && sBegin > req.endLine()) {
+                    continue;
+                }
+                minBegin = Math.min(minBegin, sBegin);
+                maxEnd = Math.max(maxEnd, sEnd);
+            }
+        }
+        if (maxEnd < minBegin || minBegin == Integer.MAX_VALUE) {
+            return Optional.empty();
+        }
+        return Optional.of(new CompoundRequest(
+                req.recipe(), req.sourcePath(), req.sourceMethodName(), minBegin, maxEnd,
+                req.targetPath(), req.targetClassName(), req.newMethodName(), req.collaboratorFieldName(),
+                req.clusterFields(), req.clusterMethods()));
+    }
+
+    private static String extractJsonObjectText(String raw) {
+        String s = raw.trim();
+        int fenceStart = s.indexOf("```json");
+        if (fenceStart < 0) fenceStart = s.indexOf("```JSON");
+        if (fenceStart >= 0) {
+            int bodyStart = s.indexOf('\n', fenceStart);
+            int fenceEnd = bodyStart >= 0 ? s.indexOf("```", bodyStart) : -1;
+            if (bodyStart >= 0 && fenceEnd > bodyStart) {
+                s = s.substring(bodyStart + 1, fenceEnd).trim();
+            }
+        }
+        int firstBrace = s.indexOf('{');
+        int lastBrace = s.lastIndexOf('}');
+        if (firstBrace < 0 || lastBrace <= firstBrace) {
+            return null;
+        }
+        return s.substring(firstBrace, lastBrace + 1);
+    }
+
+    private static JavaRepairRecipes.Recipe resolveCompoundRecipe(String raw) {
+        String norm = raw.trim().toUpperCase(Locale.ROOT);
+        for (var r : List.of(
+                JavaRepairRecipes.Recipe.EXTRACT_METHOD_SAFE,
+                JavaRepairRecipes.Recipe.MOVE_INSTANCE_METHOD,
+                JavaRepairRecipes.Recipe.EXTRACT_AND_MOVE_METHOD,
+                JavaRepairRecipes.Recipe.MOVE_AND_RENAME_METHOD,
+                JavaRepairRecipes.Recipe.EXTRACT_CLASS_GOD_DECOMPOSE,
+                JavaRepairRecipes.Recipe.BREAK_PACKAGE_SCC_CYCLE)) {
+            if (r.name().equals(norm) || r.id().equalsIgnoreCase(raw.trim())) {
+                return r;
+            }
+        }
+        return null;
+    }
+
+    private static String stringField(Map<String, Object> obj, String key) {
+        return obj.get(key) instanceof String s ? s.strip() : "";
+    }
+
+    private static int intField(Map<String, Object> obj, String key, int fallback) {
+        return obj.get(key) instanceof Number n ? n.intValue() : fallback;
+    }
+
+    private static Set<String> stringSetField(Map<String, Object> obj, String key) {
+        if (!(obj.get(key) instanceof List<?> list)) {
+            return Set.of();
+        }
+        var out = new LinkedHashSet<String>();
+        for (Object item : list) {
+            if (item instanceof String s && !s.isBlank()) {
+                out.add(s.strip());
+            }
+        }
+        return Set.copyOf(out);
     }
 
     // ─── 1. EXTRACT_METHOD_SAFE ───

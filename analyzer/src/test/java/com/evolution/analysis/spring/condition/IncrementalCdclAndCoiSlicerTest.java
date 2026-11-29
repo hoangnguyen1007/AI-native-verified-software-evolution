@@ -1338,6 +1338,48 @@ class IncrementalCdclAndCoiSlicerTest {
                 encoding.literalReductionRatio() * 100.0,
                 encoding.constraintReductionRatio() * 100.0,
                 scSummary.literalReductionRatio() * 100.0);
+
+        // 5. Two-sided linear SpEL inequality #{${pool.max:10} >= 2 * ${pool.min:4} + 2} + binary-weighted PB lowering
+        var twoSided = ConditionEvidenceLowering.parseSpelNumericThreshold(
+                "#{${pool.max:10} >= 2 * ${pool.min:4} + 2}").orElseThrow();
+        assertEquals(ConditionEvidenceLowering.ComparisonOp.GE, twoSided.operator());
+        assertEquals(2, twoSided.threshold());
+        assertEquals(2, twoSided.terms().size());
+
+        var bwSession = new IncrementalCdclReasoner.Session(Limits.defaults());
+        int[] minBits = new int[4]; // [1..10] -> span 9 -> 4 bits
+        int[] maxBits = new int[5]; // [1..20] -> span 19 -> 5 bits
+        for (int i = 0; i < minBits.length; i++) minBits[i] = bwSession.newVariable("min_b" + i);
+        for (int i = 0; i < maxBits.length; i++) maxBits[i] = bwSession.newVariable("max_b" + i);
+        int bwOk = bwSession.newVariable("bw_ok");
+        var bwSummary = ConditionEvidenceLowering.lowerSpelNumericThresholdBinaryWeightedToPb(
+                twoSided,
+                Map.of(
+                        "pool.min", new ConditionEvidenceLowering.IntDomainBounds(1, 10),
+                        "pool.max", new ConditionEvidenceLowering.IntDomainBounds(1, 20)),
+                Map.of("pool.min", minBits, "pool.max", maxBits),
+                bwOk,
+                bwSession);
+        assertTrue(bwSummary.literalReductionRatio() >= 0.90,
+                () -> "Binary-weighted PB must compress 10x20 Cartesian baseline by >=90%, got "
+                        + bwSummary.literalReductionRatio());
+
+        // Test exact boundary: min=4 (offset 3 = 0b0011), max=10 (offset 9 = 0b01001) => 10 >= 2*4+2 (SAT)
+        // vs min=5 (offset 4 = 0b0100), max=10 (offset 9) => 10 >= 12 (UNSAT)
+        assertEquals(SATISFIABLE, bwSession.solveIncremental(
+                ContentDigest.sha256Utf8("bw-sat"),
+                bwOk,
+                minBits[0], minBits[1], -minBits[2], -minBits[3],
+                maxBits[0], -maxBits[1], -maxBits[2], maxBits[3], -maxBits[4]).status());
+        assertEquals(UNSATISFIABLE, bwSession.solveIncremental(
+                ContentDigest.sha256Utf8("bw-unsat"),
+                bwOk,
+                -minBits[0], -minBits[1], minBits[2], -minBits[3],
+                maxBits[0], -maxBits[1], -maxBits[2], maxBits[3], -maxBits[4]).status());
+        // Out-of-bounds bit vector (offset 20 > span 19 => 0b10100) must be UNSAT regardless of bwOk!
+        assertEquals(UNSATISFIABLE, bwSession.solveIncremental(
+                ContentDigest.sha256Utf8("bw-oob"),
+                -maxBits[0], -maxBits[1], maxBits[2], -maxBits[3], maxBits[4]).status());
     }
 
     private static BytecodeAutoConfigScanner.StarterConfiguration starterCfg(

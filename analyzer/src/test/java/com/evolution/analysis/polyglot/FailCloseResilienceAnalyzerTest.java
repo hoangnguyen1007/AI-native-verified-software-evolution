@@ -314,4 +314,76 @@ class FailCloseResilienceAnalyzerTest {
         assertTrue(result.gaps().stream().anyMatch(g ->
                 FailCloseResilienceAnalyzer.GAP_REASON_TIER_METADATA_MISSING.equals(g.reasonCode())));
     }
+
+    @Test
+    void computesTransitiveMultiHopFailCloseBlastRadiusAndDetectsMultiplicativeRetryStorm() {
+        // 4-service cascade: api-gateway [T0] -> checkout-svc [T1] -> payment-svc [T2] -> ledger-db-svc [T3]
+        // plus a FAIL_OPEN branch api-gateway -> recommendation-svc (must NOT enter fail-close blast radius).
+        var nodes = new TreeMap<String, CallNode>();
+        nodes.put("ib:gw", new CallNode("ib:gw", "POST /order", "ENDPOINT", "api-gateway", "gw/OrderApi.java", 10, 20, true));
+        nodes.put("ob:gw->chk", new CallNode("ob:gw->chk", "checkout-svc", "SERVICE", "checkout-svc", "gw/Client.java", 1, 5, false));
+
+        nodes.put("ib:chk", new CallNode("ib:chk", "POST /checkout", "ENDPOINT", "checkout-svc", "chk/Checkout.java", 10, 20, true));
+        nodes.put("ob:chk->pay", new CallNode("ob:chk->pay", "payment-svc", "SERVICE", "payment-svc", "chk/Client.java", 1, 5, false));
+
+        nodes.put("ib:pay", new CallNode("ib:pay", "POST /charge", "ENDPOINT", "payment-svc", "pay/Payment.java", 10, 20, true));
+        nodes.put("ob:pay->led", new CallNode("ob:pay->led", "ledger-db-svc", "SERVICE", "ledger-db-svc", "pay/Client.java", 1, 5, false));
+
+        nodes.put("ob:gw->rec", new CallNode("ob:gw->rec", "recommendation-svc", "SERVICE", "recommendation-svc", "gw/RecClient.java", 1, 5, false));
+
+        var edges = List.of(
+                new CallEdge("ib:gw", "ob:gw->chk", "CALLS_SERVICE"),
+                new CallEdge("ib:gw", "ob:gw->rec", "CALLS_SERVICE"),
+                new CallEdge("ib:chk", "ob:chk->pay", "CALLS_SERVICE"),
+                new CallEdge("ib:pay", "ob:pay->led", "CALLS_SERVICE"));
+
+        var fcGwChk = new MethodErrorSummary("java", "ib:gw", "gw:12", "gw/OrderApi.java", 12, 12,
+                "checkout-svc", "FEIGN", Set.of("FeignException"), Set.of("FeignException"),
+                List.of(), PropagationDisposition.PROPAGATES_ERROR, true, false, false, false,
+                Optional.empty(), Optional.empty(), TrustTier.SOURCE_SYNTAX);
+        var foGwRec = new MethodErrorSummary("java", "ib:gw", "gw:15", "gw/OrderApi.java", 15, 15,
+                "recommendation-svc", "FEIGN", Set.of("FeignException"), Set.of(),
+                List.of(), PropagationDisposition.SUPPRESSED_FAIL_OPEN, true, false, false, false,
+                Optional.empty(), Optional.of("CIRCUIT_BREAKER_FALLBACK:defaultRecs"), TrustTier.SOURCE_SYNTAX);
+        var fcChkPay = new MethodErrorSummary("java", "ib:chk", "chk:14", "chk/Checkout.java", 14, 14,
+                "payment-svc", "FEIGN", Set.of("FeignException"), Set.of("FeignException"),
+                List.of(), PropagationDisposition.PROPAGATES_ERROR, true, false, false, false,
+                Optional.empty(), Optional.empty(), TrustTier.SOURCE_SYNTAX);
+        var fcPayLed = new MethodErrorSummary("java", "ib:pay", "pay:16", "pay/Payment.java", 16, 16,
+                "ledger-db-svc", "GRPC_STUB", Set.of("StatusRuntimeException"), Set.of("StatusRuntimeException"),
+                List.of(), PropagationDisposition.PROPAGATES_ERROR, true, false, false, false,
+                Optional.empty(), Optional.empty(), TrustTier.SOURCE_SYNTAX);
+
+        ResilienceReport singleHop = FailCloseResilienceAnalyzer.analyzeCallGraph(
+                ContentDigest.sha256Utf8("transitive-blast-graph"),
+                sampleContext(),
+                new CallGraph(nodes, edges),
+                Map.of(
+                        "ib:gw", List.of(fcGwChk, foGwRec),
+                        "ib:chk", List.of(fcChkPay),
+                        "ib:pay", List.of(fcPayLed)),
+                AnalysisConfig.defaults());
+
+        var retries = Map.of(
+                "api-gateway->checkout-svc", 3,
+                "checkout-svc->payment-svc", 3);
+        var blastReport = FailCloseResilienceAnalyzer.analyzeTransitiveBlastRadius(singleHop, retries, 8);
+
+        assertEquals(3, blastReport.maxObservedHops());
+        assertTrue(blastReport.forService("recommendation-svc").isEmpty(),
+                "FAIL_OPEN branch must never appear in fail-close blast radius");
+
+        var ledgerBlast = blastReport.forService("ledger-db-svc").orElseThrow();
+        assertEquals(Set.of("api-gateway", "checkout-svc", "payment-svc"),
+                ledgerBlast.transitivelyAffectedUpstreamServices());
+        assertEquals(Set.of("ib:gw", "ib:chk", "ib:pay"),
+                ledgerBlast.transitivelyAffectedEntryEndpoints());
+        assertEquals(3, ledgerBlast.maxCascadeDepth());
+        assertEquals(9, ledgerBlast.maxRetryAmplificationFactor(), "3 x 3 retry amplification = 9x");
+        assertTrue(blastReport.retryStormChains().stream().anyMatch(c ->
+                c.entryService().equals("api-gateway")
+                        && c.terminalService().equals("ledger-db-svc")
+                        && c.cumulativeRetryMultiplier() == 9
+                        && c.retryAmplificationStorm()));
+    }
 }

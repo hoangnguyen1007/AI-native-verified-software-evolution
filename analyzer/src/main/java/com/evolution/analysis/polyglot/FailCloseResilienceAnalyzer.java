@@ -53,6 +53,109 @@ public final class FailCloseResilienceAnalyzer {
     public static final int DEFAULT_MAX_BRANCH_FACTOR = 64;
     public static final int DEFAULT_MAX_DEPTH = 16;
     public static final int DEFAULT_MAX_PATHS_PER_OUTBOUND = 256;
+    public static final int DEFAULT_TRANSITIVE_MAX_HOPS = 8;
+    public static final int MAX_RETRY_MULTIPLIER_CAP = 1_000_000;
+
+    /** Multi-hop inter-service fail-close cascade chain composed from per-service counterfactual pairs. */
+    public record TransitiveCascadeChain(
+            String entryInboundId,
+            String entryService,
+            String terminalOutboundId,
+            String terminalService,
+            List<String> serviceChain,
+            List<String> hopPairKeys,
+            ResilienceVerdict chainVerdict,
+            int hopCount,
+            int cumulativeRetryMultiplier,
+            boolean retryAmplificationStorm
+    ) implements Comparable<TransitiveCascadeChain> {
+        public TransitiveCascadeChain {
+            entryInboundId = Objects.requireNonNull(entryInboundId, "entryInboundId").strip();
+            entryService = Objects.requireNonNull(entryService, "entryService").strip();
+            terminalOutboundId = Objects.requireNonNull(terminalOutboundId, "terminalOutboundId").strip();
+            terminalService = Objects.requireNonNull(terminalService, "terminalService").strip();
+            serviceChain = List.copyOf(Objects.requireNonNull(serviceChain, "serviceChain"));
+            hopPairKeys = List.copyOf(Objects.requireNonNull(hopPairKeys, "hopPairKeys"));
+            chainVerdict = Objects.requireNonNull(chainVerdict, "chainVerdict");
+        }
+
+        @Override
+        public int compareTo(TransitiveCascadeChain other) {
+            int c = terminalService.compareTo(other.terminalService);
+            if (c != 0) return c;
+            c = Integer.compare(other.hopCount, hopCount);
+            if (c != 0) return c;
+            c = entryService.compareTo(other.entryService);
+            if (c != 0) return c;
+            return String.join("->", hopPairKeys).compareTo(String.join("->", other.hopPairKeys));
+        }
+
+        public Map<String, Object> toView() {
+            var m = new TreeMap<String, Object>();
+            m.put("chainVerdict", chainVerdict.name());
+            m.put("cumulativeRetryMultiplier", cumulativeRetryMultiplier);
+            m.put("entryInboundId", entryInboundId);
+            m.put("entryService", entryService);
+            m.put("hopCount", hopCount);
+            m.put("hopPairKeys", hopPairKeys);
+            m.put("retryAmplificationStorm", retryAmplificationStorm);
+            m.put("serviceChain", serviceChain);
+            m.put("terminalOutboundId", terminalOutboundId);
+            m.put("terminalService", terminalService);
+            return Collections.unmodifiableMap(m);
+        }
+    }
+
+    /** Per-downstream-service transitive blast radius and retry-storm exposure summary. */
+    public record ServiceBlastRadius(
+            String targetService,
+            Set<String> transitivelyAffectedUpstreamServices,
+            Set<String> transitivelyAffectedEntryEndpoints,
+            int maxCascadeDepth,
+            int maxRetryAmplificationFactor,
+            List<TransitiveCascadeChain> criticalChains
+    ) {
+        public ServiceBlastRadius {
+            targetService = Objects.requireNonNull(targetService, "targetService").strip();
+            transitivelyAffectedUpstreamServices = Collections.unmodifiableSet(
+                    new TreeSet<>(Objects.requireNonNull(transitivelyAffectedUpstreamServices)));
+            transitivelyAffectedEntryEndpoints = Collections.unmodifiableSet(
+                    new TreeSet<>(Objects.requireNonNull(transitivelyAffectedEntryEndpoints)));
+            criticalChains = List.copyOf(Objects.requireNonNull(criticalChains));
+        }
+
+        public Map<String, Object> toView() {
+            var m = new TreeMap<String, Object>();
+            m.put("criticalChainCount", criticalChains.size());
+            m.put("criticalChains", criticalChains.stream().map(TransitiveCascadeChain::toView).toList());
+            m.put("maxCascadeDepth", maxCascadeDepth);
+            m.put("maxRetryAmplificationFactor", maxRetryAmplificationFactor);
+            m.put("targetService", targetService);
+            m.put("transitivelyAffectedEntryEndpoints", List.copyOf(transitivelyAffectedEntryEndpoints));
+            m.put("transitivelyAffectedUpstreamServices", List.copyOf(transitivelyAffectedUpstreamServices));
+            return Collections.unmodifiableMap(m);
+        }
+    }
+
+    /** Deterministic multi-hop transitive Fail-Close blast radius & retry-amplification report. */
+    public record TransitiveBlastRadiusReport(
+            ContentDigest reportDigest,
+            Map<String, ServiceBlastRadius> blastRadiusByService,
+            List<TransitiveCascadeChain> allCascadeChains,
+            List<TransitiveCascadeChain> retryStormChains,
+            int maxObservedHops
+    ) {
+        public TransitiveBlastRadiusReport {
+            Objects.requireNonNull(reportDigest, "reportDigest");
+            blastRadiusByService = Collections.unmodifiableMap(new TreeMap<>(blastRadiusByService));
+            allCascadeChains = List.copyOf(allCascadeChains);
+            retryStormChains = List.copyOf(retryStormChains);
+        }
+
+        public Optional<ServiceBlastRadius> forService(String serviceName) {
+            return Optional.ofNullable(blastRadiusByService.get(serviceName));
+        }
+    }
 
     public static final Set<String> OUTBOUND_RPC_EDGE_KINDS = Set.of(
             "CALLS_SERVICE",
@@ -738,6 +841,197 @@ public final class FailCloseResilienceAnalyzer {
                 List.copyOf(gaps),
                 xorDedupCollapsed[0],
                 branchTruncated[0]);
+    }
+
+    private record FailCloseHop(String pairKey, PairSummary summary, String fromService, String toService, int retries) {}
+
+    /**
+     * Composes per-service counterfactual {@code FAIL_CLOSE}/{@code MIXED_PATHS} summaries across
+     * service boundaries ({@code S0 -> S1 -> ... -> Sk}) to compute transitive blast radius and
+     * multiplicative retry-amplification storms (extending single-hop RPCShield locality).
+     */
+    public static TransitiveBlastRadiusReport analyzeTransitiveBlastRadius(
+            ResilienceReport singleHopReport,
+            Map<String, Integer> retryAttemptsByPairOrService,
+            int maxHops) {
+        Objects.requireNonNull(singleHopReport, "singleHopReport");
+        int boundedMaxHops = Math.max(1, Math.min(32, maxHops <= 0 ? DEFAULT_TRANSITIVE_MAX_HOPS : maxHops));
+        var retryMap = retryAttemptsByPairOrService == null ? Map.<String, Integer>of() : retryAttemptsByPairOrService;
+
+        var hopsByFromService = new TreeMap<String, List<FailCloseHop>>();
+        var allHops = new ArrayList<FailCloseHop>();
+        for (var entry : singleHopReport.pairSummaries().entrySet()) {
+            PairSummary ps = entry.getValue();
+            if (ps.aggregateVerdict() != ResilienceVerdict.FAIL_CLOSE
+                    && ps.aggregateVerdict() != ResilienceVerdict.MIXED_PATHS) {
+                continue;
+            }
+            String fromSvc = ps.inboundService().isEmpty() ? ps.inboundId() : ps.inboundService();
+            String toSvc = ps.outboundService().isEmpty() ? ps.outboundId() : ps.outboundService();
+            if (fromSvc.isEmpty() || toSvc.isEmpty() || fromSvc.equals(toSvc)) {
+                continue;
+            }
+            int retries = resolveHopRetries(entry.getKey(), fromSvc, toSvc, retryMap);
+            var hop = new FailCloseHop(entry.getKey(), ps, fromSvc, toSvc, retries);
+            allHops.add(hop);
+            hopsByFromService.computeIfAbsent(fromSvc, ignored -> new ArrayList<>()).add(hop);
+        }
+        for (var list : hopsByFromService.values()) {
+            list.sort(Comparator.comparing(FailCloseHop::pairKey));
+        }
+
+        var allChains = new ArrayList<TransitiveCascadeChain>();
+        for (FailCloseHop start : allHops) {
+            var svcPath = new ArrayList<String>();
+            svcPath.add(start.fromService());
+            svcPath.add(start.toService());
+            var hopKeys = new ArrayList<String>();
+            hopKeys.add(start.pairKey());
+            var visitedSvcs = new HashSet<String>();
+            visitedSvcs.add(start.fromService());
+            visitedSvcs.add(start.toService());
+
+            int initRetryHops = start.retries() > 1 ? 1 : 0;
+            dfsTransitiveCascade(
+                    start.summary().inboundId(),
+                    start.fromService(),
+                    start.summary().outboundId(),
+                    start.toService(),
+                    start.summary().aggregateVerdict(),
+                    svcPath,
+                    hopKeys,
+                    visitedSvcs,
+                    start.retries(),
+                    initRetryHops,
+                    boundedMaxHops,
+                    hopsByFromService,
+                    allChains);
+        }
+
+        Collections.sort(allChains);
+        var stormChains = allChains.stream()
+                .filter(TransitiveCascadeChain::retryAmplificationStorm)
+                .toList();
+
+        var chainsByTarget = new TreeMap<String, List<TransitiveCascadeChain>>();
+        int maxObservedHops = 0;
+        for (var chain : allChains) {
+            maxObservedHops = Math.max(maxObservedHops, chain.hopCount());
+            chainsByTarget.computeIfAbsent(chain.terminalService(), ignored -> new ArrayList<>()).add(chain);
+        }
+
+        var blastByService = new TreeMap<String, ServiceBlastRadius>();
+        for (var entry : chainsByTarget.entrySet()) {
+            String targetSvc = entry.getKey();
+            var chains = entry.getValue();
+            var upstreamSvcs = new TreeSet<String>();
+            var entryEndpoints = new TreeSet<String>();
+            int maxDepth = 0;
+            int maxRetry = 1;
+            for (var c : chains) {
+                maxDepth = Math.max(maxDepth, c.hopCount());
+                maxRetry = Math.max(maxRetry, c.cumulativeRetryMultiplier());
+                entryEndpoints.add(c.entryInboundId());
+                for (int i = 0; i < c.serviceChain().size() - 1; i++) {
+                    upstreamSvcs.add(c.serviceChain().get(i));
+                }
+            }
+            blastByService.put(targetSvc, new ServiceBlastRadius(
+                    targetSvc, upstreamSvcs, entryEndpoints, maxDepth, maxRetry, chains));
+        }
+
+        var viewPayload = List.of(
+                "transitive-blast-radius:v1",
+                singleHopReport.graphDigest().value(),
+                blastByService.values().stream().map(ServiceBlastRadius::toView).toList());
+        return new TransitiveBlastRadiusReport(
+                ContentDigest.sha256Utf8(CanonicalJson.write(viewPayload)),
+                blastByService,
+                allChains,
+                stormChains,
+                maxObservedHops);
+    }
+
+    private static int resolveHopRetries(
+            String pairKey,
+            String fromSvc,
+            String toSvc,
+            Map<String, Integer> retryMap) {
+        Integer r = retryMap.get(pairKey);
+        if (r == null) r = retryMap.get(fromSvc + "->" + toSvc);
+        if (r == null) r = retryMap.get(toSvc);
+        return r == null ? 1 : Math.max(1, Math.min(100, r));
+    }
+
+    private static void dfsTransitiveCascade(
+            String entryInboundId,
+            String entryService,
+            String currentOutboundId,
+            String currentService,
+            ResilienceVerdict currentVerdict,
+            List<String> svcPath,
+            List<String> hopKeys,
+            Set<String> visitedSvcs,
+            int cumulativeRetry,
+            int retryHopCount,
+            int maxHops,
+            Map<String, List<FailCloseHop>> hopsByFromService,
+            List<TransitiveCascadeChain> out) {
+        // Record every reachable downstream target along the fail-close cascade
+        int hopCount = hopKeys.size();
+        boolean storm = hopCount >= 2 && retryHopCount >= 2 && cumulativeRetry >= 4;
+        out.add(new TransitiveCascadeChain(
+                entryInboundId,
+                entryService,
+                currentOutboundId,
+                currentService,
+                svcPath,
+                hopKeys,
+                currentVerdict,
+                hopCount,
+                cumulativeRetry,
+                storm));
+
+        if (hopCount >= maxHops) {
+            return;
+        }
+        var nextHops = hopsByFromService.get(currentService);
+        if (nextHops == null || nextHops.isEmpty()) {
+            return;
+        }
+        for (var next : nextHops) {
+            if (!visitedSvcs.add(next.toService())) {
+                continue;
+            }
+            svcPath.add(next.toService());
+            hopKeys.add(next.pairKey());
+            ResilienceVerdict nextVerdict = (currentVerdict == ResilienceVerdict.MIXED_PATHS
+                    || next.summary().aggregateVerdict() == ResilienceVerdict.MIXED_PATHS)
+                    ? ResilienceVerdict.MIXED_PATHS
+                    : ResilienceVerdict.FAIL_CLOSE;
+            long prod = (long) cumulativeRetry * next.retries();
+            int nextCumulativeRetry = (int) Math.min(MAX_RETRY_MULTIPLIER_CAP, prod);
+            int nextRetryHopCount = retryHopCount + (next.retries() > 1 ? 1 : 0);
+
+            dfsTransitiveCascade(
+                    entryInboundId,
+                    entryService,
+                    next.summary().outboundId(),
+                    next.toService(),
+                    nextVerdict,
+                    svcPath,
+                    hopKeys,
+                    visitedSvcs,
+                    nextCumulativeRetry,
+                    nextRetryHopCount,
+                    maxHops,
+                    hopsByFromService,
+                    out);
+
+            hopKeys.removeLast();
+            svcPath.removeLast();
+            visitedSvcs.remove(next.toService());
+        }
     }
 
     private record StepDedupKey(String nodeId, long pathXor, String stateKey) {}

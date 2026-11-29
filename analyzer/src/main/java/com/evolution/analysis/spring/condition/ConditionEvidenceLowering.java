@@ -482,6 +482,16 @@ public final class ConditionEvidenceLowering {
         }
     }
 
+    /** Inclusive integer domain bounds for binary-weighted radix Pseudo-Boolean lowering. */
+    public record IntDomainBounds(int minInclusive, int maxInclusive) {
+        public IntDomainBounds {
+            if (minInclusive > maxInclusive) {
+                throw new IllegalArgumentException(
+                        "Invalid IntDomainBounds: min=" + minInclusive + " > max=" + maxInclusive);
+            }
+        }
+    }
+
     /** Summary of native Pseudo-Boolean lowering size vs pairwise/DNF CNF baseline. */
     public record PbLoweringSummary(
             List<IncrementalCdclReasoner.PbConstraint> constraints,
@@ -494,21 +504,57 @@ public final class ConditionEvidenceLowering {
         }
     }
 
-    private static final Pattern SPEL_THRESHOLD_SPLIT = Pattern.compile(
-            "^\\s*(.+?)\\s*(>=|<=|==|!=|>|<)\\s*([+-]?\\d+)\\s*$");
-    private static final Pattern SPEL_LINEAR_TERM = Pattern.compile(
-            "(?:([+-])\\s*)?(?:(\\d+)\\s*\\*\\s*)?(?:T\\(Integer\\)\\.parseInt\\(\\s*['\"]\\s*)?\\$\\{([^}:]+)(?::([+-]?\\d+))?\\}(?:\\s*['\"]\\s*\\))?");
+    private static final Pattern SPEL_PROPERTY_ATOM = Pattern.compile(
+            "^(?:T\\(Integer\\)\\.parseInt\\(\\s*['\"]\\s*)?\\$\\{([^}:]+)(?::([+-]?\\d+))?\\}(?:\\s*['\"]\\s*\\))?");
 
     /**
-     * Parses passive linear integer SpEL numeric thresholds such as
-     * {@code #{${app.workers:2} >= 4}}, {@code #{T(Integer).parseInt('${app.replicas:1}') >= 3}},
-     * or weighted sums {@code #{2 * ${app.tier:1} + ${app.boost:0} >= 4}}.
+     * Parses passive linear integer SpEL numeric thresholds — supporting both one-sided forms
+     * ({@code #{2 * ${app.tier:1} + ${app.boost:0} >= 4}}) and two-sided linear property
+     * inequalities ({@code #{${pool.max:10} >= 2 * ${pool.min:4} + 2}},
+     * {@code #{${a:5} - ${b:2} >= ${c:1}}}), normalizing algebraically into
+     * {@code sum(c_i * prop_i) op threshold}.
      */
     public static Optional<SpelNumericThreshold> parseSpelNumericThreshold(String expression) {
         if (expression == null) {
             return Optional.empty();
         }
-        String s = expression.trim();
+        String s = unwrapSpelWrapper(expression.trim());
+        ComparisonSplit split = splitTopLevelComparison(s);
+        if (split == null) {
+            return Optional.empty();
+        }
+        var coeffs = new LinkedHashMap<String, Long>();
+        var defaults = new LinkedHashMap<String, Optional<Integer>>();
+        long[] rhsConst = new long[] { 0L };
+
+        if (!parseLinearExpressionSide(split.lhs(), 1, coeffs, defaults, rhsConst)
+                || !parseLinearExpressionSide(split.rhs(), -1, coeffs, defaults, rhsConst)) {
+            return Optional.empty();
+        }
+        if (rhsConst[0] < Integer.MIN_VALUE || rhsConst[0] > Integer.MAX_VALUE) {
+            return Optional.empty();
+        }
+        var terms = new ArrayList<WeightedPropertyTerm>();
+        for (var entry : coeffs.entrySet()) {
+            long c = entry.getValue();
+            if (c == 0L) {
+                continue;
+            }
+            if (c < Integer.MIN_VALUE / 4 || c > Integer.MAX_VALUE / 4) {
+                return Optional.empty();
+            }
+            terms.add(new WeightedPropertyTerm(
+                    (int) c, entry.getKey(), defaults.getOrDefault(entry.getKey(), Optional.empty())));
+        }
+        if (terms.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(new SpelNumericThreshold(terms, split.op(), (int) rhsConst[0]));
+    }
+
+    private record ComparisonSplit(String lhs, ComparisonOp op, String rhs) {}
+
+    private static String unwrapSpelWrapper(String s) {
         if (s.startsWith("#{") && s.endsWith("}")) {
             s = s.substring(2, s.length() - 1).trim();
         }
@@ -529,77 +575,168 @@ public final class ConditionEvidenceLowering {
             }
             s = s.substring(1, s.length() - 1).trim();
         }
-        Matcher split = SPEL_THRESHOLD_SPLIT.matcher(s);
-        if (!split.matches()) {
-            return Optional.empty();
-        }
-        String lhs = split.group(1).trim();
-        ComparisonOp op = switch (split.group(2)) {
-            case ">=" -> ComparisonOp.GE;
-            case ">" -> ComparisonOp.GT;
-            case "<=" -> ComparisonOp.LE;
-            case "<" -> ComparisonOp.LT;
-            case "==" -> ComparisonOp.EQ;
-            case "!=" -> ComparisonOp.NE;
-            default -> null;
-        };
-        if (op == null) {
-            return Optional.empty();
-        }
-        int threshold;
-        try {
-            threshold = Integer.parseInt(split.group(3));
-        } catch (NumberFormatException overflow) {
-            return Optional.empty();
-        }
-        var terms = new ArrayList<WeightedPropertyTerm>();
-        Matcher m = SPEL_LINEAR_TERM.matcher(lhs);
-        int cursor = 0;
-        while (cursor < lhs.length()) {
-            while (cursor < lhs.length() && Character.isWhitespace(lhs.charAt(cursor))) {
-                cursor++;
+        return s;
+    }
+
+    private static ComparisonSplit splitTopLevelComparison(String s) {
+        int braceDepth = 0;
+        int parenDepth = 0;
+        char quote = 0;
+        int opStart = -1;
+        int opLen = 0;
+        ComparisonOp op = null;
+
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (quote != 0) {
+                if (c == quote) quote = 0;
+                continue;
             }
-            if (cursor >= lhs.length()) {
-                break;
+            if (c == '\'' || c == '"') {
+                quote = c;
+                continue;
             }
-            if (!m.find(cursor) || m.start() != cursor) {
-                return Optional.empty();
+            if (c == '$' && i + 1 < s.length() && s.charAt(i + 1) == '{') {
+                braceDepth++;
+                i++;
+                continue;
             }
-            String signStr = m.group(1);
-            if (!terms.isEmpty() && signStr == null) {
-                return Optional.empty();
+            if (braceDepth > 0) {
+                if (c == '{') braceDepth++;
+                else if (c == '}') braceDepth--;
+                continue;
             }
-            int sign = "-".equals(signStr) ? -1 : 1;
-            int coeff = 1;
-            if (m.group(2) != null) {
-                try {
-                    coeff = Integer.parseInt(m.group(2));
-                } catch (NumberFormatException overflow) {
-                    return Optional.empty();
+            if (c == '(') parenDepth++;
+            else if (c == ')') parenDepth--;
+            else if (parenDepth == 0) {
+                ComparisonOp candidate = null;
+                int len = 0;
+                if (s.startsWith(">=", i)) { candidate = ComparisonOp.GE; len = 2; }
+                else if (s.startsWith("<=", i)) { candidate = ComparisonOp.LE; len = 2; }
+                else if (s.startsWith("==", i)) { candidate = ComparisonOp.EQ; len = 2; }
+                else if (s.startsWith("!=", i)) { candidate = ComparisonOp.NE; len = 2; }
+                else if (c == '>') { candidate = ComparisonOp.GT; len = 1; }
+                else if (c == '<') { candidate = ComparisonOp.LT; len = 1; }
+                if (candidate != null) {
+                    if (op != null) {
+                        return null; // Chained comparisons are not single linear threshold inequalities
+                    }
+                    op = candidate;
+                    opStart = i;
+                    opLen = len;
+                    i += len - 1;
                 }
             }
-            if (coeff == 0) {
-                return Optional.empty();
+        }
+        if (op == null || opStart <= 0 || opStart + opLen >= s.length()) {
+            return null;
+        }
+        return new ComparisonSplit(
+                s.substring(0, opStart).trim(),
+                op,
+                s.substring(opStart + opLen).trim());
+    }
+
+    private static boolean parseLinearExpressionSide(
+            String side,
+            int sideSign,
+            Map<String, Long> coeffsOut,
+            Map<String, Optional<Integer>> defaultsOut,
+            long[] rhsConst) {
+        if (side.isEmpty()) {
+            return false;
+        }
+        int i = 0;
+        int n = side.length();
+        int termCount = 0;
+        while (i < n) {
+            while (i < n && Character.isWhitespace(side.charAt(i))) i++;
+            if (i >= n) break;
+
+            int termSign = 1;
+            char ch = side.charAt(i);
+            if (ch == '+' || ch == '-') {
+                termSign = ch == '-' ? -1 : 1;
+                i++;
+                while (i < n && Character.isWhitespace(side.charAt(i))) i++;
+            } else if (termCount > 0) {
+                return false; // Missing operator between additive terms
             }
-            String key = m.group(3).trim();
+            if (i >= n) return false;
+
+            long coeff = 1L;
+            boolean hasLeadingCoeff = false;
+            if (Character.isDigit(side.charAt(i))) {
+                int numStart = i;
+                while (i < n && Character.isDigit(side.charAt(i))) i++;
+                long val;
+                try {
+                    val = Long.parseLong(side.substring(numStart, i));
+                } catch (NumberFormatException overflow) {
+                    return false;
+                }
+                int afterNum = i;
+                while (afterNum < n && Character.isWhitespace(side.charAt(afterNum))) afterNum++;
+                if (afterNum < n && side.charAt(afterNum) == '*') {
+                    if (val == 0L) return false;
+                    coeff = val;
+                    hasLeadingCoeff = true;
+                    i = afterNum + 1;
+                    while (i < n && Character.isWhitespace(side.charAt(i))) i++;
+                } else {
+                    // Pure integer constant term
+                    rhsConst[0] -= (long) sideSign * termSign * val;
+                    termCount++;
+                    continue;
+                }
+            }
+
+            if (i >= n) return false;
+            Matcher m = SPEL_PROPERTY_ATOM.matcher(side.substring(i));
+            if (!m.find()) {
+                return false;
+            }
+            String key = m.group(1).trim();
             if (key.isEmpty() || key.contains("${")) {
-                return Optional.empty();
+                return false;
             }
             Optional<Integer> defVal = Optional.empty();
-            if (m.group(4) != null) {
+            if (m.group(2) != null) {
                 try {
-                    defVal = Optional.of(Integer.parseInt(m.group(4)));
+                    defVal = Optional.of(Integer.parseInt(m.group(2)));
                 } catch (NumberFormatException overflow) {
-                    return Optional.empty();
+                    return false;
                 }
             }
-            terms.add(new WeightedPropertyTerm(sign * coeff, key, defVal));
-            cursor = m.end();
+            i += m.end();
+
+            if (!hasLeadingCoeff) {
+                int afterAtom = i;
+                while (afterAtom < n && Character.isWhitespace(side.charAt(afterAtom))) afterAtom++;
+                if (afterAtom < n && side.charAt(afterAtom) == '*') {
+                    afterAtom++;
+                    while (afterAtom < n && Character.isWhitespace(side.charAt(afterAtom))) afterAtom++;
+                    int numStart = afterAtom;
+                    while (afterAtom < n && Character.isDigit(side.charAt(afterAtom))) afterAtom++;
+                    if (afterAtom == numStart) return false;
+                    try {
+                        coeff = Long.parseLong(side.substring(numStart, afterAtom));
+                    } catch (NumberFormatException overflow) {
+                        return false;
+                    }
+                    if (coeff == 0L) return false;
+                    i = afterAtom;
+                }
+            }
+
+            long netCoeff = (long) sideSign * termSign * coeff;
+            coeffsOut.merge(key, netCoeff, Long::sum);
+            if (!defaultsOut.containsKey(key) || (defaultsOut.get(key).isEmpty() && defVal.isPresent())) {
+                defaultsOut.put(key, defVal);
+            }
+            termCount++;
         }
-        if (terms.isEmpty()) {
-            return Optional.empty();
-        }
-        return Optional.of(new SpelNumericThreshold(terms, op, threshold));
+        return termCount > 0;
     }
 
     /**
@@ -735,41 +872,9 @@ public final class ConditionEvidenceLowering {
 
         var constraints = new ArrayList<IncrementalCdclReasoner.PbConstraint>();
         int[] auxCounter = new int[] { 0 };
-        int threshold = spec.threshold();
-
-        switch (spec.operator()) {
-            case GE -> emitLinearGe(lits, weights, threshold, minSum, maxSum, resultLit, constraints);
-            case GT -> emitLinearGe(lits, weights, Math.addExact(threshold, 1), minSum, maxSum, resultLit, constraints);
-            case LE -> emitLinearGe(lits, negateWeights(weights), Math.negateExact(threshold),
-                    -maxSum, -minSum, resultLit, constraints);
-            case LT -> emitLinearGe(lits, negateWeights(weights), Math.negateExact(Math.subtractExact(threshold, 1)),
-                    -maxSum, -minSum, resultLit, constraints);
-            case EQ, NE -> {
-                boolean isNe = spec.operator() == ComparisonOp.NE;
-                if (resultLit == 0 && !isNe) {
-                    emitLinearGe(lits, weights, threshold, minSum, maxSum, 0, constraints);
-                    emitLinearGe(lits, negateWeights(weights), Math.negateExact(threshold),
-                            -maxSum, -minSum, 0, constraints);
-                } else {
-                    Objects.requireNonNull(session, "session required for EQ/NE SpEL PB lowering");
-                    int geLit = session.newAuxiliaryVar();
-                    int leLit = session.newAuxiliaryVar();
-                    auxCounter[0] += 2;
-                    emitLinearGe(lits, weights, threshold, minSum, maxSum, geLit, constraints);
-                    emitLinearGe(lits, negateWeights(weights), Math.negateExact(threshold),
-                            -maxSum, -minSum, leLit, constraints);
-                    int eqTarget = resultLit == 0 ? 0 : (isNe ? -resultLit : resultLit);
-                    if (eqTarget == 0) {
-                        // Unreified NE: !(geLit & leLit) == (-geLit | -leLit)
-                        constraints.add(IncrementalCdclReasoner.PbConstraint.clause(-geLit, -leLit));
-                    } else {
-                        constraints.add(IncrementalCdclReasoner.PbConstraint.clause(-eqTarget, geLit));
-                        constraints.add(IncrementalCdclReasoner.PbConstraint.clause(-eqTarget, leLit));
-                        constraints.add(IncrementalCdclReasoner.PbConstraint.clause(eqTarget, -geLit, -leLit));
-                    }
-                }
-            }
-        }
+        emitOperatorConstraints(
+                spec.operator(), lits, weights, spec.threshold(),
+                minSum, maxSum, resultLit, session, constraints, auxCounter);
 
         if (session != null) {
             for (var pb : constraints) {
@@ -787,6 +892,140 @@ public final class ConditionEvidenceLowering {
         return new PbLoweringSummary(constraints, auxCounter[0], pbLits, baselineLits, reduction);
     }
 
+    /**
+     * Lowers a parsed linear SpEL inequality {@code sum(c_i * prop_i) op threshold} over
+     * binary-weighted radix bit vectors ({@code prop_i = min_i + sum_j 2^j * bit_{i,j}}) directly
+     * into logarithmic-size Pseudo-Boolean constraints (Sundermann IEEE TSE '26 Table VIII).
+     */
+    public static PbLoweringSummary lowerSpelNumericThresholdBinaryWeightedToPb(
+            SpelNumericThreshold spec,
+            Map<String, IntDomainBounds> propertyBounds,
+            Map<String, int[]> propertyBitLits,
+            int resultLit,
+            IncrementalCdclReasoner.Session session) {
+        Objects.requireNonNull(spec, "spec");
+        Objects.requireNonNull(propertyBounds, "propertyBounds");
+        Objects.requireNonNull(propertyBitLits, "propertyBitLits");
+
+        var constraints = new ArrayList<IncrementalCdclReasoner.PbConstraint>();
+        var litList = new ArrayList<Integer>();
+        var weightList = new ArrayList<Integer>();
+        var upperBoundEmitted = new HashSet<String>();
+        long baseOffset = 0L;
+        long minSum = 0L;
+        long maxSum = 0L;
+        long cartesianCells = 1L;
+
+        for (var term : spec.terms()) {
+            IntDomainBounds bounds = propertyBounds.get(term.propertyKey());
+            int[] bits = propertyBitLits.get(term.propertyKey());
+            if (bounds == null || bits == null) {
+                throw new IllegalArgumentException("Missing binary bounds/bits for property " + term.propertyKey());
+            }
+            long span = (long) bounds.maxInclusive() - bounds.minInclusive();
+            int requiredBits = span == 0L ? 0 : (64 - Long.numberOfLeadingZeros(span));
+            if (requiredBits > 24) {
+                throw new ArithmeticException("Property span exceeds 24-bit PB radix limit: " + span);
+            }
+            if (bits.length < requiredBits) {
+                throw new IllegalArgumentException(
+                        "Insufficient bit literals for " + term.propertyKey() + ": need " + requiredBits + ", got " + bits.length);
+            }
+            cartesianCells = Math.min(1_000_000L, cartesianCells * (span + 1L));
+
+            if (span > 0L && upperBoundEmitted.add(term.propertyKey())) {
+                long maxRepresentable = (1L << requiredBits) - 1L;
+                if (maxRepresentable > span) {
+                    // Enforce sum(2^j * bit_j) <= span <=> sum(2^j * (-bit_j)) >= maxRepresentable - span
+                    int[] ubLits = new int[requiredBits];
+                    int[] ubWeights = new int[requiredBits];
+                    for (int j = 0; j < requiredBits; j++) {
+                        ubLits[j] = -bits[j];
+                        ubWeights[j] = 1 << j;
+                    }
+                    constraints.add(new IncrementalCdclReasoner.PbConstraint(
+                            ubLits, ubWeights, Math.toIntExact(maxRepresentable - span)));
+                }
+            }
+
+            baseOffset += (long) term.coefficient() * bounds.minInclusive();
+            for (int j = 0; j < requiredBits; j++) {
+                long wLong = (long) term.coefficient() * (1L << j);
+                if (wLong < Integer.MIN_VALUE / 4 || wLong > Integer.MAX_VALUE / 4) {
+                    throw new ArithmeticException("Binary-weighted PB term out of safe int range: " + wLong);
+                }
+                int w = (int) wLong;
+                litList.add(bits[j]);
+                weightList.add(w);
+                if (w > 0) maxSum += w;
+                else minSum += w;
+            }
+        }
+
+        int[] lits = litList.stream().mapToInt(Integer::intValue).toArray();
+        int[] weights = weightList.stream().mapToInt(Integer::intValue).toArray();
+        long adjustedThreshold = (long) spec.threshold() - baseOffset;
+        int[] auxCounter = new int[] { 0 };
+        emitOperatorConstraints(
+                spec.operator(), lits, weights, adjustedThreshold,
+                minSum, maxSum, resultLit, session, constraints, auxCounter);
+
+        if (session != null) {
+            for (var pb : constraints) {
+                session.addPbConstraint(pb);
+            }
+        }
+        int pbLits = constraints.stream().mapToInt(IncrementalCdclReasoner.PbConstraint::literalCount).sum();
+        int baselineLits = (int) Math.min(Integer.MAX_VALUE, cartesianCells * Math.max(2, spec.terms().size() + 1));
+        double reduction = baselineLits <= 0 ? 0.0 : 1.0 - ((double) pbLits / baselineLits);
+        return new PbLoweringSummary(constraints, auxCounter[0], pbLits, baselineLits, reduction);
+    }
+
+    private static void emitOperatorConstraints(
+            ComparisonOp op,
+            int[] lits,
+            int[] weights,
+            long threshold,
+            long minSum,
+            long maxSum,
+            int resultLit,
+            IncrementalCdclReasoner.Session session,
+            List<IncrementalCdclReasoner.PbConstraint> constraints,
+            int[] auxCounter) {
+        switch (op) {
+            case GE -> emitLinearGe(lits, weights, threshold, minSum, maxSum, resultLit, constraints);
+            case GT -> emitLinearGe(lits, weights, threshold + 1L, minSum, maxSum, resultLit, constraints);
+            case LE -> emitLinearGe(lits, negateWeights(weights), -threshold,
+                    -maxSum, -minSum, resultLit, constraints);
+            case LT -> emitLinearGe(lits, negateWeights(weights), -(threshold - 1L),
+                    -maxSum, -minSum, resultLit, constraints);
+            case EQ, NE -> {
+                boolean isNe = op == ComparisonOp.NE;
+                if (resultLit == 0 && !isNe) {
+                    emitLinearGe(lits, weights, threshold, minSum, maxSum, 0, constraints);
+                    emitLinearGe(lits, negateWeights(weights), -threshold,
+                            -maxSum, -minSum, 0, constraints);
+                } else {
+                    Objects.requireNonNull(session, "session required for EQ/NE SpEL PB lowering");
+                    int geLit = session.newAuxiliaryVar();
+                    int leLit = session.newAuxiliaryVar();
+                    auxCounter[0] += 2;
+                    emitLinearGe(lits, weights, threshold, minSum, maxSum, geLit, constraints);
+                    emitLinearGe(lits, negateWeights(weights), -threshold,
+                            -maxSum, -minSum, leLit, constraints);
+                    int eqTarget = resultLit == 0 ? 0 : (isNe ? -resultLit : resultLit);
+                    if (eqTarget == 0) {
+                        constraints.add(IncrementalCdclReasoner.PbConstraint.clause(-geLit, -leLit));
+                    } else {
+                        constraints.add(IncrementalCdclReasoner.PbConstraint.clause(-eqTarget, geLit));
+                        constraints.add(IncrementalCdclReasoner.PbConstraint.clause(-eqTarget, leLit));
+                        constraints.add(IncrementalCdclReasoner.PbConstraint.clause(eqTarget, -geLit, -leLit));
+                    }
+                }
+            }
+        }
+    }
+
     private static int[] negateWeights(int[] weights) {
         int[] neg = new int[weights.length];
         for (int i = 0; i < weights.length; i++) {
@@ -798,7 +1037,7 @@ public final class ConditionEvidenceLowering {
     private static void emitLinearGe(
             int[] lits,
             int[] weights,
-            int rhs,
+            long rhs,
             long minSum,
             long maxSum,
             int resultLit,
@@ -817,8 +1056,9 @@ public final class ConditionEvidenceLowering {
             }
             return;
         }
+        int rhsInt = Math.toIntExact(rhs);
         if (resultLit == 0) {
-            out.add(new IncrementalCdclReasoner.PbConstraint(lits, weights, rhs));
+            out.add(new IncrementalCdclReasoner.PbConstraint(lits, weights, rhsInt));
             return;
         }
         // Forward: resultLit => sum(w_i * l_i) >= rhs  <=>  BigM1 * (-resultLit) + sum(w_i * l_i) >= rhs
@@ -829,12 +1069,12 @@ public final class ConditionEvidenceLowering {
         fwdWeights[0] = bigM1;
         System.arraycopy(lits, 0, fwdLits, 1, lits.length);
         System.arraycopy(weights, 0, fwdWeights, 1, weights.length);
-        out.add(new IncrementalCdclReasoner.PbConstraint(fwdLits, fwdWeights, rhs));
+        out.add(new IncrementalCdclReasoner.PbConstraint(fwdLits, fwdWeights, rhsInt));
 
         // Backward: (!resultLit) => sum(w_i * l_i) <= rhs - 1
         // <=> BigM2 * resultLit + sum((-w_i) * l_i) >= -(rhs - 1)
-        int negRhs = Math.negateExact(rhs - 1);
-        int bigM2 = Math.toIntExact(Math.max(1L, maxSum - (rhs - 1)));
+        int negRhs = Math.toIntExact(Math.negateExact(rhs - 1L));
+        int bigM2 = Math.toIntExact(Math.max(1L, maxSum - (rhs - 1L)));
         int[] bwdLits = new int[lits.length + 1];
         int[] bwdWeights = new int[weights.length + 1];
         bwdLits[0] = resultLit;

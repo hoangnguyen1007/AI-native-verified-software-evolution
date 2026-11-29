@@ -163,11 +163,26 @@ public final class StarterAutoConfigSatReasoner {
             Map<String, List<String>> propertyDomains,
             int exogenousVarCount,
             int configAndBeanVarCount,
-            int constraintCount) {
+            int constraintCount,
+            Set<String> exogenousVariables) {
+        public EncodedStarterSat(
+                Formula formula,
+                Map<String, Formula> beanActiveVars,
+                Map<String, List<String>> propertyDomains,
+                int exogenousVarCount,
+                int configAndBeanVarCount,
+                int constraintCount) {
+            this(formula, beanActiveVars, propertyDomains, exogenousVarCount, configAndBeanVarCount,
+                    constraintCount, Set.of());
+        }
+
         public EncodedStarterSat {
             Objects.requireNonNull(formula, "formula");
             beanActiveVars = Collections.unmodifiableMap(new LinkedHashMap<>(beanActiveVars));
             propertyDomains = Collections.unmodifiableMap(new TreeMap<>(propertyDomains));
+            exogenousVariables = exogenousVariables == null
+                    ? Set.of()
+                    : Collections.unmodifiableSet(new TreeSet<>(exogenousVariables));
         }
     }
 
@@ -677,7 +692,8 @@ public final class StarterAutoConfigSatReasoner {
 
         Formula root = clauses.isEmpty() ? SymbolicConfiguration.TRUE : and(clauses);
         return new EncodedStarterSat(
-                root, beanVars, usedDomains, exoVars.size(), cfgVars.size() + beanVars.size(), clauses.size());
+                root, beanVars, usedDomains, exoVars.size(), cfgVars.size() + beanVars.size(),
+                clauses.size(), exoVars);
     }
 
     public static String propValueVarName(String normalizedKey, String domainValue) {

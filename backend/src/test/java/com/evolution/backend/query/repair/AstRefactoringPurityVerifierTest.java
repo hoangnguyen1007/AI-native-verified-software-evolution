@@ -930,4 +930,109 @@ class AstRefactoringPurityVerifierTest {
         assertTrue(moveSelfRes.violations().stream().anyMatch(v -> v.startsWith("INTENT_DUPLICATED_NOT_MOVED")),
                 () -> "Expected INTENT_DUPLICATED_NOT_MOVED, got " + moveSelfRes.violations());
     }
+
+    @Test
+    void executesHybridOpenRewriteLlmParameterizedDescriptorsWithLineSnappingAndAstPurityCertification() {
+        String svcPath = "src/main/java/com/acme/OrderService.java";
+        String calcPath = "src/main/java/com/acme/TaxCalculator.java";
+        String callerPath = "src/main/java/com/acme/CheckoutClient.java";
+        String compoundSvc = """
+                package com.acme;
+                public class OrderService {
+                    private final TaxCalculator taxCalculator = new TaxCalculator();
+                    public int checkout(int subtotal) {
+                        int rate = taxCalculator.baseRate();
+                        int tax = subtotal * rate;
+                        return subtotal + tax;
+                    }
+                }
+                """;
+        String calcBefore = """
+                package com.acme;
+                public class TaxCalculator {
+                    public int baseRate() { return 2; }
+                }
+                """;
+        String callerBefore = """
+                package com.acme;
+                public class CheckoutClient {
+                    public int run(OrderService s) {
+                        return s.checkout(10);
+                    }
+                }
+                """;
+
+        // 1. Fenced JSON descriptor with +/- 1 line range drift (startLine=4, endLine=7 encloses method header/return)
+        // must snap to statements [5, 6] and execute EXTRACT_AND_MOVE_METHOD cleanly via OpenRewrite LST!
+        String llmExtractAndMoveJson = """
+                Use deterministic compound extraction into collaborator TaxCalculator:
+                ```json
+                {
+                  "recipe": "EXTRACT_AND_MOVE_METHOD",
+                  "sourceMethodName": "checkout",
+                  "startLine": 4,
+                  "endLine": 7,
+                  "targetPath": "src/main/java/com/acme/TaxCalculator.java",
+                  "targetClassName": "TaxCalculator",
+                  "newMethodName": "calculateTax",
+                  "collaboratorFieldName": "taxCalculator"
+                }
+                ```
+                """;
+        Map<String, String> baseline = Map.of(svcPath, compoundSvc, calcPath, calcBefore, callerPath, callerBefore);
+        var candidateOpt = ClosedLoopRepairOrchestrator.tryHybridParameterizedRecipe(
+                "hybrid-1", llmExtractAndMoveJson, svcPath, baseline);
+        assertTrue(candidateOpt.isPresent(), "Hybrid parameterized EXTRACT_AND_MOVE_METHOD should succeed");
+        var candidate = candidateOpt.orElseThrow();
+        assertTrue(candidate.deterministicRecipe());
+        assertEquals("java.extract-and-move-method", candidate.recipeId());
+
+        var purity = AstRefactoringPurityVerifier.verify(
+                AstRefactoringPurityVerifier.RefactoringSpec.extractAndMove(svcPath, "checkout", calcPath, "calculateTax"),
+                baseline,
+                candidate.afterFiles());
+        assertTrue(purity.passed(), () -> "Hybrid recipe must pass AST purity gate: " + purity.violations());
+        assertFalse(purity.hollowStubDetected());
+
+        // 2. MOVE_AND_RENAME_METHOD descriptor updates callers cleanly
+        String svcMoveSrc = """
+                package com.acme;
+                public class OrderService {
+                    private final TaxCalculator taxCalculator = new TaxCalculator();
+                    public int computeOrderTax(int subtotal) {
+                        int rate = taxCalculator.baseRate();
+                        return subtotal * rate;
+                    }
+                }
+                """;
+        String callerMoveSrc = """
+                package com.acme;
+                public class CheckoutClient {
+                    public int run(OrderService s) {
+                        return s.computeOrderTax(10);
+                    }
+                }
+                """;
+        String moveRenameJson = """
+                {
+                  "recipe": "java.move-and-rename-method",
+                  "sourcePath": "src/main/java/com/acme/OrderService.java",
+                  "sourceMethodName": "computeOrderTax",
+                  "targetPath": "src/main/java/com/acme/TaxCalculator.java",
+                  "targetClassName": "TaxCalculator",
+                  "newMethodName": "estimateTax",
+                  "collaboratorFieldName": "taxCalculator"
+                }
+                """;
+        Map<String, String> baseline2 = Map.of(svcPath, svcMoveSrc, calcPath, calcBefore, callerPath, callerMoveSrc);
+        var cand2 = ClosedLoopRepairOrchestrator.tryHybridParameterizedRecipe(
+                "hybrid-2", moveRenameJson, svcPath, baseline2).orElseThrow();
+        assertTrue(cand2.afterFiles().get(callerPath).contains(".estimateTax("));
+        var purity2 = AstRefactoringPurityVerifier.verify(
+                AstRefactoringPurityVerifier.RefactoringSpec.moveAndRename(
+                        svcPath, "computeOrderTax", calcPath, "estimateTax", Set.of("run")),
+                baseline2,
+                cand2.afterFiles());
+        assertTrue(purity2.passed(), () -> "Hybrid MOVE_AND_RENAME_METHOD must pass AST purity gate: " + purity2.violations());
+    }
 }

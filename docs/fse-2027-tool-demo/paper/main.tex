@@ -38,7 +38,7 @@ Evo enforces a unidirectional pipeline: \textit{acquisition $\rightarrow$ build 
 \end{enumerate}
 
 \section{Online Workbench and MCP Ecosystem}
-Figure~1 summarizes the interactive workbench capabilities packaged in \texttt{evo-workbench-online:latest} (Vanilla HTML/CSS/JS + Cytoscape + Lucian UI):
+Table~\ref{tab:workbench-metrics} summarizes the interactive workbench capabilities packaged in \texttt{evo-workbench-online:latest} (Vanilla HTML/CSS/JS + Cytoscape + Lucian UI), while Table~\ref{tab:walkthrough} maps each live demonstration step to its UI surface, REST/MCP endpoints, and underlying verification invariants:
 
 \begin{table}[t]
 \centering
@@ -61,9 +61,26 @@ Spring Oracle Suite (\texttt{T4}) & \textbf{29/29} PASS (\texttt{309} worlds, \t
 \end{tabular}
 \end{table}
 
+\begin{table*}[t]
+\centering
+\caption{Four-Minute Interactive Demonstration Walkthrough Mapping UI Surfaces to Verified Backend Endpoints}
+\label{tab:walkthrough}
+\begin{tabular}{@{}cllll@{}}
+\toprule
+\textbf{Step} & \textbf{Demonstrated Workflow} & \textbf{Workbench UI / CLI Surface} & \textbf{Backend / MCP Endpoint} & \textbf{Upheld Invariant} \\
+\midrule
+1 & Turnkey Online Launch & \texttt{docker compose up -d} (\texttt{:8080}) & \texttt{GET /api/v1/health}, \texttt{GET /api/v1} & \texttt{I1} Passive Online Mode \\
+2 & Epistemic Profile Switching & Profile Toggle (\texttt{strict} / \texttt{dfd-export}) & \texttt{POST /api/v1/analysis/jobs} & \texttt{I2, I3, I4} SHA-256 \& Gaps \\
+3 & Conditional DI \& Proxy SAT & Truth Region \& Proxy Trap Inspector & \texttt{spring\_truth\_regions} & \texttt{I4} Exogenous \texttt{MUST/MAY/NEVER} \\
+4 & Multi-JDK Isolated Repair & 5-Step SKG-RTS Repair Studio & Tier-1 Docker (\texttt{8/11/17/21}) + Tier-2 & \texttt{I1, I3} 3-Layer Certification \\
+5 & AI Agent MCP Ecosystem & IDE MCP Client + Origin Guard & \texttt{POST /mcp} (\texttt{23} tools, \texttt{7} \texttt{evo://}) & \texttt{I4} \texttt{canonicalLeakage = 0} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
 \paragraph{Per-Job Epistemic Projection Switcher.} Practitioners can launch jobs under \texttt{strict} (direct canonical evidence) or \texttt{dfd-export} (derived dataflow projection for DFD tooling) without altering canonical graph storage or hiding capability gaps.
 
-\paragraph{Streamable HTTP MCP (\texttt{2025-11-25}).} AI agents connect to \texttt{POST /mcp} to query entities, incoming/outgoing impact, typed graph compositions, conditional Spring truth regions, and repair options with automatic Shannon-entropy secret redaction and SHA-256-hashed PAT scoping.
+\paragraph{Streamable HTTP MCP (\texttt{2025-11-25}).} AI agents connect to \texttt{POST /mcp} to query entities, incoming/outgoing impact, typed graph compositions (\texttt{graph\_compose\_query}), conditional Spring truth regions (including exogenous-projected PB-d-DNNF exposure ratios and variability-aware JDK/CGLIB proxy trap witnesses), multi-hop fail-close cascade blast radii, and repair options with automatic Shannon-entropy secret redaction and SHA-256-hashed PAT scoping.
 
 \section{Multi-JDK Isolated Repair and Certification}
 Inside the \textbf{SKG-RTS Repair Studio}, Evo prioritizes \textbf{22} deterministic AST/OpenRewrite~\texttt{8.87.7} recipes—covering both DI cleanups and compound object-oriented refactorings (such as \texttt{EXTRACT\_AND\_MOVE\_METHOD} and \texttt{BREAK\_PACKAGE\_SCC\_CYCLE}~\cite{swerefactor2026})—before free-form LLM proposals. Candidates pass through dual-slicing causal context~\cite{causalrepair2026}, QMOOD Understandability non-regression guards~\cite{refagent2026}, and two-tier isolated verification:

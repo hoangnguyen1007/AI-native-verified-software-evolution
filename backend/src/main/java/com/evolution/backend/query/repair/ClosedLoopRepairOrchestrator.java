@@ -8,6 +8,7 @@ import com.evolution.analysis.contract.serialization.CanonicalJson;
 import com.evolution.analysis.evidence.*;
 import com.evolution.backend.query.CapturedRepair;
 import com.evolution.backend.query.CapturedRepairExecution;
+import com.evolution.backend.query.OpenRewriteCompoundRecipes;
 
 import java.util.*;
 
@@ -454,5 +455,69 @@ public final class ClosedLoopRepairOrchestrator {
             return a.candidate().patchDigest().value().compareTo(b.candidate().patchDigest().value());
         });
         return List.copyOf(list);
+    }
+
+    /**
+     * Hybrid OpenRewrite AST + Dual-Sliced LLM Parameterization: accepts a compact JSON recipe
+     * parameter descriptor from an LLM planner, executes the syntax-preserving OpenRewrite AST
+     * transformation, and packages the result as a deterministic {@link PatchCandidate}.
+     */
+    public static Optional<PatchCandidate> tryHybridParameterizedRecipe(
+            String candidateId,
+            String llmDescriptorText,
+            String defaultSourcePath,
+            Map<String, String> baselineFiles) {
+        Objects.requireNonNull(candidateId, "candidateId");
+        if (baselineFiles == null || baselineFiles.isEmpty()) {
+            return Optional.empty();
+        }
+        OpenRewriteCompoundRecipes.CompoundOutcome outcome =
+                OpenRewriteCompoundRecipes.applyParameterizedHybrid(
+                        llmDescriptorText, defaultSourcePath, baselineFiles);
+        if (!outcome.applied() || !outcome.openRewriteLstVerified() || outcome.changes().isEmpty()) {
+            return Optional.empty();
+        }
+        var afterFiles = new TreeMap<String, String>();
+        for (var e : baselineFiles.entrySet()) {
+            if (e.getKey() != null && e.getValue() != null) {
+                afterFiles.put(e.getKey().replace('\\', '/'), e.getValue());
+            }
+        }
+        var patchBuilder = new StringBuilder();
+        int changedLines = 0;
+        for (var ch : outcome.changes()) {
+            String path = ch.path().replace('\\', '/');
+            afterFiles.put(path, ch.afterText());
+            String before = ch.beforeText() == null ? "" : ch.beforeText();
+            String after = ch.afterText() == null ? "" : ch.afterText();
+            changedLines += countChangedLines(before, after);
+            patchBuilder.append("--- ").append(path).append('\n')
+                    .append("+++ ").append(path).append('\n')
+                    .append(after).append('\n');
+        }
+        String patchText = patchBuilder.toString();
+        return Optional.of(new PatchCandidate(
+                candidateId,
+                ContentDigest.sha256Utf8(patchText),
+                patchText,
+                true,
+                outcome.recipe().id(),
+                changedLines,
+                afterFiles));
+    }
+
+    private static int countChangedLines(String before, String after) {
+        String[] bLines = before.isEmpty() ? new String[0] : before.split("\\R", -1);
+        String[] aLines = after.isEmpty() ? new String[0] : after.split("\\R", -1);
+        var bSet = new HashSet<>(Arrays.asList(bLines));
+        var aSet = new HashSet<>(Arrays.asList(aLines));
+        int delta = 0;
+        for (String s : aLines) {
+            if (!bSet.contains(s)) delta++;
+        }
+        for (String s : bLines) {
+            if (!aSet.contains(s)) delta++;
+        }
+        return Math.max(1, delta);
     }
 }

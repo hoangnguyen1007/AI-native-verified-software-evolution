@@ -1018,6 +1018,96 @@ class SlicedDdnnfCompilerTest {
         assertEquals(TruthRegionEvaluation.Classification.MAY, ddnnf.classify(freeB));
     }
 
+    @Test
+    void projectedModelCountingOverExogenousVarsEliminatesEndogenousInflationAndMatchesBruteForce() {
+        // Exogenous variables E = {prop_redis, cls_pool} (4 possible exogenous configurations)
+        // Endogenous / auxiliary variables Y = {cfg_cache, bean_cache, free_endo_aux}
+        var b = new SliceBuilder();
+        int eProp = b.variable("prop_redis");
+        int eCls = b.variable("cls_pool");
+        int yCfg = b.variable("cfg_cache");
+        int yBean = b.variable("bean_cache");
+        int yFreeEndo = b.variable("free_endo_aux"); // unconstrained endogenous auxiliary!
+
+        b.markExogenous("prop_redis");
+        b.markExogenous("cls_pool");
+
+        // cfg_cache <=> (prop_redis & cls_pool); bean_cache <=> cfg_cache
+        addIff(b, yCfg, andClauseHelper(b, eProp, eCls));
+        addIff(b, yBean, yCfg);
+        // Also couple yFreeEndo into a tautological clause (yFreeEndo | -yFreeEndo | eProp) so it stays in slice
+        b.addClause(yFreeEndo, -yFreeEndo, eProp);
+
+        SliceProblem problem = b.build();
+        CompiledDdnnf ddnnf = SlicedDdnnfCompiler.compile(problem).ddnnf().orElseThrow();
+
+        Set<String> exo = Set.of("prop_redis", "cls_pool");
+        // Total exogenous worlds = 2^2 = 4 (NOT 8 even with free_endo_aux!)
+        assertEquals(BigInteger.valueOf(4), ddnnf.countProjectedModels());
+        assertEquals(BigInteger.valueOf(4), ddnnf.countProjectedModels(exo));
+        // bean_cache holds iff BOTH prop_redis and cls_pool hold -> 1/4 = 0.25
+        assertEquals(BigInteger.ONE, ddnnf.countProjectedModelsUnder(exo, yBean));
+        assertEquals(0, new java.math.BigDecimal("0.25")
+                .compareTo(ddnnf.projectedExposureRatio(exo, yBean).orElseThrow()));
+    }
+
+    @Test
+    void projectedExposureRatioMatchesBruteForceOnStarterAutoConfigSatReasoner() {
+        var jarDigest = ContentDigest.sha256Utf8("proj-jar");
+        var ev = new com.evolution.analysis.spring.condition.ConditionEvidence.Artifact(
+                jarDigest, ContentDigest.sha256Utf8("proj-entry"), "boot-autoconfigure!/META-INF/imports");
+        var cfg1 = new com.evolution.analysis.spring.universal.BytecodeAutoConfigScanner.StarterConfiguration(
+                "com.example.RedisAutoConfiguration", "boot", jarDigest, "AutoConfiguration.imports",
+                true, false, false, List.of(), List.of(), List.of(),
+                List.of(new com.evolution.analysis.spring.universal.BytecodeAutoConfigScanner.ConditionAnnotation(
+                        "org.springframework.boot.autoconfigure.condition.ConditionalOnClass",
+                        Map.of("name", List.of("io.lettuce.core.RedisClient")), false)),
+                List.of(),
+                List.of(new com.evolution.analysis.spring.universal.BytecodeAutoConfigScanner.StarterBean(
+                        "com.example.RedisAutoConfiguration", "redisTemplate",
+                        "()Lorg/springframework/data/redis/core/RedisTemplate;",
+                        "org.springframework.data.redis.core.RedisTemplate",
+                        List.of("redisTemplate"), List.of(), false, false, false,
+                        List.of(new com.evolution.analysis.spring.universal.BytecodeAutoConfigScanner.ConditionAnnotation(
+                                "org.springframework.boot.autoconfigure.condition.ConditionalOnProperty",
+                                Map.of("prefix", List.of("spring.cache"),
+                                        "name", List.of("type"),
+                                        "havingValue", List.of("redis"),
+                                        "matchIfMissing", List.of("false")),
+                                false)),
+                        ev)),
+                ev);
+
+        var scan = new com.evolution.analysis.spring.universal.BytecodeAutoConfigScanner.ScanResult(
+                ContentDigest.sha256Utf8("proj-scan"), 1, 1, 1,
+                List.of(cfg1), List.of(), Map.of(), Set.of(), 1L);
+        var encoded = com.evolution.analysis.spring.condition.StarterAutoConfigSatReasoner.encodeStarterGraphSat(
+                scan, null, null, Map.of(), "proj");
+        assertFalse(encoded.exogenousVariables().isEmpty(), "EncodedStarterSat must expose exogenousVariables");
+
+        SliceProblem rawProblem = SliceProblem.fromFormula(encoded.formula());
+        SliceProblem projProblem = rawProblem.withExogenousVariables(encoded.exogenousVariables());
+        CompiledDdnnf ddnnf = SlicedDdnnfCompiler.compile(projProblem).ddnnf().orElseThrow();
+
+        String beanVarName = encoded.beanActiveVars().values().iterator().next().variable();
+        int beanLit = projProblem.variableIds().get(beanVarName);
+        // Exogenous variables: class:io.lettuce.core.RedisClient (2 vals) x one-hot spring.cache.type (<MISSING>, redis, __other__) (3 valid vals) = 6 valid worlds!
+        // Bean active iff class present (1/2) AND property==redis (1/3) => 1/6!
+        assertEquals(BigInteger.valueOf(6), ddnnf.countProjectedModels(encoded.exogenousVariables()));
+        assertEquals(BigInteger.ONE, ddnnf.countProjectedModelsUnder(encoded.exogenousVariables(), beanLit));
+        var ratio = ddnnf.projectedExposureRatio(encoded.exogenousVariables(), beanLit).orElseThrow();
+        assertTrue(ratio.doubleValue() > 0.166 && ratio.doubleValue() < 0.167,
+                () -> "Expected exact 1/6 projected exposure ratio, got " + ratio);
+    }
+
+    private static int andClauseHelper(SliceBuilder b, int x, int y) {
+        int out = b.newAuxiliaryVar();
+        b.addClause(-out, x);
+        b.addClause(-out, y);
+        b.addClause(out, -x, -y);
+        return out;
+    }
+
     private static void addIff(SliceBuilder b, int lhs, int rhs) {
         b.addClause(-lhs, rhs);
         b.addClause(lhs, -rhs);

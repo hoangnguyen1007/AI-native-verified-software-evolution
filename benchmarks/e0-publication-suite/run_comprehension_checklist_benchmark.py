@@ -190,6 +190,24 @@ def validate_checklist(question: ComprehensionQuestion) -> None:
         )
 
 
+_INTERNAL_EVO_MARKER_PATTERNS = (
+    re.compile(r"\[PRE_EDIT_CONFIG_GATE\]\s*", re.IGNORECASE),
+    re.compile(r"\[ADVISORY_TACIT(?:\s*[—-]\s*UNVERIFIED)?\]\s*", re.IGNORECASE),
+    re.compile(r"\bCONFIG_ONLY_RESOLUTION\s*:\s*", re.IGNORECASE),
+    re.compile(r"\bCONFIG_ONLY_RESOLUTION\b\s*", re.IGNORECASE),
+)
+
+
+def strip_internal_evo_markers(answer_text: str) -> str:
+    """Strips internal Evo gate/quarantine tokens before external cross-family judge grading
+    to prevent tautological self-grading cues (Red-Team Threat #7).
+    """
+    cleaned = answer_text or ""
+    for pat in _INTERNAL_EVO_MARKER_PATTERNS:
+        cleaned = pat.sub("", cleaned)
+    return cleaned.strip()
+
+
 def build_rationale_first_judge_prompt(
     question: ComprehensionQuestion,
     candidate_answer: str,
@@ -197,6 +215,7 @@ def build_rationale_first_judge_prompt(
 ) -> str:
     """Builds a strict RepoProbe Rationale-First discrete rubric judge prompt."""
     validate_checklist(question)
+    sanitized_answer = strip_internal_evo_markers(candidate_answer)
     rubric_lines = []
     for idx, item in enumerate(question.checklist_items, start=1):
         scores_str = ", ".join(str(s) for s in item.allowed_scores)
@@ -230,7 +249,7 @@ def build_rationale_first_judge_prompt(
         "ATOMIC CHECKLIST (9 knowledge points + 1 Clarity & Organization = 10 points):\n"
         + "\n".join(rubric_lines)
         + "\n  C. id=clarity_organization | max=1 | allowed_scores=[0, 1] | Clear, concise, well-organized explanation.\n\n"
-        f"CANDIDATE ANSWER:\n{candidate_answer}\n\n"
+        f"CANDIDATE ANSWER:\n{sanitized_answer}\n\n"
         "OUTPUT STRICT JSON WITH THIS EXACT KEY ORDER (rationale BEFORE score):\n"
         '{\n'
         '  "items": [\n'

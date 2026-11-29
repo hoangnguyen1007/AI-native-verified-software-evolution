@@ -34,6 +34,7 @@ public final class JavaRepairRecipes {
         BREAK_PACKAGE_SCC_CYCLE("java.break-package-scc-cycle","Extract a package contract interface and rewire cyclic concrete dependencies to break a Tarjan package SCC.");
         final String id, summary;
         Recipe(String id,String summary) { this.id=id; this.summary=summary; }
+        public String id() { return id; }
         Spec spec() { return new Spec(id,"1",summary); }
     }
     public record Spec(String id,String version,String summary) {}
