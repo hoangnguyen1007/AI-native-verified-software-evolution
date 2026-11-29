@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.function.Consumer;
 
 /**
  * Thread-safe per-job pub/sub event broker for live SSE job telemetry.
@@ -239,12 +240,19 @@ public final class AnalysisJobEventBroker {
 
     private final int ringCapacity;
     private final int subscriberQueueCapacity;
+    private final CopyOnWriteArrayList<Consumer<JobStreamEvent>> terminalListeners = new CopyOnWriteArrayList<>();
     private final LinkedHashMap<String, Channel> channels = new LinkedHashMap<>(32, 0.75f, true) {
         @Override
         protected boolean removeEldestEntry(Map.Entry<String, Channel> eldest) {
             return size() > MAX_RETAINED_CHANNELS && eldest.getValue().terminal && eldest.getValue().subscribers.isEmpty();
         }
     };
+
+    public void addTerminalListener(Consumer<JobStreamEvent> listener) {
+        if (listener != null) {
+            terminalListeners.addIfAbsent(listener);
+        }
+    }
 
     public AnalysisJobEventBroker() {
         this(DEFAULT_RING_CAPACITY, SUBSCRIBER_QUEUE_CAPACITY);
@@ -286,6 +294,15 @@ public final class AnalysisJobEventBroker {
                 subscriber.deliver(event);
             }
             pruneTerminalChannelsLocked(jobId);
+        }
+        if (event.isTerminal() && !terminalListeners.isEmpty()) {
+            for (var listener : terminalListeners) {
+                try {
+                    listener.accept(event);
+                } catch (RuntimeException ignored) {
+                    // Never allow downstream observers to fail job event publication.
+                }
+            }
         }
         return event;
     }

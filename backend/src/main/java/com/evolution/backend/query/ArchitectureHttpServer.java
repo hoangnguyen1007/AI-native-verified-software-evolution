@@ -16,8 +16,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Read-only local HTTP server, owned and closed by its embedding application. */
 public final class ArchitectureHttpServer implements AutoCloseable {
     public static final String DEFAULT_BIND_HOST = "127.0.0.1";
-    private static final int MAX_SSE_CLIENTS = 8;
-    private static final int MAX_CHAT_SSE_CLIENTS = 4;
+    public static final int DEFAULT_MAX_SSE_CLIENTS = 64;
+    public static final int DEFAULT_MAX_CHAT_SSE_CLIENTS = 32;
     private static final long DEFAULT_SSE_HEARTBEAT_MILLIS = 15_000L;
     private static final long SSE_MAX_DURATION_MILLIS = TimeUnit.HOURS.toMillis(2);
     private static final java.util.regex.Pattern SAFE_STATIC_PATH = java.util.regex.Pattern.compile("^/[A-Za-z0-9._/-]*$");
@@ -37,8 +37,44 @@ public final class ArchitectureHttpServer implements AutoCloseable {
     private final Semaphore graphSlots;
     private final Semaphore sseSlots;
     private final Semaphore chatSseSlots;
+    private final int maxSseClients;
+    private final int maxChatSseClients;
     private final long sseHeartbeatMillis;
     private final AtomicBoolean closed = new AtomicBoolean();
+
+    public static int maxSseClientsFromEnvironment() {
+        return maxSseClientsFromEnvironment(System::getenv, System::getProperty);
+    }
+
+    public static int maxSseClientsFromEnvironment(
+            java.util.function.Function<String, String> env,
+            java.util.function.Function<String, String> props) {
+        return parseBoundedInt(props.apply("evo.http.maxSseClients"), env.apply("EVO_MAX_SSE_CLIENTS"),
+                DEFAULT_MAX_SSE_CLIENTS, 1, 512);
+    }
+
+    public static int maxChatSseClientsFromEnvironment() {
+        return maxChatSseClientsFromEnvironment(System::getenv, System::getProperty);
+    }
+
+    public static int maxChatSseClientsFromEnvironment(
+            java.util.function.Function<String, String> env,
+            java.util.function.Function<String, String> props) {
+        return parseBoundedInt(props.apply("evo.http.maxChatSseClients"), env.apply("EVO_MAX_CHAT_SSE_CLIENTS"),
+                DEFAULT_MAX_CHAT_SSE_CLIENTS, 1, 256);
+    }
+
+    private static int parseBoundedInt(String propVal, String envVal, int fallback, int min, int max) {
+        String raw = (propVal != null && !propVal.isBlank()) ? propVal.strip()
+                : (envVal != null && !envVal.isBlank() ? envVal.strip() : null);
+        if (raw == null) return fallback;
+        try {
+            int parsed = Integer.parseInt(raw);
+            return Math.max(min, Math.min(max, parsed));
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
 
     public static boolean trustProxyHeadersFromEnvironment() {
         return trustProxyHeadersFromEnvironment(System::getenv, System::getProperty);
@@ -92,8 +128,10 @@ public final class ArchitectureHttpServer implements AutoCloseable {
         int graphWorkers=workers >= 4 ? workers - 2 : workers;
         slots=new Semaphore(workers);
         graphSlots=new Semaphore(graphWorkers);
-        sseSlots=new Semaphore(MAX_SSE_CLIENTS);
-        chatSseSlots=new Semaphore(MAX_CHAT_SSE_CLIENTS);
+        this.maxSseClients = maxSseClientsFromEnvironment();
+        this.maxChatSseClients = maxChatSseClientsFromEnvironment();
+        sseSlots=new Semaphore(this.maxSseClients);
+        chatSseSlots=new Semaphore(this.maxChatSseClients);
         sseExecutor=Executors.newVirtualThreadPerTaskExecutor();
         deadlines=new ScheduledThreadPoolExecutor(1,runnable -> { var thread=new Thread(runnable,"architecture-http-deadlines"); thread.setDaemon(true); return thread; });
         deadlines.setRemoveOnCancelPolicy(true);
@@ -117,6 +155,8 @@ public final class ArchitectureHttpServer implements AutoCloseable {
     public void start() { if (closed.get()) throw new IllegalStateException("Server closed"); server.start(); }
     public String bindHost() { return bindHost; }
     public boolean trustProxyHeaders() { return trustProxyHeaders; }
+    public int maxSseClients() { return maxSseClients; }
+    public int maxChatSseClients() { return maxChatSseClients; }
     public URI uri() {
         String host = (bindHost.equals("0.0.0.0") || bindHost.equals("::") || bindHost.equals("[::]"))
                 ? DEFAULT_BIND_HOST
@@ -139,6 +179,8 @@ public final class ArchitectureHttpServer implements AutoCloseable {
             String rawPath = exchange.getRequestURI().getRawPath();
             String method = exchange.getRequestMethod();
             boolean isMcpRoute = "/mcp".equals(rawPath);
+            boolean isOAuthDiscovery = "/.well-known/oauth-protected-resource".equals(rawPath)
+                    || "/.well-known/oauth-protected-resource/mcp".equals(rawPath);
             boolean isOAuthCallback = "GET".equals(method)
                     && (rawPath.equals("/api/v1/auth/github/callback")
                             || rawPath.equals("/api/v1/auth/github/manifest/callback"));
@@ -148,8 +190,17 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                     sendJsonResponse(exchange, api.error(403, "FORBIDDEN_ORIGIN"));
                     return;
                 }
-            } else if (!isAllowedOrigin(exchange, isOAuthCallback || isWebhook)) {
+            } else if (!isAllowedOrigin(exchange, isOAuthCallback || isWebhook || isOAuthDiscovery)) {
                 sendJsonResponse(exchange, api.error(403,"FORBIDDEN_ORIGIN"));
+                return;
+            }
+            if (isOAuthDiscovery) {
+                if (exchange.getRequestURI().getRawQuery() != null) {
+                    sendJsonResponse(exchange, api.error(400, "INVALID_REQUEST"));
+                    return;
+                }
+                byte[] emptyCheck = exchange.getRequestBody().readNBytes(16);
+                sendJsonResponse(exchange, api.handleOAuthProtectedResource(method, resolveServerOrigin(exchange), emptyCheck));
                 return;
             }
             if (!isMcpRoute && !rawPath.startsWith("/api/") && !rawPath.equals("/api/v1")) {
@@ -282,11 +333,26 @@ public final class ArchitectureHttpServer implements AutoCloseable {
             }
             if (isMcpRoute) {
                 if (multiUserAuthDenied) {
-                    sendJsonResponse(exchange, api.error(401, "AUTH_REQUIRED"));
+                    sendJsonResponse(exchange, api.mcpUnauthorizedResponse(resolveServerOrigin(exchange)));
                     return;
                 }
                 if (patScopeDenied) {
                     sendJsonResponse(exchange, api.error(403, "INSUFFICIENT_TOKEN_SCOPE"));
+                    return;
+                }
+                if ("GET".equals(method)) {
+                    if (deadline != null) {
+                        deadline.cancel(false);
+                        deadline = null;
+                    }
+                    final var mcpReq = activeReq;
+                    handedOffToSse = com.evolution.backend.auth.RequestContext.runWith(mcpReq, () -> {
+                        try {
+                            return handleMcpSseDispatch(exchange, mcpReq);
+                        } catch (IOException io) {
+                            throw new java.io.UncheckedIOException(io);
+                        }
+                    });
                     return;
                 }
             }
@@ -361,6 +427,7 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                                 || rawPath.endsWith("/pulls/enriched")
                                 || rawPath.endsWith("/ci-workflow")))
                 || rawPath.equals("/api/v1/mcp/setup")
+                || (rawPath.startsWith("/api/v1/analysis/jobs/") && rawPath.endsWith("/sarif"))
                 || (rawPath.startsWith("/api/v1/graphs/")
                         && (rawPath.endsWith("/codeowners")
                                 || rawPath.endsWith("/sarif")
@@ -386,6 +453,7 @@ public final class ArchitectureHttpServer implements AutoCloseable {
         return rawPath.equals("/api/v1/auth/github/login")
                 || rawPath.equals("/api/v1/auth/github/callback")
                 || rawPath.equals("/api/v1/auth/github/manifest/callback")
+                || (rawPath.startsWith("/api/v1/analysis/jobs/") && rawPath.endsWith("/sarif"))
                 || (rawPath.startsWith("/api/v1/graphs/") && (rawPath.endsWith("/sarif") || rawPath.endsWith("/wiki-dossier")))
                 || (rawPath.startsWith("/api/v1/github/connections/") && rawPath.endsWith("/ci-workflow"));
     }
@@ -799,6 +867,89 @@ public final class ArchitectureHttpServer implements AutoCloseable {
             // Client disconnected; clean unsubscribe happens in finally without cancelling the job.
         } finally {
             subscription.close();
+            try {
+                exchange.close();
+            } catch (Exception ignored) {
+            }
+            sseSlots.release();
+        }
+    }
+
+    private boolean handleMcpSseDispatch(
+            HttpExchange exchange,
+            com.evolution.backend.auth.RequestContext.ActiveRequest activeReq) throws IOException {
+        if (exchange.getRequestURI().getRawQuery() != null) {
+            sendJsonResponse(exchange, api.error(400, "INVALID_REQUEST"));
+            return false;
+        }
+        String accept = exchange.getRequestHeaders().containsKey("Accept")
+                ? String.join(",", exchange.getRequestHeaders().get("Accept"))
+                : null;
+        if (!acceptableSse(accept)) {
+            sendJsonResponse(exchange, api.error(406, "NOT_ACCEPTABLE"));
+            return false;
+        }
+        String mcpSessionId = exchange.getRequestHeaders().getFirst("Mcp-Session-Id");
+        boolean ephemeral = mcpSessionId == null || mcpSessionId.isBlank();
+        String callerUserId = com.evolution.backend.auth.RequestContext.currentUserId();
+        var opened = api.openMcpSseSession(mcpSessionId, callerUserId);
+        if (opened.errorResponse() != null) {
+            sendJsonResponse(exchange, opened.errorResponse());
+            return false;
+        }
+        var session = opened.session();
+        if (!sseSlots.tryAcquire()) {
+            api.closeMcpEphemeralSseSessionIfUnbound(session, ephemeral);
+            sendJsonResponse(exchange, api.error(503, "BUSY"));
+            return false;
+        }
+        try {
+            sseExecutor.execute(() -> com.evolution.backend.auth.RequestContext.runWithVoid(activeReq,
+                    () -> streamMcpEvents(exchange, session, ephemeral)));
+            return true;
+        } catch (RejectedExecutionException shuttingDown) {
+            sseSlots.release();
+            api.closeMcpEphemeralSseSessionIfUnbound(session, ephemeral);
+            sendJsonResponse(exchange, api.error(503, "BUSY"));
+            return false;
+        }
+    }
+
+    private void streamMcpEvents(
+            HttpExchange exchange,
+            com.evolution.backend.query.mcp.McpToolDispatcher.McpSession session,
+            boolean ephemeral) {
+        long hardDeadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(SSE_MAX_DURATION_MILLIS);
+        try {
+            var headers = exchange.getResponseHeaders();
+            headers.set("Content-Type", "text/event-stream; charset=utf-8");
+            headers.set("Cache-Control", "no-store");
+            headers.set("Connection", "keep-alive");
+            headers.set("X-Accel-Buffering", "no");
+            headers.set("X-Content-Type-Options", "nosniff");
+            headers.set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+            headers.set("Mcp-Session-Id", session.sessionId());
+            exchange.sendResponseHeaders(200, 0);
+            OutputStream out = exchange.getResponseBody();
+            out.write(": connected\n\n".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            while (!closed.get() && !Thread.currentThread().isInterrupted() && System.nanoTime() < hardDeadlineNanos) {
+                String notification = session.pendingNotifications().poll(sseHeartbeatMillis, TimeUnit.MILLISECONDS);
+                if (notification == null) {
+                    out.write(": ping\n\n".getBytes(StandardCharsets.UTF_8));
+                    out.flush();
+                    continue;
+                }
+                String frame = "event: message\ndata: " + notification + "\n\n";
+                out.write(frame.getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+        } catch (IOException disconnected) {
+            // Client disconnected cleanly.
+        } finally {
+            api.closeMcpEphemeralSseSessionIfUnbound(session, ephemeral);
             try {
                 exchange.close();
             } catch (Exception ignored) {

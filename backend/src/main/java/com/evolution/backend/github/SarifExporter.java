@@ -5,11 +5,13 @@ import com.evolution.analysis.contract.serialization.CanonicalJson;
 import com.evolution.analysis.graph.GraphEvidence;
 import com.evolution.analysis.graph.GraphJson;
 import com.evolution.analysis.graph.KnowledgeGraph;
+import com.evolution.analysis.policy.MetadataConsistencyRulePack;
 import com.evolution.analysis.policy.PolicyEvaluation;
 import com.evolution.analysis.query.ArchitectureQuery;
 import com.evolution.backend.query.CapturedFileIndex;
 import com.evolution.backend.query.GitHubProvenance;
 import com.evolution.backend.query.PublishedReports;
+import com.evolution.backend.query.Wave3QueryHelpers;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -154,6 +156,276 @@ public final class SarifExporter {
 
         String json = CanonicalJson.write(sarif);
         return new ExportedSarif(json, ContentDigest.sha256Utf8(json), ruleDescriptors.size(), results.size());
+    }
+
+    /**
+     * Produces a comprehensive deterministic SARIF 2.1.0 bundle aggregating policy violations (when present),
+     * Spring proxy traps, transitive Fail-Close cascade risks, and metadata-consistency findings ({@code U4.1}).
+     */
+    public static ExportedSarif exportComprehensive(
+            KnowledgeGraph graph,
+            Optional<PublishedReports.Report> reportOpt) {
+        Objects.requireNonNull(graph, "graph");
+        Objects.requireNonNull(reportOpt, "reportOpt");
+
+        var ruleDescriptors = new LinkedHashMap<String, Map<String, Object>>();
+        var results = new ArrayList<Map<String, Object>>();
+        ContentDigest reportDigest = reportOpt.map(PublishedReports.Report::identity).orElse(graph.identity());
+
+        if (reportOpt.isPresent()) {
+            var base = export(graph, reportOpt.orElseThrow());
+            var parsed = GraphJson.object(GraphJson.read(base.json(),
+                    new GraphJson.Limits(16 * 1024 * 1024, 32, 250_000)));
+            for (var runObj : GraphJson.array(parsed.get("runs"))) {
+                var run = GraphJson.object(runObj);
+                var tool = GraphJson.object(run.get("tool"));
+                var driver = GraphJson.object(tool.get("driver"));
+                if (driver.get("rules") instanceof List<?> rules) {
+                    for (Object rObj : rules) {
+                        var r = GraphJson.object(rObj);
+                        String id = str(r.get("id"));
+                        if (!id.isEmpty()) {
+                            ruleDescriptors.put(id, new LinkedHashMap<>(r));
+                        }
+                    }
+                }
+                if (run.get("results") instanceof List<?> resList) {
+                    for (Object resObj : resList) {
+                        results.add(new LinkedHashMap<>(GraphJson.object(resObj)));
+                    }
+                }
+            }
+        }
+
+        // 1. Spring Proxy Traps
+        var proxyView = Wave3QueryHelpers.buildSpringProxyTrapsView(graph, null, null, 200);
+        if (proxyView.get("findings") instanceof List<?> proxyFindings && !proxyFindings.isEmpty()) {
+            final String proxyRuleId = "evo.spring.proxy-trap";
+            ruleDescriptors.putIfAbsent(proxyRuleId, sarifRuleDescriptor(
+                    proxyRuleId,
+                    "Spring AOP Proxy & Self-Invocation Trap",
+                    "Detects CGLIB vs JDK dynamic proxy mismatches and intra-class self-invocation proxy bypasses.",
+                    "warning",
+                    List.of("architecture", "spring", "proxy-trap"),
+                    "high"));
+            for (Object item : proxyFindings) {
+                var f = GraphJson.object(item);
+                String severity = str(f.get("severity")).toUpperCase(Locale.ROOT);
+                String level = (severity.contains("ERROR") || severity.contains("MUST") || severity.contains("HIGH"))
+                        ? "error" : "warning";
+                String beanFqn = str(f.get("beanClassFqn"));
+                String caller = str(f.get("callerMethod"));
+                String target = str(f.get("targetMethod"));
+                String msg = str(f.get("message"));
+                String sourceFile = CapturedFileIndex.normalizePath(str(f.get("sourceFile")));
+                int line = f.get("line") instanceof Number n ? Math.max(1, n.intValue()) : 1;
+                String fpSeed = proxyRuleId + "|" + str(f.get("ruleId")) + "|" + beanFqn + "|" + caller + "->" + target + "|" + sourceFile + ":" + line;
+
+                var res = new LinkedHashMap<String, Object>();
+                res.put("ruleId", proxyRuleId);
+                res.put("level", level);
+                res.put("message", Map.of("text", msg.isEmpty()
+                        ? ("Spring proxy trap in " + beanFqn + " (" + caller + " -> " + target + ")")
+                        : msg));
+                if (!sourceFile.isEmpty()) {
+                    res.put("locations", List.of(Map.of(
+                            "physicalLocation", Map.of(
+                                    "artifactLocation", Map.of("uri", sourceFile),
+                                    "region", Map.of("startLine", line, "endLine", line)))));
+                }
+                res.put("partialFingerprints", Map.of("evoFindingDigest", ContentDigest.sha256Utf8(fpSeed).value()));
+                var props = new LinkedHashMap<String, Object>();
+                props.put("subRuleId", str(f.get("ruleId")));
+                props.put("proxyModeTruth", str(f.get("proxyModeTruth")));
+                props.put("beanClassFqn", beanFqn);
+                props.put("trustTier", str(f.get("trustTier")));
+                props.put("graphDigest", graph.identity().value());
+                res.put("properties", props);
+                results.add(res);
+            }
+        }
+
+        // 2. Transitive Fail-Close Cascade & Retry-Storm Chains
+        var cascadeView = Wave3QueryHelpers.buildFailCloseCascadeView(graph, null, 6, Map.of(), 200);
+        if (cascadeView.get("cascadeChains") instanceof List<?> chains && !chains.isEmpty()) {
+            final String cascadeRuleId = "evo.resilience.fail-close-cascade";
+            ruleDescriptors.putIfAbsent(cascadeRuleId, sarifRuleDescriptor(
+                    cascadeRuleId,
+                    "Transitive Fail-Close Cascade & Retry Amplification",
+                    "Detects multi-hop fail-close RPC chains and multiplicative retry storms across service boundaries.",
+                    "warning",
+                    List.of("architecture", "resilience", "fail-close"),
+                    "high"));
+            for (Object item : chains) {
+                var ch = GraphJson.object(item);
+                String verdict = str(ch.get("chainVerdict")).toUpperCase(Locale.ROOT);
+                boolean storm = Boolean.TRUE.equals(ch.get("retryAmplificationStorm"));
+                int mult = ch.get("cumulativeRetryMultiplier") instanceof Number n ? n.intValue() : 1;
+                if (!verdict.contains("FAIL_CLOSE") && !storm && mult < 2) {
+                    continue;
+                }
+                String entry = str(ch.get("entryService"));
+                String term = str(ch.get("terminalService"));
+                String chainStr = String.valueOf(ch.getOrDefault("serviceChain", List.of()));
+                String fpSeed = cascadeRuleId + "|" + verdict + "|" + entry + "|" + term + "|" + chainStr;
+                var res = new LinkedHashMap<String, Object>();
+                res.put("ruleId", cascadeRuleId);
+                res.put("level", storm || verdict.equals("FAIL_CLOSE") ? "error" : "warning");
+                res.put("message", Map.of("text",
+                        "Transitive " + verdict + " cascade from " + entry + " to " + term
+                                + " (hops=" + ch.getOrDefault("hopCount", 1)
+                                + ", retryMultiplier=" + mult + "x): " + chainStr));
+                res.put("partialFingerprints", Map.of("evoFindingDigest", ContentDigest.sha256Utf8(fpSeed).value()));
+                var props = new LinkedHashMap<String, Object>();
+                props.put("chainVerdict", verdict);
+                props.put("hopCount", ch.getOrDefault("hopCount", 1));
+                props.put("cumulativeRetryMultiplier", mult);
+                props.put("retryAmplificationStorm", storm);
+                props.put("certainty", str(ch.get("certainty")));
+                props.put("graphDigest", graph.identity().value());
+                res.put("properties", props);
+                results.add(res);
+            }
+        }
+
+        // 3. Metadata Consistency Findings (from graph evidence/nodes)
+        var metaFindings = collectMetadataConsistencyResults(graph);
+        if (!metaFindings.isEmpty()) {
+            boolean hasGenericMeta = metaFindings.stream()
+                    .anyMatch(r -> "evo.spring.metadata-consistency".equals(r.get("ruleId")));
+            boolean hasJSpecify = metaFindings.stream()
+                    .anyMatch(r -> "evo.spring.jspecify-null-safety".equals(r.get("ruleId")));
+            if (hasGenericMeta) {
+                final String metaRuleId = "evo.spring.metadata-consistency";
+                ruleDescriptors.putIfAbsent(metaRuleId, sarifRuleDescriptor(
+                        metaRuleId,
+                        "Spring Configuration Metadata Consistency",
+                        "Detects mismatches between Spring configuration metadata, @ConfigurationProperties, and @Value sites.",
+                        "warning",
+                        List.of("architecture", "spring", "metadata"),
+                        "high"));
+            }
+            if (hasJSpecify) {
+                final String jspecifyRuleId = "evo.spring.jspecify-null-safety";
+                ruleDescriptors.putIfAbsent(jspecifyRuleId, sarifRuleDescriptor(
+                        jspecifyRuleId,
+                        "Spring JSpecify Cross-DI Null-Safety",
+                        "Detects JSpecify @Nullable @Bean producers wired into @NullMarked / @NonNull Spring DI sites.",
+                        "warning",
+                        List.of("architecture", "spring", "jspecify", "null-safety"),
+                        "high"));
+            }
+            results.addAll(metaFindings);
+        }
+
+        var sortedRules = ruleDescriptors.entrySet().stream()
+                .sorted(Map.Entry.comparingByKey())
+                .map(Map.Entry::getValue)
+                .toList();
+        results.sort(Comparator
+                .comparing((Map<String, Object> r) -> str(r.get("ruleId")))
+                .thenComparing(r -> fingerprintOf(r)));
+
+        var driver = new LinkedHashMap<String, Object>();
+        driver.put("name", TOOL_NAME);
+        driver.put("version", TOOL_VERSION);
+        driver.put("informationUri", "https://github.com/evo-platform/architecture-intelligence");
+        driver.put("rules", sortedRules);
+
+        var run = new LinkedHashMap<String, Object>();
+        run.put("tool", Map.of("driver", driver));
+        run.put("results", List.copyOf(results));
+        run.put("properties", Map.of(
+                "graphDigest", graph.identity().value(),
+                "reportDigest", reportDigest.value(),
+                "snapshotId", graph.snapshot().value(),
+                "comprehensive", true));
+
+        var sarif = new LinkedHashMap<String, Object>();
+        sarif.put("$schema", SARIF_SCHEMA);
+        sarif.put("version", SARIF_VERSION);
+        sarif.put("runs", List.of(run));
+
+        String json = CanonicalJson.write(sarif);
+        return new ExportedSarif(json, ContentDigest.sha256Utf8(json), sortedRules.size(), results.size());
+    }
+
+    private static Map<String, Object> sarifRuleDescriptor(
+            String id,
+            String name,
+            String shortDesc,
+            String defaultLevel,
+            List<String> tags,
+            String precision) {
+        var r = new LinkedHashMap<String, Object>();
+        r.put("id", id);
+        r.put("name", name);
+        r.put("shortDescription", Map.of("text", shortDesc));
+        r.put("defaultConfiguration", Map.of("level", defaultLevel));
+        r.put("properties", Map.of("tags", tags, "precision", precision));
+        return r;
+    }
+
+    private static List<Map<String, Object>> collectMetadataConsistencyResults(KnowledgeGraph graph) {
+        var out = new ArrayList<Map<String, Object>>();
+        var seen = new HashSet<String>();
+        for (var ev : graph.evidence()) {
+            String fam = ev.family() == null ? "" : ev.family().toLowerCase(Locale.ROOT);
+            boolean isJSpecify = fam.contains("jspecify");
+            if (!isJSpecify && !fam.contains("metadata-consistency") && !fam.contains("metadata_consistency")
+                    && !fam.contains("spring.metadata")) {
+                continue;
+            }
+            var obj = safeObj(ev.canonicalJson());
+            String code = str(obj.getOrDefault("ruleId", obj.getOrDefault("code", fam)));
+            if (MetadataConsistencyRulePack.RULE_JSPECIFY_DI_NULL_SAFETY.equalsIgnoreCase(code)) {
+                isJSpecify = true;
+            }
+            String sarifRuleId = isJSpecify ? "evo.spring.jspecify-null-safety" : "evo.spring.metadata-consistency";
+            String msg = str(obj.getOrDefault("message", obj.getOrDefault("summary", "Spring metadata consistency finding: " + code)));
+            String path = CapturedFileIndex.normalizePath(str(obj.getOrDefault("sourceFile", obj.getOrDefault("path", ""))));
+            int line = obj.get("line") instanceof Number n ? Math.max(1, n.intValue()) : 1;
+            String fp = ContentDigest.sha256Utf8(sarifRuleId + "|" + ev.identity().value()).value();
+            if (!seen.add(fp)) continue;
+
+            var res = new LinkedHashMap<String, Object>();
+            res.put("ruleId", sarifRuleId);
+            res.put("level", str(obj.get("severity")).toUpperCase(Locale.ROOT).contains("ERROR") ? "error" : "warning");
+            res.put("message", Map.of("text", msg));
+            if (!path.isEmpty()) {
+                res.put("locations", List.of(Map.of(
+                        "physicalLocation", Map.of(
+                                "artifactLocation", Map.of("uri", path),
+                                "region", Map.of("startLine", line, "endLine", line)))));
+            }
+            res.put("partialFingerprints", Map.of("evoFindingDigest", fp));
+            res.put("properties", Map.of(
+                    "evidenceFamily", ev.family(),
+                    "evidenceDigest", ev.identity().value(),
+                    "graphDigest", graph.identity().value()));
+            out.add(res);
+        }
+        return out;
+    }
+
+    private static Map<String, Object> safeObj(String json) {
+        if (json == null || json.isBlank()) return Map.of();
+        try {
+            return GraphJson.object(GraphJson.read(json, new GraphJson.Limits(1024 * 1024, 24, 50_000)));
+        } catch (RuntimeException ignored) {
+            return Map.of();
+        }
+    }
+
+    private static String fingerprintOf(Map<String, Object> res) {
+        if (res.get("partialFingerprints") instanceof Map<?, ?> m && m.get("evoFindingDigest") instanceof String s) {
+            return s;
+        }
+        return String.valueOf(res.getOrDefault("message", ""));
+    }
+
+    private static String str(Object raw) {
+        return raw instanceof String s ? s.strip() : "";
     }
 
     public static String compressGzipBase64(String sarifJson) {

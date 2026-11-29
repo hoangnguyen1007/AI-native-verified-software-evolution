@@ -7,7 +7,8 @@ services:
     container_name: evo-workbench-online
     restart: unless-stopped
     ports:
-      - "${EVO_PORT:-8080}:8080"
+      # Loopback-safe by default; set EVO_PUBLISH_ADDR=0.0.0.0 together with EVO_MULTI_USER=true for team deployments.
+      - "${EVO_PUBLISH_ADDR:-127.0.0.1}:${EVO_PORT:-8080}:8080"
     environment:
       EVO_ONLINE_MODE: "true"
       EVO_BIND_HOST: "0.0.0.0"
@@ -17,6 +18,12 @@ services:
       EVO_TRUST_PROXY_HEADERS: "${EVO_TRUST_PROXY_HEADERS:-true}"
       EVO_PUBLIC_BASE_URL: "${EVO_PUBLIC_BASE_URL:-}"
       EVO_MULTI_USER: "${EVO_MULTI_USER:-false}"
+      EVO_MAX_SSE_CLIENTS: "${EVO_MAX_SSE_CLIENTS:-64}"
+      EVO_MAX_CHAT_SSE_CLIENTS: "${EVO_MAX_CHAT_SSE_CLIENTS:-32}"
+      EVO_WEBHOOK_AUTO_REPLY: "${EVO_WEBHOOK_AUTO_REPLY:-false}"
+      EVO_OIDC_ISSUER: "${EVO_OIDC_ISSUER:-}"
+      EVO_OIDC_CLIENT_ID: "${EVO_OIDC_CLIENT_ID:-}"
+      EVO_OIDC_AUDIENCE: "${EVO_OIDC_AUDIENCE:-}"
       GITHUB_CLIENT_ID: "${GITHUB_CLIENT_ID:-}"
       GITHUB_CLIENT_SECRET: "${GITHUB_CLIENT_SECRET:-}"
       EVO_GITHUB_TOKEN: "${EVO_GITHUB_TOKEN:-}"

@@ -575,6 +575,11 @@ public final class WorkbenchApiMain {
                                 oauthService, githubRest, api.limits(), githubWebhooks::isConfigured);
                         var githubDiffs = new com.evolution.backend.github.GitHubPrDiffService(
                                 githubRest, jobs, connections, store, reports, directory.resolve("github-diffs"));
+                        var webhookAutomation = new com.evolution.backend.github.GitHubWebhookAutomationService(
+                                jobs, connections, store, githubRest, githubDiffs,
+                                com.evolution.backend.github.GitHubWebhookAutomationService.modeFromEnvironment(),
+                                githubWebhooks.isAutoReplyEnabled());
+                        githubWebhooks.withAutomationTrigger(webhookAutomation);
                         var githubPublisher = new com.evolution.backend.github.GitHubRepairPublisher(
                                 githubRest, githubTokens, repairStore, connections, gitHostPolicy,
                                 directory.resolve("github-publish"), "git");
@@ -628,6 +633,7 @@ public final class WorkbenchApiMain {
                             var stopped = new CountDownLatch(1);
                             var shutdown = new Thread(() -> {
                                 server.close();
+                                webhookAutomation.close();
                                 repairJobs.close();
                                 tacitMemoryStore.close();
                                 repairJobStore.close();

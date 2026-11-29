@@ -2,7 +2,7 @@
 
 Connect AI coding agents (**Claude Code**, **Cursor**, **Antigravity**, **Codex**, **Windsurf**, or any generic MCP client) directly to the **Online Evo Architecture Workbench** over **Streamable HTTP (`POST /mcp`)**.
 
-Evo's MCP server is strictly **read-only**, exposes **28 architecture intelligence tools** and **8 `evo://` resources**, enforces `Host`/`Origin` DNS-rebinding guards, scopes authentication via SHA-256-hashed Personal Access Tokens (PATs), and applies **Shannon-entropy secret redaction** before returning any captured source or search snippet.
+Evo's MCP server is strictly **read-only**, exposes **28 architecture intelligence tools**, **8 `evo://` resources**, and **3 standardized MCP prompts** (`prompts/list`, `prompts/get`), supports **live `GET /mcp` SSE + `resources/subscribe`** notifications, advertises **RFC 9728 OAuth 2.1 Protected Resource Metadata (`/.well-known/oauth-protected-resource`)**, enforces `Host`/`Origin` DNS-rebinding guards, scopes authentication via SHA-256-hashed Personal Access Tokens (PATs), and applies **Shannon-entropy secret redaction** before returning any captured source or search snippet.
 
 ---
 
@@ -209,7 +209,11 @@ All 28 tools are registered canonically in [McpToolDispatcher.java](../backend/s
 
 ---
 
-## 4. Registered `evo://` MCP Resources (`8` Resources)
+## 4. Registered `evo://` MCP Resources (`8` Resources) & `3` Prompts (`2025-11-25` SSE)
+
+- **Prompts (`prompts/list`, `prompts/get`):** `pre-edit-architecture-check`, `diagnose-spring-conditional-failure`, `audit-pr-cascading-risk`.
+- **Live Notifications (`GET /mcp` + `resources/subscribe`):** Subscribe to any `evo://` resource URI; the server emits `notifications/resources/updated` over `GET /mcp` (`Accept: text/event-stream`) when an analysis job finishes or tacit memory updates.
+- **OAuth 2.1 Discovery:** `GET /.well-known/oauth-protected-resource` (plus `WWW-Authenticate` challenge header on `401`).
 
 | URI | Name | MIME Type | Description |
 |---|---|---|---|

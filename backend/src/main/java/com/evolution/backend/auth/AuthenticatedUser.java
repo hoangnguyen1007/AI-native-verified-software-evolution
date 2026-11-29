@@ -72,12 +72,22 @@ public record AuthenticatedUser(
         csrfToken = csrfToken == null ? "" : csrfToken;
         role = UserAccountStore.ROLE_ADMIN.equalsIgnoreCase(role)
                 ? UserAccountStore.ROLE_ADMIN
-                : UserAccountStore.ROLE_MEMBER;
+                : (UserAccountStore.ROLE_VIEWER.equalsIgnoreCase(role)
+                        ? UserAccountStore.ROLE_VIEWER
+                        : UserAccountStore.ROLE_MEMBER);
         githubLogin = githubLinked && githubLogin != null ? githubLogin.strip() : "";
     }
 
     public boolean isAdmin() {
         return UserAccountStore.ROLE_ADMIN.equals(role);
+    }
+
+    public boolean isViewer() {
+        return UserAccountStore.ROLE_VIEWER.equals(role);
+    }
+
+    public boolean canWrite() {
+        return !isViewer();
     }
 
     public boolean isLocalFallback() {

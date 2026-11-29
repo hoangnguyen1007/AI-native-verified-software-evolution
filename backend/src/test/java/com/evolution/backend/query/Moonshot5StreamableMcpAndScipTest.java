@@ -287,12 +287,24 @@ class Moonshot5StreamableMcpAndScipTest {
             assertFalse(redactedText.contains(syntheticSecret), "llm-redact:v2 must strip secrets from graph_compose_query output");
             assertTrue(redactedText.contains(pointerSample), "llm-redact:v2 must preserve pointerRef format: " + redactedText);
 
-            // 7. GET /mcp -> 405 Method Not Allowed with Allow: POST, DELETE (even with text/event-stream Accept)
+            // 7. GET /mcp with text/event-stream -> 200 SSE stream; non-SSE Accept -> 406; PUT /mcp -> 405 with Allow: GET, POST, DELETE
             var getMcp = http.send(HttpRequest.newBuilder(URI.create(root + "/mcp"))
                     .header("Accept", "text/event-stream")
+                    .header("Mcp-Session-Id", sessionId)
+                    .GET().build(), HttpResponse.BodyHandlers.ofInputStream());
+            assertEquals(200, getMcp.statusCode());
+            assertTrue(getMcp.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream"));
+            getMcp.body().close();
+
+            var getMcpJson = http.send(HttpRequest.newBuilder(URI.create(root + "/mcp"))
+                    .header("Accept", "application/json")
                     .GET().build(), HttpResponse.BodyHandlers.ofString());
-            assertEquals(405, getMcp.statusCode(), getMcp.body());
-            assertEquals("POST, DELETE", getMcp.headers().firstValue("Allow").orElse(""));
+            assertEquals(406, getMcpJson.statusCode(), getMcpJson.body());
+
+            var putMcp = http.send(HttpRequest.newBuilder(URI.create(root + "/mcp"))
+                    .PUT(HttpRequest.BodyPublishers.noBody()).build(), HttpResponse.BodyHandlers.ofString());
+            assertEquals(405, putMcp.statusCode(), putMcp.body());
+            assertEquals("GET, POST, DELETE", putMcp.headers().firstValue("Allow").orElse(""));
 
             // 8. Anti-DNS-Rebinding Origin Guard on /mcp
             assertEquals(200, postMcp(http, root, sessionId, "http://127.0.0.1:5173",

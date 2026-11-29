@@ -30,7 +30,7 @@ import java.util.*;
  * cascade + retry-storm blast radius) to REST &amp; MCP surfaces without mutating canonical
  * {@link KnowledgeGraph} digests ({@code I1–I5}).
  */
-final class Wave3QueryHelpers {
+public final class Wave3QueryHelpers {
 
     private static final GraphJson.Limits EVIDENCE_LIMITS = new GraphJson.Limits(2_097_152, 64, 128_000);
     private static final int MAX_PASSIVE_SOURCE_SCAN = 128;
@@ -40,7 +40,7 @@ final class Wave3QueryHelpers {
 
     private Wave3QueryHelpers() {}
 
-    static Map<String, Object> buildSpringTruthRegionsView(
+    public static Map<String, Object> buildSpringTruthRegionsView(
             KnowledgeGraph graph,
             String requestedContext,
             String truthFilter,
@@ -154,7 +154,7 @@ final class Wave3QueryHelpers {
         return Collections.unmodifiableMap(out);
     }
 
-    static Map<String, Object> buildSpringProxyTrapsView(
+    public static Map<String, Object> buildSpringProxyTrapsView(
             KnowledgeGraph graph,
             String requestedContext,
             String ruleFilter,
@@ -218,7 +218,7 @@ final class Wave3QueryHelpers {
         return Collections.unmodifiableMap(out);
     }
 
-    static Map<String, Object> buildFailCloseCascadeView(
+    public static Map<String, Object> buildFailCloseCascadeView(
             KnowledgeGraph graph,
             String seedService,
             int maxHops,

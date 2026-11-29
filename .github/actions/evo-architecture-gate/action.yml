@@ -1,0 +1,175 @@
+name: Evo Architecture Gate
+description: Run passive host-safe (--build=off) Evo architecture analysis, Health Score v2 gate, and SARIF 2.1.0 upload.
+inputs:
+  evo-server-url:
+    description: Persistent Online Evo server URL (if omitted, starts an ephemeral evo-workbench-online container).
+    required: false
+    default: ""
+  evo-image:
+    description: Container image used when evo-server-url is empty.
+    required: false
+    default: ghcr.io/evo-platform/evo-workbench-online:v1.0.0
+  evo-api-token:
+    description: Optional Bearer PAT (api:write) for multi-user Evo servers.
+    required: false
+    default: ""
+  analysis-mode:
+    description: Passive analysis mode (FULL, FAST_ARCHITECTURE, or SYNTAX_FAST).
+    required: false
+    default: FAST_ARCHITECTURE
+  projection-profile:
+    description: Epistemic projection profile (strict or dfd-export).
+    required: false
+    default: strict
+  min-score:
+    description: Minimum Architecture Health Score v2 threshold (0-100).
+    required: false
+    default: "70"
+  fail-on-must-errors:
+    description: Fail the job if MUST-severity ERROR policy findings exist.
+    required: false
+    default: "true"
+  upload-sarif:
+    description: Upload SARIF 2.1.0 results to GitHub Code Scanning.
+    required: false
+    default: "true"
+  sarif-file:
+    description: Output path for the exported SARIF 2.1.0 file.
+    required: false
+    default: .evo-ci/evo-architecture.sarif
+outputs:
+  job-id:
+    description: Evo analysis job UUID.
+    value: ${{ steps.gate.outputs.job_id }}
+  graph-digest:
+    description: Content-addressed SHA-256 graph digest.
+    value: ${{ steps.gate.outputs.graph_digest }}
+  score:
+    description: Architecture Health Score v2.
+    value: ${{ steps.gate.outputs.score }}
+  sarif-file:
+    description: Path to exported SARIF 2.1.0 file.
+    value: ${{ inputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run Passive Evo Architecture Gate
+      id: gate
+      shell: bash
+      env:
+        INPUT_SERVER_URL: ${{ inputs.evo-server-url }}
+        INPUT_IMAGE: ${{ inputs.evo-image }}
+        INPUT_API_TOKEN: ${{ inputs.evo-api-token }}
+        INPUT_MODE: ${{ inputs.analysis-mode }}
+        INPUT_PROFILE: ${{ inputs.projection-profile }}
+        INPUT_MIN_SCORE: ${{ inputs.min-score }}
+        INPUT_FAIL_MUST: ${{ inputs.fail-on-must-errors }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$(dirname "$INPUT_SARIF_FILE")"
+
+        CONTAINER_ID=""
+        cleanup() {
+          if [ -n "$CONTAINER_ID" ]; then
+            docker rm -f "$CONTAINER_ID" >/dev/null 2>&1 || true
+          fi
+        }
+        trap cleanup EXIT
+
+        EVO_URL="$INPUT_SERVER_URL"
+        if [ -z "$EVO_URL" ]; then
+          CONTAINER_ID=$(docker run -d -p 127.0.0.1:8080:8080 \
+            -e EVO_ONLINE_MODE=true \
+            -e EVO_BIND_HOST=0.0.0.0 \
+            -e EVO_PORT=8080 \
+            -e EVO_GITHUB_TOKEN="${GITHUB_TOKEN:-}" \
+            "$INPUT_IMAGE")
+          EVO_URL="http://127.0.0.1:8080"
+        fi
+
+        AUTH_HEADER=()
+        if [ -n "$INPUT_API_TOKEN" ]; then
+          AUTH_HEADER=(-H "Authorization: Bearer ${INPUT_API_TOKEN}")
+        fi
+
+        for i in $(seq 1 45); do
+          if curl -fsS "${EVO_URL}/api/v1/health" | jq -e '.data.status == "ok"' >/dev/null 2>&1; then
+            break
+          fi
+          sleep 2
+        done
+
+        REPO_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+        CONNECT_PAYLOAD=$(jq -n --arg src "$REPO_URL" '{source: $src}')
+        SETUP_ID=$(curl -fsS -X POST "${EVO_URL}/api/v1/analysis/connections" \
+          -H 'Content-Type: application/json' -H 'Accept: application/json' \
+          "${AUTH_HEADER[@]}" -d "$CONNECT_PAYLOAD" | jq -r '.data.setup')
+
+        TARGET_REF="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+        IDEM_KEY=$(cat /proc/sys/kernel/random/uuid)
+        JOB_PAYLOAD=$(jq -n \
+          --arg setup "$SETUP_ID" \
+          --arg key "$IDEM_KEY" \
+          --arg mode "$INPUT_MODE" \
+          --arg profile "$INPUT_PROFILE" \
+          --arg ref "$TARGET_REF" \
+          '{setup: $setup, idempotencyKey: $key, mode: $mode, projectionProfile: $profile, ref: $ref}')
+        JOB_ID=$(curl -fsS -X POST "${EVO_URL}/api/v1/analysis/jobs" \
+          -H 'Content-Type: application/json' -H 'Accept: application/json' \
+          "${AUTH_HEADER[@]}" -d "$JOB_PAYLOAD" | jq -r '.data.id')
+        echo "job_id=${JOB_ID}" >> "$GITHUB_OUTPUT"
+
+        JOB_JSON=""
+        STATE=""
+        for i in $(seq 1 180); do
+          JOB_JSON=$(curl -fsS "${EVO_URL}/api/v1/analysis/jobs/${JOB_ID}" \
+            -H 'Accept: application/json' "${AUTH_HEADER[@]}")
+          STATE=$(echo "$JOB_JSON" | jq -r '.data.state')
+          case "$STATE" in
+            SUCCEEDED|PARTIAL|EMPTY) break ;;
+            FAILED|CANCELLED|TIMED_OUT)
+              echo "::error::Evo analysis job failed with state=${STATE}"
+              exit 1 ;;
+          esac
+          sleep 3
+        done
+
+        GRAPH_ID=$(echo "$JOB_JSON" | jq -r '.data.result.graph')
+        CONTEXT_ID=$(echo "$JOB_JSON" | jq -r '.data.result.contexts[] | select(startswith("analysis:"))' | head -n1)
+        CONTEXT_ID="${CONTEXT_ID:-$(echo "$JOB_JSON" | jq -r '.data.result.snapshot')}"
+        REPORT_ID=$(echo "$JOB_JSON" | jq -r '.data.result.reports[0] // empty')
+        echo "graph_digest=${GRAPH_ID}" >> "$GITHUB_OUTPUT"
+
+        SCORE_JSON=$(curl -fsS -X POST "${EVO_URL}/api/v1/graphs/${GRAPH_ID}/architecture-score" \
+          -H 'Content-Type: application/json' -H 'Accept: application/json' \
+          "${AUTH_HEADER[@]}" -d "$(jq -n --arg ctx "$CONTEXT_ID" '{context: $ctx}')")
+        SCORE=$(echo "$SCORE_JSON" | jq -r '.data.score // 0')
+        echo "score=${SCORE}" >> "$GITHUB_OUTPUT"
+        echo "Evo Score v2=${SCORE}, Graph=${GRAPH_ID}"
+
+        curl -fsS "${EVO_URL}/api/v1/analysis/jobs/${JOB_ID}/sarif?download=1" \
+          "${AUTH_HEADER[@]}" -o "$INPUT_SARIF_FILE"
+
+        MUST_ERRORS=0
+        if [ -n "$REPORT_ID" ]; then
+          FINDINGS_JSON=$(curl -fsS -X POST "${EVO_URL}/api/v1/graphs/${GRAPH_ID}/reports/${REPORT_ID}/findings" \
+            -H 'Content-Type: application/json' -H 'Accept: application/json' \
+            "${AUTH_HEADER[@]}" -d '{"arguments":{},"page":{"size":100}}')
+          MUST_ERRORS=$(echo "$FINDINGS_JSON" | jq '[.data.items[]? | select(.result.classification=="MUST" and .result.rule.header.severity=="ERROR")] | length')
+        fi
+
+        if [ "$INPUT_FAIL_MUST" = "true" ] && [ "$MUST_ERRORS" -gt 0 ]; then
+          echo "::error::Evo quality gate failed: ${MUST_ERRORS} MUST ERROR findings."
+          exit 1
+        fi
+        awk -v s="$SCORE" -v m="$INPUT_MIN_SCORE" 'BEGIN { exit (s + 0 >= m + 0) ? 0 : 1 }' \
+          || { echo "::error::Evo quality gate failed: Score v2 (${SCORE}) < ${INPUT_MIN_SCORE}."; exit 1; }
+
+    - name: Upload SARIF to GitHub Code Scanning
+      if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ inputs.sarif-file }}
+        category: evo-architecture-intelligence

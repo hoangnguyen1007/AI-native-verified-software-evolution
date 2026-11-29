@@ -6,6 +6,22 @@ Because Evo passively acquires source trees, Maven POM/BOM metadata, Gradle desc
 
 ---
 
+## 0. Quick Start: 5-Line GitHub Action (`U4.1`)
+
+Use the bundled composite action [`.github/actions/evo-architecture-gate/action.yml`](../.github/actions/evo-architecture-gate/action.yml) with the GHCR image (`ghcr.io/evo-platform/evo-workbench-online:v1.0.0`, published by [`.github/workflows/publish-ghcr.yml`](../.github/workflows/publish-ghcr.yml)):
+
+```yaml
+- uses: ./.github/actions/evo-architecture-gate
+  with:
+    analysis-mode: FAST_ARCHITECTURE
+    projection-profile: strict
+    min-score: "70"
+```
+
+The action automatically runs passive analysis (`--build=off`), checks Architecture Health Score v2 + `MUST` ERROR violations, exports comprehensive SARIF 2.1.0 (`GET /api/v1/analysis/jobs/{jobId}/sarif` — covering policy rules, Spring proxy traps, Fail-Close cascade chains, and metadata consistency), and uploads results to GitHub Code Scanning.
+
+---
+
 ## 1. Host-Safe Architecture & Projection Profiles
 
 - **Zero Host Build Execution (`--build=off` / Online Mode):** Running `evo-workbench-online:latest` (`--online`, `EVO_ONLINE_MODE=true`) enforces passive acquisition and rejects local filesystem checkouts (`403 LOCAL_CHECKOUT_DISABLED_IN_ONLINE_MODE`). Target source is acquired read-only via HTTPS Git and hashed into content-addressed storage (SHA-256).
@@ -30,7 +46,8 @@ All JSON API responses follow the envelope `{ "apiVersion": "...", "data": { ...
 | 6. Architecture Insights | `POST /api/v1/graphs/{graph}/architecture-insights` | `{"request": {"context": "<ctx>", "scope": "TYPE", "projection": "BOUNDED_UNION", "direction": "OUTGOING", "relationshipKinds": ["graph.depends-on"]}, "arguments": {"topN": 20}}` → cycles, hotspots, SDP, Leiden communities. |
 | 7. Policy Violations | `POST /api/v1/graphs/{graph}/reports/{report}/findings` | `{"arguments": {}, "page": {"size": 50}}` → itemized `MUST`/`MAY`/`UNKNOWN` violations with evidence bundles. |
 | 8. Snapshot Diff (Evolution) | `POST /api/v1/evolution/jobs` → `GET /api/v1/evolution/results/{id}` | Submit `architecture.evolution.request:v1` comparing `left` (base graph) vs `right` (head graph) to inspect added/removed violations and dependency drift. |
-| 9. Export SARIF 2.1.0 | `GET /api/v1/graphs/{graph}/reports/{report}/sarif?download=1` | Returns `application/sarif+json` with `X-Evo-Sarif-Digest` header for GitHub Code Scanning or GitLab security artifacts. |
+| 9. Export SARIF 2.1.0 (Policy Report) | `GET /api/v1/graphs/{graph}/reports/{report}/sarif?download=1` | Returns `application/sarif+json` with `X-Evo-Sarif-Digest` header for GitHub Code Scanning or GitLab security artifacts. |
+| 10. Export Unified Job SARIF 2.1.0 | `GET /api/v1/analysis/jobs/{jobId}/sarif?download=1` | Aggregates policy findings, Spring proxy traps, Fail-Close cascade chains, and metadata consistency findings into deterministic SARIF 2.1.0. |
 
 > **Using the CLI directly in air-gapped runners?** If you run the standalone JAR instead of the Online Web App API, always pass `--build=off` so no target build lifecycle executes on the CI host (for example: `--mode=fast --spring-sat --build=off`). For Online Web App deployments, `--online` guarantees host-safe passive analysis automatically.
 

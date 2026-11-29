@@ -31,8 +31,37 @@ public final class GitHubWebhookHandler {
     private static final int MAX_AUDIT_LOG = 100;
     private static final long DEDUP_TTL_MS = TimeUnit.HOURS.toMillis(24);
     private static final Pattern CHATOPS_PATTERN = Pattern.compile(
-            "(?m)^\\s*/evo\\s+(analyze|score|help)(?:\\s+(.*))?$");
+            "(?m)^\\s*/evo\\s+(analyze|score|repair|help)(?:\\s+(.*))?$");
     private static final GraphJson.Limits JSON_LIMITS = new GraphJson.Limits(2 * 1024 * 1024, 32, 100_000);
+
+    public record WebhookActionEvent(
+            String deliveryId,
+            String event,
+            String action,
+            String repository,
+            int pullNumber,
+            String headSha,
+            String baseRef,
+            String headRef,
+            String cloneUrl,
+            Optional<String> chatOpsCommand) {
+        public WebhookActionEvent {
+            deliveryId = deliveryId == null ? "" : deliveryId;
+            event = event == null ? "" : event;
+            action = action == null ? "" : action;
+            repository = repository == null ? "" : repository;
+            headSha = headSha == null ? "" : headSha;
+            baseRef = baseRef == null ? "" : baseRef;
+            headRef = headRef == null ? "" : headRef;
+            cloneUrl = cloneUrl == null ? "" : cloneUrl;
+            chatOpsCommand = chatOpsCommand == null ? Optional.empty() : chatOpsCommand;
+        }
+    }
+
+    @FunctionalInterface
+    public interface AutomationTrigger {
+        Map<String, Object> onAction(WebhookActionEvent event);
+    }
 
     public record DeliveryRecord(
             String deliveryId,
@@ -65,6 +94,7 @@ public final class GitHubWebhookHandler {
     private final byte[] envSecretBytes;
     private volatile byte[] secretBytes;
     private final boolean autoReplyEnabled;
+    private volatile AutomationTrigger automationTrigger;
     private final Map<String, Long> seenDeliveries = Collections.synchronizedMap(
             new LinkedHashMap<>(64, 0.75f, false) {
                 @Override
@@ -80,6 +110,12 @@ public final class GitHubWebhookHandler {
                 : secret.orElseThrow().getBytes(StandardCharsets.UTF_8);
         this.secretBytes = this.envSecretBytes == null ? null : this.envSecretBytes.clone();
         this.autoReplyEnabled = autoReplyEnabled;
+    }
+
+    /** Wires an asynchronous passive PR-gate automation trigger ({@code U4.1}). */
+    public GitHubWebhookHandler withAutomationTrigger(AutomationTrigger trigger) {
+        this.automationTrigger = trigger;
+        return this;
     }
 
     /** Hot-reloads the active webhook HMAC secret (or reverts to env secret when empty). */
@@ -219,14 +255,30 @@ public final class GitHubWebhookHandler {
 
         if ("pull_request".equals(event)) {
             var prObj = body.get("pull_request") instanceof Map<?, ?> m ? GraphJson.object(m) : Map.<String, Object>of();
+            var headObj = prObj.get("head") instanceof Map<?, ?> m ? GraphJson.object(m) : Map.<String, Object>of();
+            var baseObj = prObj.get("base") instanceof Map<?, ?> m ? GraphJson.object(m) : Map.<String, Object>of();
+            String headSha = str(headObj.get("sha"), "");
+            String headRef = str(headObj.get("ref"), "");
+            String baseRef = str(baseObj.get("ref"), "");
+            String cloneUrl = str(repoObj.get("clone_url"), str(repoObj.get("html_url"), ""));
             int prNum = num(body.get("number"), num(prObj.get("number"), 0));
             OptionalInt prOpt = prNum > 0 ? OptionalInt.of(prNum) : OptionalInt.empty();
             boolean actionable = Set.of("opened", "synchronize", "reopened").contains(action);
             String status = actionable ? "QUEUED_PR_ANALYSIS" : "IGNORED_ACTION";
             record(new DeliveryRecord(deliveryId, event, action, repository, prOpt, Optional.empty(), true, status, now));
-            return new HandleResult(202, status, Map.of(
-                    "deliveryId", deliveryId, "event", event, "action", action,
-                    "repository", repository, "pullNumber", prNum, "status", status));
+            var out = new LinkedHashMap<String, Object>();
+            out.put("deliveryId", deliveryId);
+            out.put("event", event);
+            out.put("action", action);
+            out.put("repository", repository);
+            out.put("pullNumber", prNum);
+            out.put("status", status);
+            if (actionable && prNum > 0 && automationTrigger != null) {
+                var evt = new WebhookActionEvent(deliveryId, event, action, repository, prNum,
+                        headSha, baseRef, headRef, cloneUrl, Optional.empty());
+                out.put("automation", safeTrigger(evt));
+            }
+            return new HandleResult(202, status, Collections.unmodifiableMap(out));
         }
 
         if ("push".equals(event)) {
@@ -259,6 +311,12 @@ public final class GitHubWebhookHandler {
             out.put("chatOpsCommand", cmd.orElse(null));
             out.put("autoReplyEnabled", autoReplyEnabled);
             out.put("status", status);
+            if (cmd.isPresent() && prNum > 0 && !"/evo help".equals(cmd.orElseThrow()) && automationTrigger != null) {
+                String cloneUrl = str(repoObj.get("clone_url"), str(repoObj.get("html_url"), ""));
+                var evt = new WebhookActionEvent(deliveryId, event, action, repository, prNum,
+                        "", "", "", cloneUrl, cmd);
+                out.put("automation", safeTrigger(evt));
+            }
             return new HandleResult(200, status, out);
         }
 
@@ -294,9 +352,19 @@ public final class GitHubWebhookHandler {
         var out = new LinkedHashMap<String, Object>();
         out.put("webhookConfigured", isConfigured());
         out.put("autoReplyEnabled", autoReplyEnabled);
-        out.put("supportedCommands", List.of("/evo analyze", "/evo score", "/evo help"));
+        out.put("supportedCommands", List.of("/evo analyze", "/evo score", "/evo repair", "/evo help"));
         out.put("items", items);
         return out;
+    }
+
+    private Map<String, Object> safeTrigger(WebhookActionEvent evt) {
+        try {
+            Map<String, Object> res = automationTrigger.onAction(evt);
+            return res == null ? Map.of("triggered", false) : res;
+        } catch (RuntimeException failed) {
+            return Map.of("triggered", false, "status", "AUTOMATION_ERROR",
+                    "error", GitHubTokenBroker.redact(String.valueOf(failed.getMessage())));
+        }
     }
 
     private void record(DeliveryRecord rec) {

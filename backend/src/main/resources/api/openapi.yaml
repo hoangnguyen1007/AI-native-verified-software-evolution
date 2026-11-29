@@ -1706,7 +1706,7 @@ paths:
   /api/v1/auth/users/{userId}/role:
     post:
       operationId: authUpdateUserRole
-      description: Update a workspace user's role (ADMIN or MEMBER) and/or disabled status (ADMIN only + X-Evo-CSRF; protects the last active admin).
+      description: Update a workspace user's role (ADMIN, MEMBER, or VIEWER) and/or disabled status (ADMIN only + X-Evo-CSRF; protects the last active admin).
       parameters:
         - {name: userId, in: path, required: true, schema: {type: string, maxLength: 128}}
       requestBody:
@@ -1718,8 +1718,45 @@ paths:
               additionalProperties: false
               required: [role]
               properties:
-                role: {type: string, enum: [ADMIN, MEMBER]}
+                role: {type: string, enum: [ADMIN, MEMBER, VIEWER]}
                 disabled: {type: boolean}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/auth/projects/{projectId}/members:
+    parameters:
+      - {name: projectId, in: path, required: true, schema: {type: string, maxLength: 120}}
+    get:
+      operationId: listProjectMemberships
+      description: List project/team RBAC memberships (ADMIN or project member).
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+    post:
+      operationId: grantProjectMembership
+      description: Grant or update a user's project/team RBAC role (ADMIN only).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [userId]
+              properties:
+                userId: {type: string}
+                teamName: {type: string}
+                role: {type: string, enum: [ADMIN, MEMBER, VIEWER]}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/auth/projects/{projectId}/members/{userId}:
+    parameters:
+      - {name: projectId, in: path, required: true, schema: {type: string, maxLength: 120}}
+      - {name: userId, in: path, required: true, schema: {type: string, maxLength: 128}}
+    delete:
+      operationId: revokeProjectMembership
+      description: Revoke a user's project/team RBAC membership (ADMIN only).
       responses:
         '200': {$ref: '#/components/responses/Success'}
         default: {$ref: '#/components/responses/Error'}
@@ -2169,9 +2206,19 @@ paths:
         default: {$ref: '#/components/responses/Error'}
     get:
       operationId: mcpStreamableGet
-      description: Returns 405 Method Not Allowed with Allow POST, DELETE when standalone SSE stream is not offered.
+      description: Open an MCP 2025-11-25 SSE notification stream (text/event-stream) pushing notifications/resources/updated for subscribed evo:// URIs when analysis jobs complete or tacit memory updates.
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: false
+          schema: {type: string, maxLength: 128}
       responses:
-        '405': {$ref: '#/components/responses/Error'}
+        '200':
+          description: SSE event stream (notifications/resources/updated and heartbeats).
+          content:
+            text/event-stream:
+              schema: {type: string}
+        '406': {$ref: '#/components/responses/Error'}
         default: {$ref: '#/components/responses/Error'}
     delete:
       operationId: mcpStreamableDelete
@@ -2231,6 +2278,30 @@ paths:
                   - type: object
                     properties:
                       data: {$ref: '#/components/schemas/ScipIngestResult'}
+        default: {$ref: '#/components/responses/Error'}
+  /.well-known/oauth-protected-resource:
+    get:
+      operationId: oauthProtectedResourceMetadata
+      description: RFC 9728 OAuth 2.1 Protected Resource Metadata discovery document for remote MCP clients.
+      responses:
+        '200':
+          description: OAuth 2.1 protected resource metadata JSON.
+          content:
+            application/json:
+              schema: {type: object}
+  /api/v1/analysis/jobs/{jobId}/sarif:
+    parameters:
+      - {name: jobId, in: path, required: true, schema: {type: string, format: uuid}}
+      - {name: download, in: query, required: false, schema: {type: string}}
+    get:
+      operationId: exportAnalysisJobSarif
+      description: Export comprehensive deterministic SARIF 2.1.0 aggregating policy violations, Spring proxy traps, transitive Fail-Close cascades, and metadata consistency findings for a finished analysis job.
+      responses:
+        '200':
+          description: SARIF 2.1.0 JSON document
+          content:
+            application/sarif+json:
+              schema: {type: object}
         default: {$ref: '#/components/responses/Error'}
   /api/v1/graphs/{graph}/reports/{report}/sarif:
     parameters:

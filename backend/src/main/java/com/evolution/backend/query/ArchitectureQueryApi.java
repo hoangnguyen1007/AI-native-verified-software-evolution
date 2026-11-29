@@ -696,6 +696,41 @@ public final class ArchitectureQueryApi {
         this.analysisJobs = jobs;
         this.previewStore = jobs.previewStore();
         this.jobs = new AnalysisJobApi(Objects.requireNonNull(jobs), limits);
+        jobs.eventBroker().addTerminalListener(ev -> {
+            if ("job_completed".equals(ev.event())) {
+                McpToolDispatcher.publishResourceUpdated(mcpSessions, McpToolDispatcher.STANDARD_RESOURCE_URIS);
+            }
+        });
+    }
+
+    int notifyMcpResourceUpdated(String uri) {
+        return McpToolDispatcher.publishResourceUpdated(mcpSessions, List.of(uri));
+    }
+
+    record McpSseOpenResult(McpToolDispatcher.McpSession session, Response errorResponse) {}
+
+    McpSseOpenResult openMcpSseSession(String mcpSessionId, String callerUserId) {
+        boolean multiUser = auth != null && auth.isMultiUserMode();
+        if (mcpSessionId != null && !mcpSessionId.isBlank()) {
+            var sessionOpt = McpToolDispatcher.lookupSession(mcpSessions, mcpSessionId);
+            if (sessionOpt.isEmpty()) {
+                return new McpSseOpenResult(null, error(404, "MCP_SESSION_NOT_FOUND"));
+            }
+            var session = sessionOpt.orElseThrow();
+            if (multiUser && !session.ownerUserId().equals(callerUserId)) {
+                return new McpSseOpenResult(null, error(403, "ACCESS_DENIED"));
+            }
+            return new McpSseOpenResult(session, null);
+        }
+        var created = McpToolDispatcher.createSession(mcpSessions, callerUserId, Optional.empty(), Optional.empty());
+        created.subscribedUris().addAll(McpToolDispatcher.STANDARD_RESOURCE_URIS);
+        return new McpSseOpenResult(created, null);
+    }
+
+    void closeMcpEphemeralSseSessionIfUnbound(McpToolDispatcher.McpSession session, boolean ephemeral) {
+        if (ephemeral && session != null) {
+            mcpSessions.remove(session.sessionId(), session);
+        }
     }
 
     public ArchitectureQueryApi(GraphStore store, PublishedReports reports, ApiLimits limits, AnalysisJobs jobs,
@@ -722,6 +757,10 @@ public final class ArchitectureQueryApi {
                     && !isPatAuthorized(caller.scopes(), method, rawPath)) {
                 return error(403, "INSUFFICIENT_TOKEN_SCOPE");
             }
+            if (rawPath.equals("/.well-known/oauth-protected-resource")
+                    || rawPath.equals("/.well-known/oauth-protected-resource/mcp")) {
+                return handleOAuthProtectedResource(method, serverOrigin, body);
+            }
             if (rawPath.startsWith(com.evolution.backend.auth.AuthHttpApi.PREFIX)) {
                 return auth == null ? error(503, "AUTH_UNAVAILABLE")
                         : auth.handle(method, rawPath, rawQuery, contentType, body, serverOrigin, cancelled);
@@ -729,6 +768,10 @@ public final class ArchitectureQueryApi {
             if (auth != null && auth.isMultiUserMode() && !isPublicMultiUserRoute(method, rawPath)
                     && !com.evolution.backend.auth.RequestContext.isAuthenticatedSession()) {
                 return error(401, "AUTH_REQUIRED");
+            }
+            if (auth != null && auth.isMultiUserMode() && caller.isAuthenticated() && caller.isViewer()
+                    && !isViewerAllowedRoute(method, rawPath)) {
+                return error(403, "VIEWER_READ_ONLY");
             }
             if (rawPath.startsWith(GitHubHttpApi.PREFIX))
                 return github == null ? error(503, "GITHUB_INTEGRATION_UNAVAILABLE")
@@ -842,6 +885,9 @@ public final class ArchitectureQueryApi {
                 byte[] encoded = BoundedJson.encode(data, limits.responseBytes());
                 return new Response(200, BoundedJson.encode(Map.of("apiVersion", "repository.acquisition-api:m8.4-v2",
                         "data", data, "resultIdentity", ContentDigest.sha256(encoded)), limits.responseBytes()));
+            }
+            if (isAnalysisJobSarifRoute(rawPath)) {
+                return handleAnalysisJobSarif(method, rawPath, rawQuery, body);
             }
             if (rawPath.equals("/api/v1/analysis") || rawPath.startsWith("/api/v1/analysis/"))
                 return jobs == null ? error(503, "JOBS_UNAVAILABLE")
@@ -1169,17 +1215,17 @@ public final class ArchitectureQueryApi {
             }
             if (auth != null && auth.isMultiUserMode()
                     && !com.evolution.backend.auth.RequestContext.isAuthenticatedSession()) {
-                return error(401, "AUTH_REQUIRED");
+                return mcpUnauthorizedResponse(serverOrigin);
             }
             if (rawQuery != null) {
                 throw new Failure(400, "INVALID_REQUEST");
             }
-            if ("GET".equals(method) || (!"POST".equals(method) && !"DELETE".equals(method))) {
+            if (!"POST".equals(method) && !"DELETE".equals(method)) {
                 return new Response(405,
                         CanonicalJson.write(Map.of("apiVersion", VERSION, "queryVersion", ArchitectureQuery.VERSION,
                                 "error", Map.of("code", "METHOD_NOT_ALLOWED", "message", message("METHOD_NOT_ALLOWED"))))
                                 .getBytes(StandardCharsets.UTF_8),
-                        Map.of("Allow", List.of("POST, DELETE")));
+                        Map.of("Allow", List.of("GET, POST, DELETE")));
             }
             String callerUserId = caller.userId();
             boolean multiUser = auth != null && auth.isMultiUserMode();
@@ -1224,6 +1270,7 @@ public final class ArchitectureQueryApi {
 
             java.util.concurrent.atomic.AtomicReference<String> defGraphRef;
             java.util.concurrent.atomic.AtomicReference<String> defCtxRef;
+            McpToolDispatcher.McpSession activeSession = null;
             if (!isInitialize && mcpSessionId != null && !mcpSessionId.isBlank()) {
                 var sessionOpt = McpToolDispatcher.lookupSession(mcpSessions, mcpSessionId);
                 if (sessionOpt.isEmpty()) {
@@ -1233,6 +1280,7 @@ public final class ArchitectureQueryApi {
                 if (multiUser && !session.ownerUserId().equals(callerUserId)) {
                     throw new Failure(403, "ACCESS_DENIED");
                 }
+                activeSession = session;
                 defGraphRef = session.defaultGraph();
                 defCtxRef = session.defaultContext();
             } else {
@@ -1242,7 +1290,7 @@ public final class ArchitectureQueryApi {
             }
 
             var dispatch = McpToolDispatcher.handleJsonRpc(
-                    request, backend, defGraphRef, defCtxRef, false, null, false);
+                    request, backend, defGraphRef, defCtxRef, false, null, false, activeSession);
             if (dispatch.isNotificationAccepted()) {
                 return new Response(202, new byte[0]);
             }
@@ -1470,6 +1518,9 @@ public final class ArchitectureQueryApi {
         discovered.context().ifPresent(c -> out.put("defaultContext", c));
         out.put("toolCount", McpToolDispatcher.TOOL_COUNT);
         out.put("resourceCount", McpToolDispatcher.RESOURCE_COUNT);
+        out.put("promptCount", McpToolDispatcher.PROMPT_COUNT);
+        out.put("sseSupported", true);
+        out.put("oauthProtectedResourceUrl", resolvedOrigin + "/.well-known/oauth-protected-resource");
         out.put("resources", McpToolDispatcher.listResourcesView());
         out.put("clients", Collections.unmodifiableMap(clients));
         out.put("workbenchProxyConfig", stdioConfig);
@@ -1597,7 +1648,8 @@ public final class ArchitectureQueryApi {
                 }
                 return parts.length == 7 && !parts[5].isEmpty()
                         && ("coverage".equals(parts[6]) || "repository-score".equals(parts[6])
-                                || "progress".equals(parts[6]) || "telemetry".equals(parts[6]));
+                                || "progress".equals(parts[6]) || "telemetry".equals(parts[6])
+                                || "sarif".equals(parts[6]));
             }
             if (path.startsWith("/api/v1/graphs/")) {
                 String[] parts = path.split("/", -1);
@@ -1712,6 +1764,104 @@ public final class ArchitectureQueryApi {
         return new Response(200, exported.json().getBytes(StandardCharsets.UTF_8), headers);
     }
 
+    private static boolean isAnalysisJobSarifRoute(String rawPath) {
+        if (!rawPath.startsWith("/api/v1/analysis/jobs/") || !rawPath.endsWith("/sarif")) {
+            return false;
+        }
+        String[] parts = rawPath.split("/", -1);
+        return parts.length == 7 && "analysis".equals(parts[3]) && "jobs".equals(parts[4]) && "sarif".equals(parts[6]);
+    }
+
+    private Response handleAnalysisJobSarif(String method, String rawPath, String rawQuery, byte[] body) {
+        if (!"GET".equals(method)) {
+            throw new Failure(405, "METHOD_NOT_ALLOWED");
+        }
+        requireEmpty(body);
+        if (jobs == null || analysisJobs == null) {
+            throw new Failure(503, "JOBS_UNAVAILABLE");
+        }
+        String[] parts = rawPath.split("/", -1);
+        if (parts.length != 7) {
+            throw new Failure(404, "NOT_FOUND");
+        }
+        AnalysisJobs.View view;
+        try {
+            view = jobs.view(parts[5]);
+        } catch (AnalysisJobs.Rejected rejected) {
+            int status = switch (rejected.code()) {
+                case "ACCESS_DENIED" -> 403;
+                case "SETUP_NOT_FOUND", "JOB_NOT_FOUND" -> 404;
+                default -> 409;
+            };
+            throw new Failure(status, rejected.code());
+        }
+        var res = view.result().orElseThrow(() -> new Failure(409, "JOB_NOT_FINISHED"));
+        var graphId = res.graph().orElseThrow(() -> new Failure(409, "JOB_NOT_FINISHED"));
+        var graph = load(graphId);
+        Optional<PublishedReports.Report> reportOpt = res.reports().isEmpty()
+                ? Optional.empty()
+                : reports.get(res.reports().getFirst());
+        var exported = com.evolution.backend.github.SarifExporter.exportComprehensive(graph, reportOpt);
+        var headers = new LinkedHashMap<String, List<String>>();
+        headers.put("Content-Type", List.of("application/sarif+json; charset=utf-8"));
+        headers.put("X-Evo-Sarif-Digest", List.of(exported.sarifDigest().value()));
+        if ("1".equals(extractQueryParam(rawQuery, "download").orElse(""))
+                || "true".equalsIgnoreCase(extractQueryParam(rawQuery, "download").orElse(""))) {
+            headers.put("Content-Disposition", List.of("attachment; filename=\"evo-architecture.sarif\""));
+        }
+        return new Response(200, exported.json().getBytes(StandardCharsets.UTF_8), headers);
+    }
+
+    Response mcpUnauthorizedResponse(String serverOrigin) {
+        String origin = (serverOrigin == null || serverOrigin.isBlank())
+                ? "http://127.0.0.1"
+                : serverOrigin.strip().replaceFirst("/+$", "");
+        var err = error(401, "AUTH_REQUIRED");
+        var headers = new LinkedHashMap<String, List<String>>(err.headers());
+        headers.put("WWW-Authenticate", List.of(
+                "Bearer resource_metadata=\"" + origin + "/.well-known/oauth-protected-resource\""));
+        return new Response(401, err.body(), headers);
+    }
+
+    Response handleOAuthProtectedResource(String method, String serverOrigin, byte[] body) {
+        if (!"GET".equals(method) && !"HEAD".equals(method)) {
+            return new Response(405,
+                    CanonicalJson.write(Map.of("error", Map.of("code", "METHOD_NOT_ALLOWED", "message", "Use GET or HEAD.")))
+                            .getBytes(StandardCharsets.UTF_8),
+                    Map.of("Allow", List.of("GET, HEAD")));
+        }
+        requireEmpty(body);
+        String origin = (serverOrigin == null || serverOrigin.isBlank())
+                ? "http://127.0.0.1"
+                : serverOrigin.strip().replaceFirst("/+$", "");
+        var authServers = new ArrayList<String>();
+        if (auth != null && auth.oidcConfig().enabled() && !auth.oidcConfig().issuer().isBlank()) {
+            authServers.add(auth.oidcConfig().issuer());
+        } else {
+            authServers.add(origin);
+        }
+        var metadata = new LinkedHashMap<String, Object>();
+        metadata.put("resource", origin + "/mcp");
+        metadata.put("authorization_servers", List.copyOf(authServers));
+        metadata.put("bearer_methods_supported", List.of("header"));
+        metadata.put("scopes_supported", List.of("mcp:read", "api:read", "api:write"));
+        metadata.put("resource_documentation", origin + "/api/v1/mcp/setup");
+        metadata.put("mcp_protocol_version", McpToolDispatcher.PROTOCOL_VERSION);
+        byte[] json = BoundedJson.encode(Collections.unmodifiableMap(metadata), limits.responseBytes());
+        return new Response(200, "HEAD".equals(method) ? new byte[0] : json,
+                Map.of("Content-Type", List.of("application/json; charset=utf-8")));
+    }
+
+    private static boolean isViewerAllowedRoute(String method, String path) {
+        if ("/mcp".equals(path)) {
+            return true;
+        }
+        if (path.startsWith("/api/v1/projects/") && path.endsWith("/runtime-drift")) {
+            return false;
+        }
+        return isApiReadPatRoute(method, path);
+    }
+
     private static Optional<String> extractQueryParam(String rawQuery, String key) {
         if (rawQuery == null || rawQuery.isBlank()) return Optional.empty();
         for (String pair : rawQuery.split("&")) {
@@ -1734,7 +1884,11 @@ public final class ArchitectureQueryApi {
             return GitHubHttpApi.allowedMethods(path);
         }
         if (path.equals("/mcp")) {
-            return "POST, DELETE";
+            return "GET, POST, DELETE";
+        }
+        if (path.equals("/.well-known/oauth-protected-resource")
+                || path.equals("/.well-known/oauth-protected-resource/mcp")) {
+            return "GET, HEAD";
         }
         if (path.equals("/api/v1/mcp/setup")) {
             return "GET";
@@ -1808,7 +1962,7 @@ public final class ArchitectureQueryApi {
         if (path.equals("/api/v1/analysis/jobs"))
             return "GET, POST";
         if (path.startsWith("/api/v1/analysis/jobs/") && (path.endsWith("/events") || path.endsWith("/progress")
-                || path.endsWith("/telemetry") || path.endsWith("/coverage")))
+                || path.endsWith("/telemetry") || path.endsWith("/coverage") || path.endsWith("/sarif")))
             return "GET";
         if (path.equals("/api/v1/analysis/jobs/history") || path.startsWith("/api/v1/analysis/jobs/")
                 && (path.endsWith("/cancel") || path.endsWith("/gaps") || path.endsWith("/input-diagnostics")))
@@ -5197,6 +5351,7 @@ public final class ArchitectureQueryApi {
                 throw new Failure(404, "NOT_FOUND");
             }
             boolean deleted = tacitMemoryStore.delete(unitId);
+            if (deleted) notifyMcpResourceUpdated("evo://tacit-memory");
             return okEnvelope(200, Map.of(
                     "schema", com.evolution.backend.query.advisory.TacitMemoryStore.SCHEMA,
                     "trustTier", com.evolution.backend.query.advisory.TacitMemoryStore.TRUST_TIER,
@@ -5275,6 +5430,7 @@ public final class ArchitectureQueryApi {
                     }
                     var unit = tacitMemoryStore.ingestWithSourceLabel(
                             skgEntityId, trigger, content, spans, confidence, sourceKind, commit);
+                    notifyMcpResourceUpdated("evo://tacit-memory");
                     var out = new LinkedHashMap<String, Object>();
                     out.put("action", "ingest");
                     out.put("schema", com.evolution.backend.query.advisory.TacitMemoryStore.SCHEMA);

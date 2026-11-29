@@ -25,13 +25,64 @@ public final class AuthHttpApi {
     public static final String CSRF_HEADER = "X-Evo-CSRF";
     private static final long COOKIE_MAX_AGE_SECONDS = 12L * 3600L;
 
+    public record OidcSsoConfig(
+            boolean enabled,
+            String issuer,
+            String clientId,
+            String audience,
+            String displayName,
+            List<String> scopes) {
+        public static OidcSsoConfig fromEnvironment() {
+            return fromEnvironment(System::getenv, System::getProperty);
+        }
+
+        public static OidcSsoConfig fromEnvironment(
+                java.util.function.Function<String, String> env,
+                java.util.function.Function<String, String> props) {
+            String issuer = firstNonBlank(props.apply("evo.auth.oidc.issuer"), env.apply("EVO_OIDC_ISSUER"));
+            String clientId = firstNonBlank(props.apply("evo.auth.oidc.clientId"), env.apply("EVO_OIDC_CLIENT_ID"));
+            String audience = firstNonBlank(props.apply("evo.auth.oidc.audience"), env.apply("EVO_OIDC_AUDIENCE"));
+            String displayName = firstNonBlank(props.apply("evo.auth.oidc.displayName"), env.apply("EVO_OIDC_DISPLAY_NAME"));
+            String rawScopes = firstNonBlank(props.apply("evo.auth.oidc.scopes"), env.apply("EVO_OIDC_SCOPES"));
+            List<String> scopes = (rawScopes == null || rawScopes.isBlank())
+                    ? List.of("openid", "profile", "email")
+                    : Arrays.stream(rawScopes.split("[,\\s]+")).map(String::strip).filter(s -> !s.isEmpty()).toList();
+            boolean enabled = issuer != null && !issuer.isBlank() && clientId != null && !clientId.isBlank();
+            return new OidcSsoConfig(
+                    enabled,
+                    issuer == null ? "" : issuer.replaceFirst("/+$", ""),
+                    clientId == null ? "" : clientId,
+                    audience == null ? "" : audience,
+                    displayName == null ? "Enterprise OIDC SSO" : displayName,
+                    List.copyOf(scopes));
+        }
+
+        private static String firstNonBlank(String a, String b) {
+            if (a != null && !a.isBlank()) return a.strip();
+            if (b != null && !b.isBlank()) return b.strip();
+            return null;
+        }
+
+        public Map<String, Object> toPublicMap() {
+            var map = new LinkedHashMap<String, Object>();
+            map.put("enabled", enabled);
+            map.put("issuer", issuer);
+            map.put("clientId", clientId);
+            map.put("audience", audience);
+            map.put("displayName", displayName);
+            map.put("scopes", scopes);
+            return Collections.unmodifiableMap(map);
+        }
+    }
+
     private final GitHubOAuthService oauthService;
     private final GitHubRestClient restClient;
     private final ApiLimits limits;
     private final BooleanSupplier webhookConfiguredSupplier;
+    private final OidcSsoConfig oidcConfig;
 
     public AuthHttpApi(GitHubOAuthService oauthService, GitHubRestClient restClient, ApiLimits limits) {
-        this(oauthService, restClient, limits, () -> false);
+        this(oauthService, restClient, limits, () -> false, OidcSsoConfig.fromEnvironment());
     }
 
     public AuthHttpApi(
@@ -39,10 +90,24 @@ public final class AuthHttpApi {
             GitHubRestClient restClient,
             ApiLimits limits,
             BooleanSupplier webhookConfiguredSupplier) {
+        this(oauthService, restClient, limits, webhookConfiguredSupplier, OidcSsoConfig.fromEnvironment());
+    }
+
+    public AuthHttpApi(
+            GitHubOAuthService oauthService,
+            GitHubRestClient restClient,
+            ApiLimits limits,
+            BooleanSupplier webhookConfiguredSupplier,
+            OidcSsoConfig oidcConfig) {
         this.oauthService = Objects.requireNonNull(oauthService, "oauthService");
         this.restClient = restClient;
         this.limits = Objects.requireNonNull(limits, "limits");
         this.webhookConfiguredSupplier = webhookConfiguredSupplier == null ? () -> false : webhookConfiguredSupplier;
+        this.oidcConfig = oidcConfig == null ? OidcSsoConfig.fromEnvironment() : oidcConfig;
+    }
+
+    public OidcSsoConfig oidcConfig() {
+        return oidcConfig;
     }
 
     public GitHubOAuthService oauthService() {
@@ -78,6 +143,15 @@ public final class AuthHttpApi {
         }
         if (path.startsWith("/api/v1/auth/tokens/")) {
             return "DELETE";
+        }
+        if (path.startsWith("/api/v1/auth/projects/")) {
+            String[] parts = path.split("/", -1);
+            if (parts.length == 7 && "members".equals(parts[6])) {
+                return "GET, POST";
+            }
+            if (parts.length == 8 && "members".equals(parts[6])) {
+                return "DELETE";
+            }
         }
         return "POST";
     }
@@ -318,7 +392,10 @@ public final class AuthHttpApi {
             if (rawPath.equals("/api/v1/auth/config")) {
                 requireMethod(method, "GET");
                 requireEmpty(body);
-                return ok(200, oauthService.publicConfig(serverOrigin, canConfigureGitHubSetup(active)), Map.of());
+                var cfg = new LinkedHashMap<String, Object>(
+                        oauthService.publicConfig(serverOrigin, canConfigureGitHubSetup(active)));
+                cfg.put("oidc", oidcConfig.toPublicMap());
+                return ok(200, Collections.unmodifiableMap(cfg), Map.of());
             }
 
             if (rawPath.equals("/api/v1/auth/me")) {
@@ -634,6 +711,44 @@ public final class AuthHttpApi {
                 }
                 return ok(200, Map.of("signedOut", true, "revokedSessions", count),
                         Map.of("Set-Cookie", List.of(clearSessionCookieHeader(serverOrigin))));
+            }
+
+            if (rawPath.startsWith("/api/v1/auth/projects/")) {
+                String[] parts = rawPath.split("/", -1);
+                if (parts.length == 7 && "projects".equals(parts[4]) && "members".equals(parts[6])) {
+                    String projectId = parts[5];
+                    UserAccountStore accounts = requireAccountStore();
+                    if ("GET".equals(method)) {
+                        requireEmpty(body);
+                        AuthenticatedUser caller = requireAuthenticatedUser(active);
+                        if (!caller.isAdmin() && accounts.projectRoleForUser(projectId, caller.userId()).isEmpty()) {
+                            return error(403, "ACCESS_DENIED", "You do not have access to this project membership roster.");
+                        }
+                        var items = accounts.listProjectMemberships(projectId).stream()
+                                .map(UserAccountStore.ProjectMembership::toPublicMap)
+                                .toList();
+                        return ok(200, Map.of("projectId", projectId, "items", items), Map.of());
+                    }
+                    requireMethod(method, "POST");
+                    AuthenticatedUser admin = requireAdminUser(active);
+                    requireWriteScopeIfPat(admin);
+                    var input = decode(body, contentType);
+                    checkKeys(input, "userId", "teamName", "role");
+                    String targetUserId = requiredText(input, "userId");
+                    String teamName = optionalText(input, "teamName").orElse("");
+                    String role = optionalText(input, "role").orElse(UserAccountStore.ROLE_MEMBER);
+                    var membership = accounts.grantProjectMembership(projectId, targetUserId, teamName, role);
+                    return ok(200, membership.toPublicMap(), Map.of());
+                }
+                if (parts.length == 8 && "projects".equals(parts[4]) && "members".equals(parts[6])) {
+                    requireMethod(method, "DELETE");
+                    requireEmpty(body);
+                    UserAccountStore accounts = requireAccountStore();
+                    AuthenticatedUser admin = requireAdminUser(active);
+                    requireWriteScopeIfPat(admin);
+                    boolean removed = accounts.revokeProjectMembership(parts[5], parts[7]);
+                    return ok(200, Map.of("projectId", parts[5], "userId", parts[7], "removed", removed), Map.of());
+                }
             }
 
             return error(404, "NOT_FOUND", "Auth route not found.");
