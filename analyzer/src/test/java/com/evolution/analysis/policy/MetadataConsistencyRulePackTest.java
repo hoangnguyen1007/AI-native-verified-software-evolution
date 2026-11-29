@@ -611,16 +611,16 @@ class MetadataConsistencyRulePackTest {
         var uncachedReport = evaluator.evaluateMetadataPolicy(
                 yamlBytes, uncachedService, f.context, ClasspathTypeLookup.emptyComplete(), EvaluationOptions.defaults());
 
-        assertEquals(26, cachedReport.rules().size());
+        assertEquals(27, cachedReport.rules().size());
         // Bit-identical report & SHA-256 identity with vs without memoization cache!
         assertEquals(uncachedReport, cachedReport);
         assertEquals(uncachedReport.identity(), cachedReport.identity());
         assertEquals(CanonicalJson.write(uncachedReport.toView()), CanonicalJson.write(cachedReport.toView()));
 
-        // Single underlying graph scan across all 26 rules + high memoization cache hit count!
+        // Single underlying graph scan across all 27 rules + high memoization cache hit count!
         var stats = cachedService.cacheStats();
-        assertEquals(1L, stats.graphScans(), () -> "Expected single graph scan across 26 rules, got: " + stats);
-        assertTrue(stats.hits() >= 20, () -> "Expected >= 20 memoized hits across 26 rules, got: " + stats);
+        assertEquals(1L, stats.graphScans(), () -> "Expected single graph scan across 27 rules, got: " + stats);
+        assertTrue(stats.hits() >= 20, () -> "Expected >= 20 memoized hits across 27 rules, got: " + stats);
         assertTrue(uncachedService.cacheStats().graphScans() > 1, "Uncached service should scan repeatedly");
 
         // Concurrent thread-safety verification on shared cachedService

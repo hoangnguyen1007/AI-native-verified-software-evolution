@@ -286,16 +286,16 @@ class PolicyEvaluatorTest {
                 MetadataConsistencyRulePack.EvaluationOptions.defaults());
 
         assertEquals(AssessmentStatus.COMPLETE, report.status());
-        assertEquals(7, report.rules().size());
+        assertEquals(8, report.rules().size());
         assertEquals(1, report.findingsForRule("custom.forbid-prototype-xml-scope").size());
         assertEquals(Classification.MUST, report.findingsForRule("custom.forbid-prototype-xml-scope").getFirst().classification());
 
-        // Built-in pack shortcut runs all 6 rules cleanly
+        // Built-in pack shortcut runs all 7 rules cleanly
         var packOnly = evaluator.evaluateMetadataConsistencyPack(
                 service, f.context,
                 MetadataConsistencyRulePack.ClasspathTypeLookup.emptyComplete(),
                 MetadataConsistencyRulePack.EvaluationOptions.defaults());
-        assertEquals(6, packOnly.rules().size());
+        assertEquals(7, packOnly.rules().size());
         assertEquals(Classification.NEVER, packOnly.classification());
 
         // Invalid metadata YAML stays WITHHELD + UNKNOWN with compilation gaps

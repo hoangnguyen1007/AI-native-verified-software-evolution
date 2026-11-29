@@ -21,6 +21,7 @@ import com.evolution.analysis.spring.truth.SymbolicConfiguration;
 import com.evolution.analysis.spring.truth.SymbolicTruthRegions;
 import com.evolution.analysis.spring.universal.BytecodeAutoConfigScanner;
 import com.evolution.analysis.spring.universal.SpringXmlBeanExtractor;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /**
@@ -51,6 +52,7 @@ public final class MetadataConsistencyRulePack {
     public static final String RULE_BOOT_CONFIG_PROPERTIES = "boot-config-properties-binding";
     public static final String RULE_GETBEAN_CONDITIONAL_SAFETY = "spring-getbean-conditional-safety";
     public static final String RULE_FEIGN_CONTROLLER_PARITY = "feign-controller-contract-parity";
+    public static final String RULE_JSPECIFY_DI_NULL_SAFETY = "spring-jspecify-di-null-safety";
 
     public static final Set<String> ALL_RULE_IDS = Collections.unmodifiableSet(new TreeSet<>(Set.of(
             RULE_XML_BEAN_CLASS_AND_PROPS,
@@ -58,7 +60,8 @@ public final class MetadataConsistencyRulePack {
             RULE_BOOT_PROPERTY_KEY,
             RULE_BOOT_CONFIG_PROPERTIES,
             RULE_GETBEAN_CONDITIONAL_SAFETY,
-            RULE_FEIGN_CONTROLLER_PARITY
+            RULE_FEIGN_CONTROLLER_PARITY,
+            RULE_JSPECIFY_DI_NULL_SAFETY
     )));
 
     // Evidence family & edge constants (aligned with WP2.1 without compile-time coupling)
@@ -693,6 +696,7 @@ public final class MetadataConsistencyRulePack {
                 case RULE_BOOT_CONFIG_PROPERTIES -> evaluateRule4ConfigPropertiesBinding(ctx, remainingBudget);
                 case RULE_GETBEAN_CONDITIONAL_SAFETY -> evaluateRule5GetBeanConditionalSafety(ctx, remainingBudget);
                 case RULE_FEIGN_CONTROLLER_PARITY -> evaluateRule6FeignControllerParity(ctx, remainingBudget);
+                case RULE_JSPECIFY_DI_NULL_SAFETY -> evaluateRule7JSpecifyDiNullSafety(ctx, remainingBudget);
                 default -> new RuleOutcome(ruleId, AssessmentStatus.COMPLETE, Classification.NEVER, 0, List.of(), List.of());
             };
             outcomes.add(outcome);
@@ -1322,6 +1326,73 @@ public final class MetadataConsistencyRulePack {
             }
         }
         return buildOutcome(RULE_FEIGN_CONTROLLER_PARITY, checked, findings, gaps);
+    }
+
+    // ─── Rule 7: spring-jspecify-di-null-safety ───
+
+    private RuleOutcome evaluateRule7JSpecifyDiNullSafety(EvalContext ctx, int budget) {
+        var javaSources = extractCapturedJavaSources(ctx);
+        if (javaSources.isEmpty()) {
+            return buildOutcome(RULE_JSPECIFY_DI_NULL_SAFETY, 0, List.of(), Set.of());
+        }
+        var truthCatalog = extractBeanTruthCatalog(ctx);
+        var truthByKey = new TreeMap<String, Classification>();
+        var witnessByKey = new TreeMap<String, Map<String, String>>();
+        for (var info : truthCatalog.values()) {
+            if (!info.beanId().isBlank()) {
+                truthByKey.putIfAbsent(info.beanId(), info.classification());
+                if (!info.counterexampleWitness().isEmpty()) {
+                    witnessByKey.putIfAbsent(info.beanId(), info.counterexampleWitness());
+                }
+            }
+            if (!info.beanName().isBlank()) {
+                truthByKey.putIfAbsent(info.beanName(), info.classification());
+                if (!info.counterexampleWitness().isEmpty()) {
+                    witnessByKey.putIfAbsent(info.beanName(), info.counterexampleWitness());
+                }
+            }
+            if (!info.beanType().isBlank()) {
+                truthByKey.putIfAbsent(info.beanType(), info.classification());
+                if (!info.counterexampleWitness().isEmpty()) {
+                    witnessByKey.putIfAbsent(info.beanType(), info.counterexampleWitness());
+                }
+            }
+        }
+        var result = JSpecifyNullSafetyAnalyzer.analyzeCapturedJavaFiles(
+                javaSources, truthByKey, witnessByKey, ctx.evidenceContext);
+        var gaps = new TreeSet<CapabilityGapRecord>(result.gaps());
+        List<Finding> findings;
+        if (result.findings().size() > budget) {
+            findings = new ArrayList<>(result.findings().subList(0, budget));
+            gaps.add(ctx.createGap(GAP_EVALUATION_LIMIT, RULE_JSPECIFY_DI_NULL_SAFETY,
+                    "Reached maxFindings budget while evaluating " + RULE_JSPECIFY_DI_NULL_SAFETY));
+        } else {
+            findings = result.findings();
+        }
+        return buildOutcome(RULE_JSPECIFY_DI_NULL_SAFETY, result.checkedBindings(), findings, gaps);
+    }
+
+    private Map<String, String> extractCapturedJavaSources(EvalContext ctx) {
+        return ctx.service().memoizedQuery("wp2.2.captured-java-sources", ctx.context(), () -> {
+            var out = new TreeMap<String, String>();
+            for (var ev : ctx.service().evidenceByFamily("source.bytes")) {
+                if (ev.canonicalJson() != null && ev.canonicalJson().length() > 4 * 1024 * 1024) {
+                    continue;
+                }
+                var m = ctx.service().parsedEvidence(ev);
+                if (m.get("document") instanceof Map<?, ?> docRaw) {
+                    var doc = asStringMap(docRaw);
+                    String path = str(doc, "path").replace('\\', '/');
+                    if (path.endsWith(".java") && m.get("bytesBase64") instanceof String b64 && !b64.isEmpty()) {
+                        try {
+                            byte[] decoded = Base64.getDecoder().decode(b64);
+                            out.putIfAbsent(path, new String(decoded, StandardCharsets.UTF_8));
+                        } catch (IllegalArgumentException ignored) {}
+                    }
+                }
+            }
+            return Collections.unmodifiableMap(out);
+        });
     }
 
     // ─── Bounded Declarative RSL-Style Rule Interpreter (forEach / where / exists / assert) ───

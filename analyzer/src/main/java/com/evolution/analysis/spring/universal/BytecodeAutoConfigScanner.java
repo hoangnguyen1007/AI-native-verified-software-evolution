@@ -1892,6 +1892,31 @@ public final class BytecodeAutoConfigScanner {
                 };
             }
         }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+        if (parsed.supertypes.contains(SpringBeanRegistrarExtractor.BEAN_REGISTRAR_FQN)) {
+            parsed.configuration = true;
+            var regRes = SpringBeanRegistrarExtractor.extractFromClassBytes(
+                    classBytes, evidence.metadataPointer(), evidence.artifactDigest());
+            parsed.importedClasses.addAll(regRes.delegatedRegistrars());
+            for (var rb : regRes.beans()) {
+                parsed.beans.add(new ParsedBean(
+                        parsed.classFqn,
+                        "register",
+                        "()" + rb.beanTypeFqn(),
+                        rb.beanTypeFqn(),
+                        List.of(rb.beanName()),
+                        rb.supplierDependencies(),
+                        rb.primary(),
+                        rb.fallback(),
+                        rb.lazy(),
+                        rb.conditions(),
+                        List.of(),
+                        evidence,
+                        rb.scope(),
+                        List.of(),
+                        List.of(),
+                        List.of(SpringBeanRegistrarExtractor.BEAN_REGISTRAR_FQN)));
+            }
+        }
         return parsed;
     }
 

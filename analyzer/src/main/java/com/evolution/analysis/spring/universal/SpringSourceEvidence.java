@@ -165,7 +165,16 @@ public final class SpringSourceEvidence {
             Map.entry("EnableBinding", "org.springframework.cloud.stream.annotation.EnableBinding"),
             Map.entry("EnableTurbineStream", "org.springframework.cloud.netflix.turbine.stream.EnableTurbineStream"),
             Map.entry("EnableZipkinStreamServer",
-                    "org.springframework.cloud.sleuth.zipkin.stream.EnableZipkinStreamServer"));
+                    "org.springframework.cloud.sleuth.zipkin.stream.EnableZipkinStreamServer"),
+            Map.entry("BeanRegistrar", "org.springframework.beans.factory.BeanRegistrar"));
+
+    /** JSpecify 1.0 null-safety annotations ({@code org.jspecify.annotations.*}, Spring Framework 7 / Boot 4). */
+    public static final Map<String, String> JSPECIFY_ANNOTATIONS = Map.of(
+            "NullMarked", "org.jspecify.annotations.NullMarked",
+            "NullUnmarked", "org.jspecify.annotations.NullUnmarked",
+            "Nullable", "org.jspecify.annotations.Nullable",
+            "NonNull", "org.jspecify.annotations.NonNull");
+
     private static final Set<String> QUALIFIED_SPRING_ANNOTATIONS = buildQualifiedSpringAnnotations();
 
     private static Set<String> buildQualifiedSpringAnnotations() {
