@@ -7,16 +7,16 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 @RequestMapping("/api/orders")
-public class CheckoutController {
+public class OrderRoutingController {
 
-    private final CheckoutService checkoutService;
+    private final OrderRoutingService orderRoutingService;
 
-    public CheckoutController(CheckoutService checkoutService) {
-        this.checkoutService = checkoutService;
+    public OrderRoutingController(OrderRoutingService orderRoutingService) {
+        this.orderRoutingService = orderRoutingService;
     }
 
     @PostMapping
     public String createOrder(@RequestParam String orderId, @RequestParam long amountCents) {
-        return checkoutService.submitOrder(orderId, amountCents);
+        return orderRoutingService.submitOrder(orderId, amountCents);
     }
 }

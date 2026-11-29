@@ -98,7 +98,7 @@ As illustrated in Figure~\ref{fig:arch}, Evo enforces a strictly unidirectional 
   \textbf{(a) Spring Exposure \& Witness Inspector}\\[2pt]
   \texttt{Bean}: \texttt{PaymentRoutingConfig\#fallbackGateway}\\
   \texttt{Truth}: \fbox{\texttt{MAY}} \quad \texttt{Ratio}: $\text{Pr}_E = 0.500$\\
-  \texttt{Rule 7 (JSpecify)}: \texttt{@Nullable} bean $\rightarrow$ \texttt{@NullMarked} site \texttt{CheckoutService\#paymentGateway}\\
+  \texttt{Rule 7 (JSpecify)}: \texttt{@Nullable} bean $\rightarrow$ \texttt{@NullMarked} site \texttt{OrderRoutingService\#paymentGateway}\\
   \texttt{Minimal Witness}: \texttt{routing.fallback.enabled=true}
 };
 \node[panel, right=5mm of p1] (p2) {
@@ -171,11 +171,11 @@ Inside the \textbf{SKG-RTS Repair Studio} (Figure~\ref{fig:repair}), Evo ranks \
 \end{figure}
 
 \section{End-to-End Running Example}
-Consider the bundled fixture in \texttt{docs/fse-2027-tool-demo/fixture-spring-demo/}: a checkout service (\texttt{acme-checkout}) compiled without build execution (\texttt{--build=off}).
+Consider the bundled fixture in \texttt{docs/fse-2027-tool-demo/fixture-spring-demo/}: a commerce routing service (\texttt{acme-orders}) compiled without build execution (\texttt{--build=off}).
 \begin{enumerate}
   \item \textbf{Acquisition \& Profiles:} Submitting the workspace under \texttt{strict} and \texttt{dfd-export} yields bit-identical canonical entity identities while isolating derived flow edges to the \texttt{DERIVED\_DFD\_POLICY} layer.
-  \item \textbf{JSpecify + Spring~7 Detection:} \texttt{package-info.java} declares \texttt{@NullMarked}; \texttt{PaymentRoutingConfig} defines a \texttt{@Nullable @Bean fallbackGateway()} guarded by \texttt{@ConditionalOnProperty(name="routing.fallback.enabled", havingValue="true")}. \texttt{CheckoutService} injects \texttt{PaymentGateway} via a required \texttt{@Autowired} field. Evo emits Rule~7 (\texttt{NULLABLE\_BEAN\_INJECTED\_INTO\_NONNULL\_SITE}) with \texttt{Classification.MAY} and exact witness \texttt{\{routing.fallback.enabled=true\}}, alongside extracting \texttt{DemoBeanRegistrar}'s lazy \texttt{auditTrail} bean under \texttt{@Profile("audit")}.
-  \item \textbf{Pre-Edit Gate \& SARIF:} Invoking MCP \texttt{pre\_edit\_config\_gate} flags that setting \texttt{routing.fallback.enabled=false} resolves ambiguity without code edits; exporting \texttt{/api/v1/analysis/jobs/\{id\}/sarif} emits deterministic SARIF~2.1.0 alerts pinned to \texttt{CheckoutService.java}.
+  \item \textbf{JSpecify + Spring~7 Detection:} \texttt{package-info.java} declares \texttt{@NullMarked}; \texttt{PaymentRoutingConfig} defines a \texttt{@Nullable @Bean fallbackGateway()} guarded by \texttt{@ConditionalOnProperty(name="routing.fallback.enabled", havingValue="true")}. \texttt{OrderRoutingService} injects \texttt{PaymentGateway} via a required \texttt{@Autowired} field. Evo emits Rule~7 (\texttt{NULLABLE\_BEAN\_INJECTED\_INTO\_NONNULL\_SITE}) with \texttt{Classification.MAY} and exact witness \texttt{\{routing.fallback.enabled=true\}}, alongside extracting \texttt{DemoBeanRegistrar}'s lazy \texttt{auditTrail} bean under \texttt{@Profile("audit")}.
+  \item \textbf{Pre-Edit Gate \& SARIF:} Invoking MCP \texttt{pre\_edit\_config\_gate} flags that setting \texttt{routing.fallback.enabled=false} resolves ambiguity without code edits; exporting \texttt{/api/v1/analysis/jobs/\{id\}/sarif} emits deterministic SARIF~2.1.0 alerts pinned to \texttt{OrderRoutingService.java}.
 \end{enumerate}
 
 \section{Tool Comparison}

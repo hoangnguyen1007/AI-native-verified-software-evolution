@@ -49,7 +49,8 @@ class Fse2027DemoPackageTest(unittest.TestCase):
             FIXTURE_DIR / "src" / "main" / "resources" / "application.yml",
             FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "package-info.java",
             FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "PaymentRoutingConfig.java",
-            FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "CheckoutService.java",
+            FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "OrderRoutingService.java",
+            FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "OrderRoutingController.java",
             FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "DemoBeanRegistrar.java",
         ]
         for path in expected_files:

@@ -51,3 +51,35 @@
 | `M2` | Companion Paper #1 — EMSE/TOSEM/ASE (03–04/2027) | `BLOCKED_ON_EXTERNAL_CORPORA` | Needs EXP-1..EXP-4 + AB-01..AB-04 on Ubuntu 24.04 LTS n>=5 |
 | `M3` | Primary Flagship — OOPSLA '27 R2 / ICSE '28 (04–07/2027) | `BLOCKED_ON_EXTERNAL_CORPORA` | Needs EXP-5 18-OSS + MeCheck 70 repos + AB-05/AB-06 on Ubuntu 24.04 LTS n>=5 |
 | `M4` | Flagship/Journal Paper #2 — ICSE '28 / IEEE TSE (Q4/2027) | `BLOCKED_ON_EXTERNAL_CORPORA_AND_LLM_KEYS` | Needs EXP-6 + EXP-7 (SWE-Refactor/RefAgent/GitBug-Java) + AB-07..AB-10 |
+
+---
+
+## 5. Post-Wave-5 Live Local Benchmark Campaign (`U6.2`, `2026-11-29`, `n = 5`, Windows 11 Host)
+
+> **Environment Disclosure (`NON-NATIVE-UBUNTU-LTS`):** Executed on local Windows 11 host (`Intel(R) Core(TM) i5-14400F`, JDK 21) against rebuilt `backend/target/evo-workbench.jar` (post-Wave-5 code at `HEAD 4ae240c` + `fixture-spring-demo` `I5` rename fix). Bare-metal Ubuntu 24.04 LTS (`cpupower`) final camera-ready timing remains an external hardware step.
+
+### 5.1 Live `T4` Spring Differential Oracles, Theorem 1 (`5,000` Models) & Governance Audits (`54/54` Maven + `47/47` Python PASS)
+
+- **`analyzer` (`47/47` PASS):** `RandomizedProjectedModelCountingEquivalenceTest` `1/1` (`5,000/5,000` models, `0` discrepancies, `1955 ms`); `SlicedDdnnfCompilerTest` `11/11` (`542/542` Boot 3.5 targets in `469.7 ms`, `1,000` Theorem 1 graphs `0` discrepancies in `792 ms`); `IncrementalCdclAndCoiSlicerTest` `17/17`; `MetadataConsistencyRulePackTest` `8/8`; `FailCloseResilienceAnalyzerTest` `7/7`; `Spring7BeanRegistrarAndJSpecifyTest` `3/3`.
+- **`backend` (`7/7` PASS, `-Xmx2048m`):** `SpringDdnnfOracleSliceTest` `1/1`; `SpringDifferentialOracleTest` `6/6` (`23` synthetic scenarios / `309` worlds, `falseMust=0`, `falseNever=0`, `100.0%` soundness; `spring-boot-autoconfigure-3.4.0.jar` `415` configs / `16` tested / `23` cases / `59` worlds / `57` beans, `nonOpaqueExact=50/50 (100.0%)`, `falseMust=0`, `falseNever=0`, `soundness=100.0%`; `boot 3.5.14` `542` COI targets, `sliceMedianMs=508.757`).
+- **Governance & Holdout Audits:** `e0-publication-suite` `47/47` PASS (`18.754 s`); `anti_overfitting_audit.py` `status=PASS` (`files_scanned=803`, `rules=92+9`, `gt_terms=0`, `leaks=0`); `evaluate_blind_holdout.py` (`strict` COMP `dev=0.9259 / holdout=0.9106 (gap=+0.0153)`, CONN `dev=0.4552 / holdout=0.5039 (gap=-0.0487)`; `dfd-export` COMP `dev=0.9735 / holdout=0.9449 (gap=+0.0286)`, CONN `dev=0.9283 / holdout=0.9236 (gap=+0.0047)`; `online-boutique` `strict_leaf_F1=0.7200`).
+
+### 5.2 Post-Wave-5 Live `n = 5` Local Timing & 100% SHA-256 Parity (`--mode=SYNTAX_FAST`)
+
+Raw artifact: `D:\UIT\evo-benchmark-cache\results\wave6-u62\post_wave5_local_n5.json` (`run_local_post_wave5_benchmarks.py --repeats 5`).
+
+| Repository & Workload (`n = 5`) | Phase / Profile | Median (ms) | IQR (ms) | Min–Max (ms) | SHA-256 Parity |
+|---|---|---:|---:|---:|---|
+| *Spring PetClinic* (3-Way) | `Cold` (`strict`) | `933.0` | `58.0` | `868.0–969.0` | `5/5` (`Cold == Warm`) |
+| *Spring PetClinic* (3-Way) | `Warm NO_CHANGE` | `555.0` | `394.0` | `501.0–976.0` | `5/5` |
+| *Spring PetClinic* (3-Way) | `Warm 1-File Edit` (`OwnerController`) | `915.0` | `438.0` | `718.0–1321.0` | `5/5` (`!= Cold`, `== Cold Edit`) |
+| *Spring PetClinic* (3-Way) | `Cold Edited` | `950.0` | `37.0` | `918.0–960.0` | `5/5` |
+| *Shopizer* (Enterprise Scale) | `Cold` (`strict`) | `8460.0` | `1149.5` | `7841.0–9475.0` | `5/5` (`Cold == Warm`, ~10.4x vs pre-Wave-2 `88.141 s`) |
+| *Shopizer* (Enterprise Scale) | `Warm NO_CHANGE` (`strict`) | `6505.0` | `418.5` | `6385.0–7039.0` | `5/5` |
+| *Online Boutique* (`microservices-demo`) | `Cold` (`strict`) | `1581.0` | `2288.5` | `1348.0–5840.0` | `5/5` (`Cold == Warm == DFD snapshot`) |
+| *Online Boutique* (`microservices-demo`) | `Warm NO_CHANGE` (`strict`) | `1394.0` | `266.0` | `1038.0–1437.0` | `5/5` |
+| *Online Boutique* (`microservices-demo`) | `Warm` (`dfd-export`) | `1304.0` | `333.5` | `1013.0–1410.0` | `5/5` |
+
+### 5.3 Externally Blocked Items Excluded from Local Claim Denominator
+
+Not executed on this local machine (requiring external hardware, external corpus downloads, human raters, or external LLM APIs): bare-metal **Ubuntu 24.04 LTS** (`cpupower`) re-run; `Micans 10`, `DeathStarBench`, and 4 zero-touch blind repos (`EXP-2`); manual 2-rater `EXP-3` call-path audit; `ArchStudio 4`/`Hadoop 0.19.0`/`OODT 0.2` (`EXP-4`); 18 OSS + 70 `MeCheck` external clones (`EXP-5`); *ThingsBoard* & live LLM API runs (`Chinthareddy`, `RepoProbe`, `SWE-Refactor 1,099`, `RefAgent`, `GitBug-Java`); human usability sessions (`n = 12–20`, `U5.3`).

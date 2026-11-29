@@ -1,6 +1,6 @@
 spring:
   application:
-    name: acme-checkout
+    name: acme-orders
 routing:
   strategy: primary
   fallback:
