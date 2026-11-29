@@ -12,8 +12,14 @@ import com.evolution.analysis.contract.semantic.SemanticStatus;
 import com.evolution.analysis.contract.semantic.TrustTier;
 import com.evolution.analysis.evidence.CapabilityGapRecord;
 import com.evolution.analysis.frontend.DeclarationRecord;
+import com.evolution.analysis.frontend.JavaType;
 import com.evolution.analysis.frontend.ObservationRecord;
 import com.evolution.analysis.ingestion.IngestionEvidence;
+import com.evolution.analysis.spring.condition.ConfigDataIngestion;
+import com.evolution.analysis.spring.condition.LiteralConditionAnnotation;
+import com.evolution.analysis.spring.truth.ConfigurationReasoner;
+import com.evolution.analysis.spring.truth.IncrementalCdclReasoner;
+import com.evolution.analysis.spring.truth.SymbolicConfiguration;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -93,6 +99,42 @@ public final class SpringProxyTrapDetector {
     private static final Set<String> REQUEST_MAPPING_SIMPLE_NAMES = Set.of(
             "RequestMapping", "GetMapping", "PostMapping", "PutMapping", "DeleteMapping", "PatchMapping");
 
+    private static final Set<String> DI_INJECTION_ANNOTATIONS = Set.of(
+            "org.springframework.beans.factory.annotation.Autowired",
+            "jakarta.inject.Inject",
+            "javax.inject.Inject",
+            "jakarta.annotation.Resource",
+            "javax.annotation.Resource",
+            "Autowired", "Inject", "Resource");
+
+    private static final Set<String> TEST_CLASS_ANNOTATIONS = Set.of(
+            "org.springframework.boot.test.context.SpringBootTest",
+            "org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest",
+            "org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest",
+            "org.junit.jupiter.api.extension.ExtendWith",
+            "org.junit.runner.RunWith",
+            "SpringBootTest", "WebMvcTest", "DataJpaTest", "ExtendWith", "RunWith");
+
+    private static final Set<String> TEST_METHOD_ANNOTATIONS = Set.of(
+            "org.junit.jupiter.api.Test",
+            "org.junit.Test",
+            "org.junit.jupiter.params.ParameterizedTest",
+            "org.junit.jupiter.api.RepeatedTest",
+            "Test", "ParameterizedTest", "RepeatedTest");
+
+    private static final Set<String> PER_INVOCATION_PROXY_CONCERNS = Set.of(
+            "Cacheable", "CachePut", "CacheEvict", "Async", "Retryable");
+
+    private static final Set<String> ENTRY_ONLY_PROXY_CONCERNS = Set.of(
+            "Transactional", "PreAuthorize", "PostAuthorize", "Secured", "RolesAllowed");
+
+    private static final Set<String> NON_INTERCEPTED_CALLER_ANNOTATIONS = Set.of(
+            "jakarta.annotation.PostConstruct",
+            "javax.annotation.PostConstruct",
+            "org.springframework.context.event.EventListener",
+            "org.springframework.scheduling.annotation.Scheduled",
+            "PostConstruct", "EventListener", "Scheduled");
+
     private static final Set<String> SPRING_BEAN_STEREOTYPES = Set.of(
             "org.springframework.stereotype.Component",
             "org.springframework.stereotype.Service",
@@ -166,13 +208,25 @@ public final class SpringProxyTrapDetector {
             Set<String> modifiers,
             Set<String> annotations,
             String sourceFile,
-            int line) {
+            int line,
+            String signature) {
+        public MethodInfo(
+                String classFqn,
+                String methodName,
+                Set<String> modifiers,
+                Set<String> annotations,
+                String sourceFile,
+                int line) {
+            this(classFqn, methodName, modifiers, annotations, sourceFile, line, "");
+        }
+
         public MethodInfo {
             classFqn = safe(classFqn);
             methodName = safe(methodName);
             modifiers = modifiers == null ? Set.of() : Collections.unmodifiableSet(new TreeSet<>(modifiers));
             annotations = annotations == null ? Set.of() : Collections.unmodifiableSet(new TreeSet<>(annotations));
             sourceFile = normalizePath(sourceFile);
+            signature = safe(signature);
         }
     }
 
@@ -221,12 +275,26 @@ public final class SpringProxyTrapDetector {
             String targetMethod,
             boolean directSelfReceiver,
             String sourceFile,
-            int line) {
+            int line,
+            String callerSignature,
+            String targetSignature) {
+        public IntraClassCall(
+                String classFqn,
+                String callerMethod,
+                String targetMethod,
+                boolean directSelfReceiver,
+                String sourceFile,
+                int line) {
+            this(classFqn, callerMethod, targetMethod, directSelfReceiver, sourceFile, line, "", "");
+        }
+
         public IntraClassCall {
             classFqn = safe(classFqn);
             callerMethod = safe(callerMethod);
             targetMethod = safe(targetMethod);
             sourceFile = normalizePath(sourceFile);
+            callerSignature = safe(callerSignature);
+            targetSignature = safe(targetSignature);
         }
     }
 
@@ -284,6 +352,19 @@ public final class SpringProxyTrapDetector {
             SpringSourceEvidence source,
             SpringAopMetadataExtractor.Result aopResult,
             Set<String> extraBeanClassFqns) {
+        return detect(source, aopResult, extraBeanClassFqns, null);
+    }
+
+    /**
+     * Runs static proxy trap detectors over {@link SpringSourceEvidence}, matched AOP edges,
+     * optional XML-declared bean class FQNs, and optional {@link ConfigDataIngestion.Result}
+     * ({@code application.yml}/{@code .properties}) for SAT-backed proxy mode inference.
+     */
+    public static Result detect(
+            SpringSourceEvidence source,
+            SpringAopMetadataExtractor.Result aopResult,
+            Set<String> extraBeanClassFqns,
+            ConfigDataIngestion.Result configData) {
         Objects.requireNonNull(source, "source");
         var snapshot = source.manifest().snapshot().identity();
         var docPaths = new HashMap<com.evolution.analysis.contract.identity.SourceDocumentIdentity, String>();
@@ -292,12 +373,174 @@ public final class SpringProxyTrapDetector {
         }
 
         var memberNamesById = new HashMap<EntityIdentity, String>();
+        var memberStaticById = new HashMap<EntityIdentity, Boolean>();
         for (var md : source.frontend().memberDeclarations()) {
             memberNamesById.putIfAbsent(md.member(), md.name());
+            memberStaticById.putIfAbsent(md.member(), md.staticMember());
         }
+        var lombokInjectedFields = new HashSet<EntityIdentity>();
+        for (var cand : source.frontend().constructorCandidates()) {
+            lombokInjectedFields.add(cand.field());
+        }
+
+        // Index parameter -> callable (from java.has-parameter) and parameter types for overload-safe signatures
+        var paramToCallable = new HashMap<EntityIdentity, EntityIdentity>();
+        var paramsByCallable = new HashMap<EntityIdentity, List<EntityIdentity>>();
+        var implementedByClass = new HashMap<String, Set<String>>();
+        for (var rel : source.relationships()) {
+            String rKind = rel.kind().value();
+            if ("java.implements".equals(rKind)
+                    && rel.target() instanceof RelationshipTarget.Resolved rt) {
+                String srcFqn = source.typeName(rel.source());
+                String ifaceFqn = source.typeName(rt.target());
+                if (srcFqn != null && ifaceFqn != null && !SPRING_IGNORED_PROXY_INTERFACES.contains(ifaceFqn)) {
+                    implementedByClass.computeIfAbsent(srcFqn, k -> new TreeSet<>()).add(ifaceFqn);
+                }
+            } else if ("java.has-parameter".equals(rKind)
+                    && rel.target() instanceof RelationshipTarget.Resolved rt) {
+                paramToCallable.put(rel.source(), rt.target());
+                paramsByCallable.computeIfAbsent(rt.target(), ignored -> new ArrayList<>()).add(rel.source());
+            }
+        }
+        var paramTypeByParamId = new HashMap<EntityIdentity, String>();
+        for (var tu : source.frontend().types()) {
+            if ("java.parameter-type".equals(tu.role().value()) && tu.owner().isPresent()) {
+                String tName = tu.type().target().map(source::typeName).orElse(tu.type().spelling());
+                if (tName != null && !tName.isBlank()) {
+                    paramTypeByParamId.putIfAbsent(tu.owner().orElseThrow(), tName);
+                }
+            }
+        }
+
+        // Pre-pass: identify Spring bean classes and test classes so concreteClassInjectionSites filters strictly to true DI sites
+        var beanClassFqns = new HashSet<String>();
+        var testClassFqns = new HashSet<String>();
+        var constructorCountByClass = new HashMap<String, Integer>();
+        var enclosingTypeByMember = new HashMap<EntityIdentity, String>();
+        for (DeclarationRecord decl : source.declarations().values()) {
+            if (decl.entity().origin() != EntityOrigin.PROJECT || decl.entity().kind() != EntityKind.TYPE) {
+                continue;
+            }
+            EntityIdentity typeId = decl.entity().identity();
+            String classFqn = source.typeName(typeId);
+            if (classFqn == null || classFqn.isBlank()) continue;
+            var classAnns = collectAnnotations(source.annotations(typeId));
+            String file = decl.entity().declaration().map(sp -> docPaths.getOrDefault(sp.document(), "")).orElse("");
+            boolean isTestClass = isTestFilePath(file) || hasAny(classAnns, TEST_CLASS_ANNOTATIONS);
+            boolean isBean = hasAny(classAnns, SPRING_BEAN_STEREOTYPES)
+                    || (extraBeanClassFqns != null && extraBeanClassFqns.contains(classFqn))
+                    || (aopResult != null && aopResult.isClassProxied(classFqn));
+            int ctorCount = 0;
+            for (EntityIdentity memberId : source.declaredMembers(typeId)) {
+                enclosingTypeByMember.put(memberId, classFqn);
+                DeclarationRecord mDecl = source.declarations().get(memberId);
+                if (mDecl == null) continue;
+                var mAnns = collectAnnotations(source.annotations(memberId));
+                if (hasAny(mAnns, TEST_METHOD_ANNOTATIONS)) {
+                    isTestClass = true;
+                }
+                if (mDecl.entity().kind() == EntityKind.CONSTRUCTOR) {
+                    ctorCount++;
+                } else if (mDecl.entity().kind() == EntityKind.METHOD) {
+                    if (hasProxyTriggerAnnotation(mAnns)
+                            || hasRequestMappingAnnotation(mAnns)
+                            || hasAny(mAnns, Set.of("org.springframework.context.annotation.Bean", "Bean"))) {
+                        isBean = true;
+                    }
+                }
+            }
+            constructorCountByClass.put(classFqn, ctorCount);
+            if (isTestClass) {
+                testClassFqns.add(classFqn);
+            }
+            if (isBean && !isTestClass) {
+                beanClassFqns.add(classFqn);
+            }
+        }
+
+        // Strict DI-site filtering: ONLY @Autowired/@Inject/@Resource fields, Lombok constructor fields on beans,
+        // constructor DI params on beans, or @Autowired/@Inject/@Resource/@Bean method params (never import/new/instanceof/static/test).
+        var concreteSitesByBeanClass = new HashMap<String, Set<String>>();
+        for (var tu : source.frontend().types()) {
+            if (tu.owner().isEmpty()
+                    || tu.type().kind() != JavaType.Kind.DECLARED
+                    || tu.type().target().isEmpty()) {
+                continue;
+            }
+            String role = tu.role().value();
+            if (!"java.field-type".equals(role) && !"java.parameter-type".equals(role)) {
+                continue;
+            }
+            String siteFile = docPaths.getOrDefault(tu.span().document(), "");
+            if (isTestFilePath(siteFile)) {
+                continue;
+            }
+            String targetFqn = source.typeName(tu.type().target().orElseThrow());
+            if (targetFqn == null || implementedByClass.getOrDefault(targetFqn, Set.of()).isEmpty()) {
+                continue;
+            }
+
+            EntityIdentity ownerId = tu.owner().orElseThrow();
+            String ownerClass = null;
+            boolean isValidDiSite = false;
+
+            if ("java.field-type".equals(role)) {
+                DeclarationRecord fieldDecl = source.declarations().get(ownerId);
+                if (fieldDecl != null && fieldDecl.entity().kind() == EntityKind.FIELD) {
+                    boolean isStatic = memberStaticById.getOrDefault(ownerId, false)
+                            || extractModifiers(fieldDecl.spelling(), source.annotations(ownerId)).contains("static");
+                    if (!isStatic) {
+                        ownerClass = enclosingTypeByMember.get(ownerId);
+                        if (ownerClass == null) {
+                            ownerClass = source.owner(ownerId).map(source::typeName).orElse(null);
+                        }
+                        if (ownerClass != null && !testClassFqns.contains(ownerClass)) {
+                            var fieldAnns = collectAnnotations(source.annotations(ownerId));
+                            isValidDiSite = hasAny(fieldAnns, DI_INJECTION_ANNOTATIONS)
+                                    || (lombokInjectedFields.contains(ownerId) && beanClassFqns.contains(ownerClass));
+                        }
+                    }
+                }
+            } else {
+                EntityIdentity callableId = paramToCallable.getOrDefault(ownerId,
+                        source.owner(ownerId).orElse(null));
+                if (callableId != null) {
+                    DeclarationRecord callableDecl = source.declarations().get(callableId);
+                    if (callableDecl != null) {
+                        ownerClass = enclosingTypeByMember.get(callableId);
+                        if (ownerClass == null) {
+                            ownerClass = source.owner(callableId).map(source::typeName).orElse(null);
+                        }
+                        if (ownerClass != null && !testClassFqns.contains(ownerClass)) {
+                            var callableAnns = collectAnnotations(source.annotations(callableId));
+                            if (callableDecl.entity().kind() == EntityKind.CONSTRUCTOR) {
+                                int ctorCount = constructorCountByClass.getOrDefault(ownerClass, 0);
+                                isValidDiSite = beanClassFqns.contains(ownerClass)
+                                        && (hasAny(callableAnns, DI_INJECTION_ANNOTATIONS) || ctorCount == 1);
+                            } else if (callableDecl.entity().kind() == EntityKind.METHOD) {
+                                boolean isBeanFactory = hasAny(callableAnns,
+                                        Set.of("org.springframework.context.annotation.Bean", "Bean"));
+                                boolean isStatic = memberStaticById.getOrDefault(callableId, false)
+                                        || extractModifiers(callableDecl.spelling(), source.annotations(callableId)).contains("static");
+                                isValidDiSite = isBeanFactory
+                                        || (!isStatic && hasAny(callableAnns, DI_INJECTION_ANNOTATIONS));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isValidDiSite && ownerClass != null && !ownerClass.equals(targetFqn)) {
+                String site = (siteFile.isEmpty() ? ownerClass : siteFile) + ":" + tu.span().startLine();
+                concreteSitesByBeanClass.computeIfAbsent(targetFqn, k -> new TreeSet<>()).add(site);
+            }
+        }
+
+        ProxyModeAnalysis modeAnalysis = inferProxyModeAnalysis(source, configData);
+        ProxyModeTruth inferredProxyMode = modeAnalysis.truth();
+
         var classes = new ArrayList<BeanClassInfo>();
         var methodInfoById = new HashMap<EntityIdentity, MethodInfo>();
-        var classByMember = new HashMap<EntityIdentity, String>();
         var typeSpans = new ArrayList<TypeSpanEntry>();
         var methodSpans = new ArrayList<MethodSpanEntry>();
 
@@ -312,45 +555,6 @@ public final class SpringProxyTrapDetector {
                         .add(decl);
             }
         }
-
-        var implementedByClass = new HashMap<String, Set<String>>();
-        for (var rel : source.relationships()) {
-            if ("java.implements".equals(rel.kind().value())
-                    && rel.target() instanceof RelationshipTarget.Resolved rt) {
-                String srcFqn = source.typeName(rel.source());
-                String ifaceFqn = source.typeName(rt.target());
-                if (srcFqn != null && ifaceFqn != null && !SPRING_IGNORED_PROXY_INTERFACES.contains(ifaceFqn)) {
-                    implementedByClass.computeIfAbsent(srcFqn, k -> new TreeSet<>()).add(ifaceFqn);
-                }
-            }
-        }
-
-        var concreteSitesByBeanClass = new HashMap<String, Set<String>>();
-        for (var tu : source.frontend().types()) {
-            if (tu.owner().isEmpty() || tu.type().target().isEmpty()) {
-                continue;
-            }
-            String role = tu.role().value();
-            if ("java.implements".equals(role) || "java.extends".equals(role)) {
-                continue;
-            }
-            String targetFqn = source.typeName(tu.type().target().orElseThrow());
-            if (targetFqn == null || implementedByClass.getOrDefault(targetFqn, Set.of()).isEmpty()) {
-                continue;
-            }
-            EntityIdentity ownerId = tu.owner().orElseThrow();
-            String ownerClass = source.typeName(ownerId);
-            if (ownerClass == null) {
-                ownerClass = source.owner(ownerId).map(source::typeName).orElse(null);
-            }
-            if (ownerClass != null && !ownerClass.equals(targetFqn)) {
-                String siteFile = docPaths.getOrDefault(tu.span().document(), "");
-                String site = (siteFile.isEmpty() ? ownerClass : siteFile) + ":" + tu.span().startLine();
-                concreteSitesByBeanClass.computeIfAbsent(targetFqn, k -> new TreeSet<>()).add(site);
-            }
-        }
-
-        ProxyModeTruth inferredProxyMode = inferProxyModeTruth(source);
 
         for (DeclarationRecord decl : source.declarations().values()) {
             if (decl.entity().origin() != EntityOrigin.PROJECT || decl.entity().kind() != EntityKind.TYPE) {
@@ -367,7 +571,8 @@ public final class SpringProxyTrapDetector {
             int line = typeSpanOpt.map(sp -> sp.startLine()).orElse(1);
             typeSpanOpt.ifPresent(sp -> typeSpans.add(new TypeSpanEntry(classFqn, sp)));
 
-            boolean isBean = hasAny(classAnns, SPRING_BEAN_STEREOTYPES)
+            boolean isBean = beanClassFqns.contains(classFqn)
+                    || hasAny(classAnns, SPRING_BEAN_STEREOTYPES)
                     || (extraBeanClassFqns != null && extraBeanClassFqns.contains(classFqn))
                     || (aopResult != null && aopResult.isClassProxied(classFqn));
 
@@ -389,16 +594,16 @@ public final class SpringProxyTrapDetector {
                 var mAnns = collectAnnotations(source.annotations(memberId));
                 var mMods = extractModifiers(mDecl.spelling(), source.annotations(memberId));
                 String mName = memberNamesById.getOrDefault(memberId, extractSimpleMethodName(mDecl));
+                String mSig = buildMethodSignature(mName, memberId, mDecl, paramsByCallable, paramTypeByParamId);
                 var mSpanOpt = mDecl.entity().declaration();
                 int mLine = mSpanOpt.map(sp -> sp.startLine()).orElse(line);
                 if (hasProxyTriggerAnnotation(mAnns) || hasRequestMappingAnnotation(mAnns)) {
                     isBean = true;
                 }
-                var mi = new MethodInfo(classFqn, mName, mMods, mAnns, file, mLine);
+                var mi = new MethodInfo(classFqn, mName, mMods, mAnns, file, mLine, mSig);
                 methods.add(mi);
                 methodInfoById.put(memberId, mi);
-                classByMember.put(memberId, classFqn);
-                mSpanOpt.ifPresent(sp -> methodSpans.add(new MethodSpanEntry(classFqn, mName, sp)));
+                mSpanOpt.ifPresent(sp -> methodSpans.add(new MethodSpanEntry(classFqn, mName, mSig, sp)));
             }
             classes.add(new BeanClassInfo(
                     classFqn, classMods, classAnns, isBean, methods, file, line,
@@ -421,7 +626,7 @@ public final class SpringProxyTrapDetector {
             if (enclosingType == null) continue;
             String mName = extractMethodNameFromDeclarationHeader(obs.reference(), enclosingType);
             if (!mName.isEmpty() && seenMethodSpans.add(declSpan)) {
-                methodSpans.add(new MethodSpanEntry(enclosingType, mName, declSpan));
+                methodSpans.add(new MethodSpanEntry(enclosingType, mName, "", declSpan));
             }
         }
 
@@ -454,8 +659,8 @@ public final class SpringProxyTrapDetector {
             String refText = callRefByOcc.getOrDefault(occ.identity(), "");
             boolean directSelf = isDirectSelfInvocationReference(refText, targetInfo.methodName());
             String file = docPaths.getOrDefault(occ.span().document(), callerInfo.sourceFile());
-            String callKey = callerInfo.classFqn() + "|" + callerInfo.methodName() + "|"
-                    + targetInfo.methodName() + "|" + occ.span().startLine();
+            String callKey = callerInfo.classFqn() + "|" + callerInfo.signature() + "|"
+                    + targetInfo.signature() + "|" + occ.span().startLine();
             if (seenCallKeys.add(callKey)) {
                 intraCalls.add(new IntraClassCall(
                         callerInfo.classFqn(),
@@ -463,7 +668,9 @@ public final class SpringProxyTrapDetector {
                         targetInfo.methodName(),
                         directSelf,
                         file,
-                        occ.span().startLine()));
+                        occ.span().startLine(),
+                        callerInfo.signature(),
+                        targetInfo.signature()));
             }
         }
 
@@ -488,45 +695,345 @@ public final class SpringProxyTrapDetector {
                 continue;
             }
             String callerName = enclosingMethod != null ? enclosingMethod.methodName() : "<init>";
+            String callerSig = enclosingMethod != null ? enclosingMethod.signature() : "";
             String file = docPaths.getOrDefault(callSpan.document(), "");
-            String callKey = classFqn + "|" + callerName + "|" + targetName + "|" + callSpan.startLine();
+            String callKey = classFqn + "|" + (callerSig.isEmpty() ? callerName : callerSig) + "|" + targetName + "|" + callSpan.startLine();
             if (seenCallKeys.add(callKey)) {
-                intraCalls.add(new IntraClassCall(classFqn, callerName, targetName, true, file, callSpan.startLine()));
+                intraCalls.add(new IntraClassCall(
+                        classFqn, callerName, targetName, true, file, callSpan.startLine(), callerSig, ""));
             }
         }
 
-        return detectVariabilityAware(snapshot, classes, intraCalls, aopResult, inferredProxyMode);
+        return detectVariabilityAware(
+                snapshot, classes, intraCalls, aopResult, inferredProxyMode, modeAnalysis.aspectJWeavedConcerns());
     }
 
-    private static ProxyModeTruth inferProxyModeTruth(SpringSourceEvidence source) {
-        boolean sawTrue = false;
-        boolean sawFalse = false;
+    /**
+     * Infers SAT-backed variability truth on {@code spring.aop.proxy-target-class} using
+     * {@link IncrementalCdclReasoner}, {@link ConfigDataIngestion.Result}, and
+     * {@code @Profile}/{@code @Conditional*} guards on {@code @Enable*} configurations.
+     */
+    public static ProxyModeTruth inferProxyModeTruth(
+            SpringSourceEvidence source,
+            ConfigDataIngestion.Result configData) {
+        return inferProxyModeAnalysis(source, configData).truth();
+    }
+
+    private record ProxyModeAnalysis(ProxyModeTruth truth, Set<String> aspectJWeavedConcerns) {}
+
+    private static ProxyModeAnalysis inferProxyModeAnalysis(
+            SpringSourceEvidence source,
+            ConfigDataIngestion.Result configData) {
+        boolean hasSpringBoot = false;
+        if (source.framework().artifacts() != null) {
+            for (var art : source.framework().artifacts()) {
+                String coord = (art.groupId() + ":" + art.artifactId()).toLowerCase(Locale.ROOT);
+                if (coord.contains("spring-boot")) {
+                    hasSpringBoot = true;
+                    break;
+                }
+            }
+        }
+
+        var explicitTrueGuards = new ArrayList<SymbolicConfiguration.Formula>();
+        var explicitFalseGuards = new ArrayList<SymbolicConfiguration.Formula>();
+        var aspectJWeavedConcerns = new TreeSet<String>();
+        boolean sawEnableProxy = false;
+
         for (DeclarationRecord decl : source.declarations().values()) {
             if (decl.entity().origin() != EntityOrigin.PROJECT || decl.entity().kind() != EntityKind.TYPE) {
                 continue;
             }
-            for (var ann : source.annotations(decl.entity().identity())) {
+            EntityIdentity typeId = decl.entity().identity();
+            String classFqn = safe(source.typeName(typeId));
+            var anns = source.annotations(typeId);
+            for (var ann : anns) {
                 String name = ann.name().orElse("");
-                if ("org.springframework.context.annotation.EnableAspectJAutoProxy".equals(name)
-                        || "org.springframework.transaction.annotation.EnableTransactionManagement".equals(name)
-                        || "org.springframework.cache.annotation.EnableCaching".equals(name)
-                        || "org.springframework.scheduling.annotation.EnableAsync".equals(name)) {
-                    String sp = ann.use().spelling().replaceAll("\\s+", "");
-                    if (sp.contains("proxyTargetClass=false")) {
-                        sawFalse = true;
-                    } else if (sp.contains("proxyTargetClass=true")) {
-                        sawTrue = true;
+                String simple = simpleName(name);
+                if ("SpringBootApplication".equals(simple) || "EnableAutoConfiguration".equals(simple)) {
+                    hasSpringBoot = true;
+                }
+            }
+
+            SymbolicConfiguration.Formula classGuard = buildEnclosingClassGuardFormula(classFqn, anns);
+            boolean classUnguarded = classGuard == SymbolicConfiguration.TRUE;
+
+            for (var ann : anns) {
+                String name = ann.name().orElse("");
+                String simple = simpleName(name);
+                String concern = switch (simple) {
+                    case "EnableTransactionManagement" -> "TRANSACTIONAL";
+                    case "EnableCaching" -> "CACHING";
+                    case "EnableAsync" -> "ASYNC";
+                    case "EnableAspectJAutoProxy" -> "ASPECTJ_AUTO_PROXY";
+                    default -> "";
+                };
+                if (concern.isEmpty()) {
+                    continue;
+                }
+                sawEnableProxy = true;
+                Boolean ptc = parseProxyTargetClassFlag(ann.use().spelling());
+                boolean aspectJMode = parseAspectJAdviceMode(ann.use().spelling());
+                if (aspectJMode && classUnguarded && !"ASPECTJ_AUTO_PROXY".equals(concern)) {
+                    aspectJWeavedConcerns.add(concern);
+                }
+                if (Boolean.TRUE.equals(ptc)) {
+                    explicitTrueGuards.add(classGuard);
+                } else if (Boolean.FALSE.equals(ptc)) {
+                    explicitFalseGuards.add(classGuard);
+                }
+            }
+        }
+
+        if (configData != null) {
+            boolean sawDocProp = false;
+            for (var doc : configData.documents()) {
+                String rawVal = doc.properties().get("spring.aop.proxy-target-class");
+                if (rawVal == null) {
+                    continue;
+                }
+                String norm = rawVal.trim().toLowerCase(Locale.ROOT);
+                if (!"true".equals(norm) && !"false".equals(norm)) {
+                    continue;
+                }
+                sawDocProp = true;
+                SymbolicConfiguration.Formula docGuard = buildConfigDocGuardFormula(doc);
+                if ("true".equals(norm)) {
+                    explicitTrueGuards.add(docGuard);
+                } else {
+                    explicitFalseGuards.add(docGuard);
+                }
+            }
+            if (!sawDocProp) {
+                String rawVal = configData.properties().get("spring.aop.proxy-target-class");
+                if (rawVal != null) {
+                    String norm = rawVal.trim().toLowerCase(Locale.ROOT);
+                    if ("true".equals(norm)) {
+                        explicitTrueGuards.add(SymbolicConfiguration.TRUE);
+                    } else if ("false".equals(norm)) {
+                        explicitFalseGuards.add(SymbolicConfiguration.TRUE);
                     }
                 }
             }
         }
-        if (sawFalse && !sawTrue) return ProxyModeTruth.MUST_JDK_PROXY;
-        if (sawTrue && !sawFalse) return ProxyModeTruth.MUST_CGLIB;
-        return ProxyModeTruth.MAY_BOTH_MODES;
+
+        SymbolicConfiguration.Formula cglibActive;
+        if (!hasSpringBoot && !sawEnableProxy && explicitTrueGuards.isEmpty() && explicitFalseGuards.isEmpty()) {
+            // Unconstrained proxy mode (no Boot & no @Enable* / config): preserve MAY_BOTH_MODES
+            cglibActive = SymbolicConfiguration.variable("aop:proxy-target-class");
+        } else if (hasSpringBoot) {
+            SymbolicConfiguration.Formula expTrue = explicitTrueGuards.isEmpty()
+                    ? SymbolicConfiguration.FALSE : SymbolicConfiguration.or(explicitTrueGuards);
+            SymbolicConfiguration.Formula expFalse = explicitFalseGuards.isEmpty()
+                    ? SymbolicConfiguration.FALSE : SymbolicConfiguration.or(explicitFalseGuards);
+            cglibActive = SymbolicConfiguration.or(expTrue, SymbolicConfiguration.not(expFalse));
+        } else {
+            cglibActive = explicitTrueGuards.isEmpty()
+                    ? SymbolicConfiguration.FALSE : SymbolicConfiguration.or(explicitTrueGuards);
+        }
+
+        var limits = SymbolicConfiguration.Limits.defaults();
+        boolean canCglib = IncrementalCdclReasoner.INSTANCE.solve(
+                new SymbolicConfiguration.Query(cglibActive, limits))
+                .status() != ConfigurationReasoner.Satisfiability.UNSATISFIABLE;
+        boolean canJdk = IncrementalCdclReasoner.INSTANCE.solve(
+                new SymbolicConfiguration.Query(SymbolicConfiguration.not(cglibActive), limits))
+                .status() != ConfigurationReasoner.Satisfiability.UNSATISFIABLE;
+
+        ProxyModeTruth truth;
+        if (canCglib && !canJdk) {
+            truth = ProxyModeTruth.MUST_CGLIB;
+        } else if (!canCglib && canJdk) {
+            truth = ProxyModeTruth.MUST_JDK_PROXY;
+        } else {
+            truth = ProxyModeTruth.MAY_BOTH_MODES;
+        }
+        return new ProxyModeAnalysis(truth, Collections.unmodifiableSet(aspectJWeavedConcerns));
+    }
+
+    private static SymbolicConfiguration.Formula buildConfigDocGuardFormula(ConfigDataIngestion.Document doc) {
+        String rawProfile = doc.profile().orElse("").trim();
+        if (rawProfile.isEmpty()) {
+            rawProfile = doc.properties().getOrDefault("spring.config.activate.on-profile", "").trim();
+        }
+        if (rawProfile.isEmpty()) {
+            rawProfile = doc.properties().getOrDefault("spring.profiles", "").trim();
+        }
+        if (rawProfile.isEmpty()) {
+            return SymbolicConfiguration.TRUE;
+        }
+        return parseProfileExpressionFormula(rawProfile);
+    }
+
+    private static SymbolicConfiguration.Formula buildEnclosingClassGuardFormula(
+            String classFqn,
+            List<SpringSourceEvidence.Annotation> anns) {
+        var clauses = new ArrayList<SymbolicConfiguration.Formula>();
+        for (var ann : anns) {
+            String simple = simpleName(ann.name().orElse(""));
+            String sp = ann.use().spelling();
+            if ("Profile".equals(simple)) {
+                var profileChoices = new ArrayList<SymbolicConfiguration.Formula>();
+                try {
+                    var attrs = LiteralConditionAnnotation.parse(sp);
+                    if (attrs.get("value") instanceof LiteralConditionAnnotation.Strings strs) {
+                        for (String p : strs.values()) {
+                            profileChoices.add(parseProfileExpressionFormula(p));
+                        }
+                    }
+                } catch (RuntimeException ignored) {
+                    Matcher m = Pattern.compile("\"([^\"]+)\"").matcher(sp);
+                    while (m.find()) {
+                        profileChoices.add(parseProfileExpressionFormula(m.group(1)));
+                    }
+                }
+                if (!profileChoices.isEmpty()) {
+                    clauses.add(profileChoices.size() == 1
+                            ? profileChoices.getFirst()
+                            : SymbolicConfiguration.or(profileChoices));
+                }
+            } else if ("ConditionalOnProperty".equals(simple)) {
+                try {
+                    var attrs = LiteralConditionAnnotation.parse(sp);
+                    String prefix = attrs.get("prefix") instanceof LiteralConditionAnnotation.Strings s && !s.values().isEmpty()
+                            ? s.values().getFirst().trim() : "";
+                    List<String> names = attrs.get("name") instanceof LiteralConditionAnnotation.Strings s ? s.values()
+                            : (attrs.get("value") instanceof LiteralConditionAnnotation.Strings sv ? sv.values() : List.of());
+                    String having = attrs.get("havingValue") instanceof LiteralConditionAnnotation.Strings s && !s.values().isEmpty()
+                            ? s.values().getFirst() : "true";
+                    for (String n : names) {
+                        String key = prefix.isEmpty() ? n : (prefix + "." + n);
+                        clauses.add(SymbolicConfiguration.variable("prop:" + key + "=" + having));
+                    }
+                } catch (RuntimeException ignored) {
+                    clauses.add(SymbolicConfiguration.variable("cond:" + classFqn + "#ConditionalOnProperty"));
+                }
+            } else if (simple.startsWith("Conditional")) {
+                clauses.add(SymbolicConfiguration.variable("cond:" + classFqn + "#" + simple));
+            }
+        }
+        return clauses.isEmpty() ? SymbolicConfiguration.TRUE
+                : (clauses.size() == 1 ? clauses.getFirst() : SymbolicConfiguration.and(clauses));
+    }
+
+    private static SymbolicConfiguration.Formula parseProfileExpressionFormula(String rawExpr) {
+        if (rawExpr == null || rawExpr.isBlank()) {
+            return SymbolicConfiguration.TRUE;
+        }
+        String s = rawExpr.trim();
+        if (s.contains(",") && !s.contains("|") && !s.contains("&")) {
+            var parts = new ArrayList<SymbolicConfiguration.Formula>();
+            for (String p : s.split(",")) {
+                if (!p.isBlank()) {
+                    parts.add(parseProfileExpressionFormula(p));
+                }
+            }
+            return parts.isEmpty() ? SymbolicConfiguration.TRUE
+                    : (parts.size() == 1 ? parts.getFirst() : SymbolicConfiguration.or(parts));
+        }
+        while (s.startsWith("(") && s.endsWith(")") && matchingParens(s)) {
+            s = s.substring(1, s.length() - 1).trim();
+        }
+        int depth = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '(') depth++;
+            else if (c == ')') depth--;
+            else if (depth == 0 && c == '|') {
+                return SymbolicConfiguration.or(
+                        parseProfileExpressionFormula(s.substring(0, i)),
+                        parseProfileExpressionFormula(s.substring(i + 1)));
+            }
+        }
+        depth = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '(') depth++;
+            else if (c == ')') depth--;
+            else if (depth == 0 && c == '&') {
+                return SymbolicConfiguration.and(
+                        parseProfileExpressionFormula(s.substring(0, i)),
+                        parseProfileExpressionFormula(s.substring(i + 1)));
+            }
+        }
+        if (s.startsWith("!")) {
+            return SymbolicConfiguration.not(parseProfileExpressionFormula(s.substring(1)));
+        }
+        return SymbolicConfiguration.variable("profile:" + s);
+    }
+
+    private static boolean matchingParens(String s) {
+        int depth = 0;
+        for (int i = 0; i < s.length(); i++) {
+            if (s.charAt(i) == '(') depth++;
+            else if (s.charAt(i) == ')') depth--;
+            if (depth == 0 && i < s.length() - 1) return false;
+        }
+        return depth == 0;
+    }
+
+    private static Boolean parseProxyTargetClassFlag(String spelling) {
+        if (spelling == null || spelling.isBlank()) return null;
+        try {
+            var attrs = LiteralConditionAnnotation.parse(spelling);
+            if (attrs.get("proxyTargetClass") instanceof LiteralConditionAnnotation.Bool b) {
+                return b.value();
+            }
+        } catch (RuntimeException ignored) {
+        }
+        String compact = spelling.replaceAll("\\s+", "");
+        if (compact.contains("proxyTargetClass=false")) return Boolean.FALSE;
+        if (compact.contains("proxyTargetClass=true")) return Boolean.TRUE;
+        return null;
+    }
+
+    private static boolean parseAspectJAdviceMode(String spelling) {
+        if (spelling == null || spelling.isBlank()) return false;
+        try {
+            var attrs = LiteralConditionAnnotation.parse(spelling);
+            if (attrs.get("mode") instanceof LiteralConditionAnnotation.Enums e) {
+                return e.names().stream().anyMatch(n -> n.endsWith("ASPECTJ"));
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return spelling.replaceAll("\\s+", "").contains("ASPECTJ");
+    }
+
+    private static String buildMethodSignature(
+            String methodName,
+            EntityIdentity memberId,
+            DeclarationRecord mDecl,
+            Map<EntityIdentity, List<EntityIdentity>> paramsByCallable,
+            Map<EntityIdentity, String> paramTypeByParamId) {
+        var params = paramsByCallable.get(memberId);
+        if (params != null && !params.isEmpty()) {
+            var types = new ArrayList<String>(params.size());
+            for (EntityIdentity pId : params) {
+                types.add(paramTypeByParamId.getOrDefault(pId, "?"));
+            }
+            return methodName + "(" + String.join(",", types) + ")";
+        }
+        String sp = mDecl.spelling();
+        int open = sp.indexOf('(');
+        int close = open >= 0 ? sp.indexOf(')', open + 1) : -1;
+        if (open >= 0 && close > open) {
+            String inside = sp.substring(open + 1, close).trim();
+            if (inside.isEmpty()) {
+                return methodName + "()";
+            }
+            return methodName + "(" + inside.replaceAll("\\s+", " ") + ")";
+        }
+        return methodName + "()";
+    }
+
+    private static boolean isTestFilePath(String path) {
+        if (path == null || path.isEmpty()) return false;
+        String norm = path.replace('\\', '/');
+        return norm.startsWith("src/test/") || norm.contains("/src/test/");
     }
 
     private record TypeSpanEntry(String classFqn, com.evolution.analysis.contract.source.SourceSpan span) {}
-    private record MethodSpanEntry(String classFqn, String methodName, com.evolution.analysis.contract.source.SourceSpan span) {}
+    private record MethodSpanEntry(String classFqn, String methodName, String signature, com.evolution.analysis.contract.source.SourceSpan span) {}
 
     private static boolean containsSpan(
             com.evolution.analysis.contract.source.SourceSpan outer,
@@ -708,10 +1215,26 @@ public final class SpringProxyTrapDetector {
             List<IntraClassCall> intraClassCalls,
             SpringAopMetadataExtractor.Result aopResult,
             ProxyModeTruth proxyModeTruth) {
+        return detectVariabilityAware(
+                snapshot, beanClasses, intraClassCalls, aopResult, proxyModeTruth, Set.of());
+    }
+
+    /**
+     * Variability-aware proxy trap detector with explicit AspectJ-woven concern exclusion
+     * ({@code AdviceMode.ASPECTJ}) and overload-safe method signature resolution.
+     */
+    public static Result detectVariabilityAware(
+            SnapshotIdentity snapshot,
+            List<BeanClassInfo> beanClasses,
+            List<IntraClassCall> intraClassCalls,
+            SpringAopMetadataExtractor.Result aopResult,
+            ProxyModeTruth proxyModeTruth,
+            Set<String> aspectJWeavedConcerns) {
         Objects.requireNonNull(snapshot, "snapshot");
         Objects.requireNonNull(proxyModeTruth, "proxyModeTruth");
         var safeClasses = beanClasses == null ? List.<BeanClassInfo>of() : beanClasses;
         var safeCalls = intraClassCalls == null ? List.<IntraClassCall>of() : intraClassCalls;
+        var wovenConcerns = aspectJWeavedConcerns == null ? Set.<String>of() : aspectJWeavedConcerns;
 
         // Index ADVISES_METHOD triggers per (classFqn, methodName) and PROXIED_BY_ASPECT per classFqn
         var advisedByMethod = new HashMap<String, Set<String>>();
@@ -729,11 +1252,15 @@ public final class SpringProxyTrapDetector {
         }
 
         var classByFqn = new HashMap<String, BeanClassInfo>();
-        var methodIndex = new HashMap<String, MethodInfo>();
+        var methodBySignature = new HashMap<String, MethodInfo>();
+        var methodsByName = new HashMap<String, List<MethodInfo>>();
         for (BeanClassInfo cls : safeClasses) {
             classByFqn.put(cls.classFqn(), cls);
             for (MethodInfo m : cls.methods()) {
-                methodIndex.put(cls.classFqn() + "#" + m.methodName(), m);
+                if (!m.signature().isEmpty()) {
+                    methodBySignature.put(cls.classFqn() + "#" + m.signature(), m);
+                }
+                methodsByName.computeIfAbsent(cls.classFqn() + "#" + m.methodName(), k -> new ArrayList<>()).add(m);
             }
         }
 
@@ -742,19 +1269,41 @@ public final class SpringProxyTrapDetector {
         // 1. Detect spring-aop-self-invocation-bypass (applies to both JDK Dynamic Proxy and CGLIB)
         for (IntraClassCall call : safeCalls) {
             if (!call.directSelfReceiver()) {
-                continue; // Calls through an injected proxy field (e.g. selfProxy.m()) do not bypass Spring AOP.
+                continue; // Calls through an injected proxy field (e.g. selfProxy.m()) or AopContext.currentProxy() do not bypass Spring AOP.
             }
             BeanClassInfo cls = classByFqn.get(call.classFqn());
-            MethodInfo target = methodIndex.get(call.classFqn() + "#" + call.targetMethod());
+            MethodInfo target = resolveTargetMethod(call, methodBySignature, methodsByName);
             if (target == null) continue;
             if (target.modifiers().contains("static")) continue;
 
+            MethodInfo caller = resolveCallerMethod(call, methodBySignature, methodsByName);
+            boolean sameMethod = !call.callerSignature().isEmpty() && !call.targetSignature().isEmpty()
+                    ? call.callerSignature().equals(call.targetSignature())
+                    : call.callerMethod().equals(call.targetMethod());
+
             var triggers = new TreeSet<String>();
-            collectProxyTriggerLabels(target.annotations(), triggers);
-            if (cls != null && !call.callerMethod().equals(call.targetMethod())) {
-                // Class-level @Transactional / @Async / @Cacheable also proxies public methods,
-                // except intra-class self-calls bypass it unless already intercepted at entry;
-                // method-level triggers or explicit ADVISES_METHOD always fire.
+            collectProxyTriggerLabels(target.annotations(), triggers, wovenConcerns);
+            if (cls != null && !sameMethod && !target.modifiers().contains("private")) {
+                var classTriggers = new TreeSet<String>();
+                collectProxyTriggerLabels(cls.classAnnotations(), classTriggers, wovenConcerns);
+                if (!classTriggers.isEmpty()) {
+                    boolean callerIsNonInterceptedEntry = caller == null
+                            || !caller.modifiers().contains("public")
+                            || caller.modifiers().contains("static")
+                            || hasAny(caller.annotations(), NON_INTERCEPTED_CALLER_ANNOTATIONS);
+                    for (String ct : classTriggers) {
+                        String simple = ct.startsWith("@") ? ct.substring(1) : ct;
+                        if (PER_INVOCATION_PROXY_CONCERNS.contains(simple)) {
+                            // @Async / @Cacheable / @Retryable on class level are bypassed by any intra-class self-call
+                            triggers.add(ct);
+                        } else if (ENTRY_ONLY_PROXY_CONCERNS.contains(simple)
+                                && callerIsNonInterceptedEntry
+                                && target.modifiers().contains("public")) {
+                            // Class-level @Transactional/@PreAuthorize on a public target bypassed when called from non-public/static/@PostConstruct
+                            triggers.add(ct);
+                        }
+                    }
+                }
             }
             triggers.addAll(advisedByMethod.getOrDefault(call.classFqn() + "#" + call.targetMethod(), Set.of()));
 
@@ -776,12 +1325,16 @@ public final class SpringProxyTrapDetector {
 
         // 2. Detect spring-cglib-private-final-trap AND variability-aware spring-jdk-dynamic-proxy-type-trap
         for (BeanClassInfo cls : safeClasses) {
-            boolean classHasProxyAnnotations = hasProxyTriggerAnnotation(cls.classAnnotations());
+            var filteredClassTriggers = new TreeSet<String>();
+            collectProxyTriggerLabels(cls.classAnnotations(), filteredClassTriggers, wovenConcerns);
+            boolean classHasProxyAnnotations = !filteredClassTriggers.isEmpty();
             boolean classProxied = proxiedClasses.contains(cls.classFqn())
                     || classHasProxyAnnotations
-                    || cls.methods().stream().anyMatch(m ->
-                            hasProxyTriggerAnnotation(m.annotations())
-                                    || advisedByMethod.containsKey(cls.classFqn() + "#" + m.methodName()));
+                    || cls.methods().stream().anyMatch(m -> {
+                        var mt = new TreeSet<String>();
+                        collectProxyTriggerLabels(m.annotations(), mt, wovenConcerns);
+                        return !mt.isEmpty() || advisedByMethod.containsKey(cls.classFqn() + "#" + m.methodName());
+                    });
             boolean classIsFinal = cls.classModifiers().contains("final");
             boolean hasBusinessInterfaces = !cls.implementedInterfaces().isEmpty();
 
@@ -831,13 +1384,13 @@ public final class SpringProxyTrapDetector {
                 if (!methodPrivate && !methodFinal && !classIsFinal) continue;
 
                 var triggers = new TreeSet<String>();
-                collectProxyTriggerLabels(m.annotations(), triggers);
+                collectProxyTriggerLabels(m.annotations(), triggers, wovenConcerns);
                 if (classProxied) {
                     collectRequestMappingLabels(m.annotations(), triggers);
                 }
                 triggers.addAll(advisedByMethod.getOrDefault(cls.classFqn() + "#" + m.methodName(), Set.of()));
                 if (classHasProxyAnnotations && (methodPrivate || methodFinal || classIsFinal)) {
-                    collectProxyTriggerLabels(cls.classAnnotations(), triggers);
+                    triggers.addAll(filteredClassTriggers);
                 }
 
                 // Trigger if method itself carries proxy/mapping/AOP triggers on a proxied bean,
@@ -873,9 +1426,41 @@ public final class SpringProxyTrapDetector {
         return new Result(digest, sortedFindings, List.of());
     }
 
+    private static MethodInfo resolveTargetMethod(
+            IntraClassCall call,
+            Map<String, MethodInfo> methodBySignature,
+            Map<String, List<MethodInfo>> methodsByName) {
+        if (!call.targetSignature().isEmpty()) {
+            MethodInfo exact = methodBySignature.get(call.classFqn() + "#" + call.targetSignature());
+            if (exact != null) return exact;
+        }
+        var candidates = methodsByName.getOrDefault(call.classFqn() + "#" + call.targetMethod(), List.of());
+        if (candidates.isEmpty()) return null;
+        if (candidates.size() == 1) return candidates.getFirst();
+        for (MethodInfo c : candidates) {
+            if (hasProxyTriggerAnnotation(c.annotations())) return c;
+        }
+        return candidates.getFirst();
+    }
+
+    private static MethodInfo resolveCallerMethod(
+            IntraClassCall call,
+            Map<String, MethodInfo> methodBySignature,
+            Map<String, List<MethodInfo>> methodsByName) {
+        if (!call.callerSignature().isEmpty()) {
+            MethodInfo exact = methodBySignature.get(call.classFqn() + "#" + call.callerSignature());
+            if (exact != null) return exact;
+        }
+        var candidates = methodsByName.getOrDefault(call.classFqn() + "#" + call.callerMethod(), List.of());
+        return candidates.size() == 1 ? candidates.getFirst() : null;
+    }
+
     private static boolean isDirectSelfInvocationReference(String refText, String methodName) {
         if (refText == null || refText.isBlank()) {
             return true;
+        }
+        if (refText.contains("AopContext.currentProxy")) {
+            return false;
         }
         String trimmed = refText.trim();
         int paren = trimmed.indexOf('(');
@@ -906,11 +1491,31 @@ public final class SpringProxyTrapDetector {
     }
 
     private static void collectProxyTriggerLabels(Set<String> anns, Set<String> out) {
+        collectProxyTriggerLabels(anns, out, Set.of());
+    }
+
+    private static void collectProxyTriggerLabels(
+            Set<String> anns,
+            Set<String> out,
+            Set<String> aspectJWeavedConcerns) {
         for (String a : anns) {
             if (PROXY_INTERCEPTED_ANNOTATIONS.contains(a) || PROXY_INTERCEPTED_SIMPLE_NAMES.contains(simpleName(a))) {
-                out.add("@" + simpleName(a));
+                String simple = simpleName(a);
+                if (!aspectJWeavedConcerns.isEmpty() && isConcernAspectJWeaved(simple, aspectJWeavedConcerns)) {
+                    continue;
+                }
+                out.add("@" + simple);
             }
         }
+    }
+
+    private static boolean isConcernAspectJWeaved(String simpleAnn, Set<String> aspectJWeavedConcerns) {
+        return switch (simpleAnn) {
+            case "Transactional" -> aspectJWeavedConcerns.contains("TRANSACTIONAL");
+            case "Cacheable", "CachePut", "CacheEvict" -> aspectJWeavedConcerns.contains("CACHING");
+            case "Async" -> aspectJWeavedConcerns.contains("ASYNC");
+            default -> false;
+        };
     }
 
     private static void collectRequestMappingLabels(Set<String> anns, Set<String> out) {

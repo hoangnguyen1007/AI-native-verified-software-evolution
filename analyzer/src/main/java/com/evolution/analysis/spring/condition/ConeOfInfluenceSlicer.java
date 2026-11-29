@@ -329,6 +329,15 @@ public final class ConeOfInfluenceSlicer {
         Objects.requireNonNull(user, "user");
         Objects.requireNonNull(supertypesByType, "supertypesByType");
 
+        var mergedSupertypes = new HashMap<String, Set<String>>();
+        scan.supertypesByType().forEach((k, v) ->
+                mergedSupertypes.computeIfAbsent(k, ignored -> new LinkedHashSet<>()).addAll(v));
+        supertypesByType.forEach((k, v) -> {
+            if (k != null && v != null) {
+                mergedSupertypes.computeIfAbsent(k, ignored -> new LinkedHashSet<>()).addAll(v);
+            }
+        });
+
         var knownClasses = new HashSet<String>(
                 scan.indexedClassFqns().size() + user.extraClasspathFqns().size() + user.userBeanTypeFqns().size() + 16);
         knownClasses.addAll(scan.indexedClassFqns());
@@ -348,6 +357,7 @@ public final class ConeOfInfluenceSlicer {
         var enabledPropTypes = new HashSet<String>();
         var producersByType = new HashMap<String, Set<String>>();
         var producersByName = new HashMap<String, Set<String>>();
+        var producersByAnnotation = new HashMap<String, Set<String>>();
         var beanDeclaringClass = new HashMap<String, String>();
         var allBeans = new ArrayList<BytecodeAutoConfigScanner.StarterBean>();
 
@@ -404,6 +414,9 @@ public final class ConeOfInfluenceSlicer {
 
             // Register @Configuration class itself and @EnableConfigurationProperties classes as type producers
             producersByType.computeIfAbsent(cfgFqn, ignored -> new LinkedHashSet<>()).add("cfg:" + cfgFqn);
+            for (String ann : scan.annotationsByType().getOrDefault(cfgFqn, Set.of())) {
+                producersByAnnotation.computeIfAbsent(ann, ignored -> new LinkedHashSet<>()).add("cfg:" + cfgFqn);
+            }
             for (String propClass : cfg.enabledConfigProperties()) {
                 enabledPropTypes.add(propClass);
                 producersByType.computeIfAbsent(propClass, ignored -> new LinkedHashSet<>()).add("cfg:" + cfgFqn);
@@ -417,14 +430,19 @@ public final class ConeOfInfluenceSlicer {
                 String beanId = beanNodeId(bean);
                 beanDeclaringClass.put(beanId, cfgFqn);
                 if (!PRIMITIVE_OR_OBJECT.contains(bean.returnTypeFqn())) {
-                    indexTypeAndSupertypes(bean.returnTypeFqn(), beanId, supertypesByType, producersByType);
+                    indexTypeAndSupertypes(bean.returnTypeFqn(), beanId, mergedSupertypes, producersByType);
+                    indexTypeAnnotations(bean.returnTypeFqn(), beanId, mergedSupertypes,
+                            scan.annotationsByType(), producersByAnnotation);
+                }
+                for (String mAnn : bean.methodAnnotations()) {
+                    producersByAnnotation.computeIfAbsent(mAnn, ignored -> new LinkedHashSet<>()).add(beanId);
                 }
                 // Method-level and class-level @ConditionalOnMissingBean explicit targets signal polymorphic supertype
                 for (String missingTarget : extractExplicitMissingBeanTypes(bean.conditions())) {
-                    indexTypeAndSupertypes(missingTarget, beanId, supertypesByType, producersByType);
+                    indexTypeAndSupertypes(missingTarget, beanId, mergedSupertypes, producersByType);
                 }
                 for (String missingTarget : cfgMissingBeanTypes) {
-                    indexTypeAndSupertypes(missingTarget, beanId, supertypesByType, producersByType);
+                    indexTypeAndSupertypes(missingTarget, beanId, mergedSupertypes, producersByType);
                 }
                 for (String bName : bean.beanNames()) {
                     producersByName.computeIfAbsent(bName, ignored -> new LinkedHashSet<>()).add(beanId);
@@ -443,7 +461,7 @@ public final class ConeOfInfluenceSlicer {
             for (var cond : cfg.conditions()) {
                 collectDirectedCondition(
                         cfgFqn, null, null, cond, knownClasses,
-                        producersByType, producersByName, beanDeclaringClass, vars, deps);
+                        producersByType, producersByName, producersByAnnotation, beanDeclaringClass, vars, deps);
                 if (isBeanStateCondition(cond)) {
                     hasBeanStateCond = true;
                 }
@@ -477,22 +495,38 @@ public final class ConeOfInfluenceSlicer {
             for (var cond : bean.conditions()) {
                 collectDirectedCondition(
                         bean.declaringClassFqn(), bId, bean.returnTypeFqn(), cond, knownClasses,
-                        producersByType, producersByName, beanDeclaringClass, vars, deps);
+                        producersByType, producersByName, producersByAnnotation, beanDeclaringClass, vars, deps);
                 if (isBeanStateCondition(cond)) {
                     hasBeanStateOrParamDep = true;
                 }
             }
 
-            // Sound @Bean method parameter dependency closure
-            for (String rawParam : bean.parameterTypeFqns()) {
+            // Sound @Bean method parameter dependency closure (including generic Signature element types)
+            var rawParams = bean.parameterTypeFqns();
+            var genericParams = bean.genericParameterTypeFqns();
+            for (int i = 0; i < rawParams.size(); i++) {
+                String rawParam = rawParams.get(i);
                 String baseType = stripArraySuffix(rawParam);
                 if (PRIMITIVE_OR_OBJECT.contains(baseType) || CONTAINER_INFRASTRUCTURE_TYPES.contains(baseType)) {
                     continue;
                 }
                 if (ERASED_COLLECTION_OR_PROVIDER_TYPES.contains(baseType)) {
-                    // Erased ObjectProvider<T>/List<T>/Optional<T>: record explicit marker (no silent omission)
-                    // and conservatively depend on upstream ordered configs.
-                    vars.add("erased-param:" + bId + ":" + baseType);
+                    String genericElem = i < genericParams.size() ? genericParams.get(i) : "";
+                    if (!genericElem.isEmpty()
+                            && !PRIMITIVE_OR_OBJECT.contains(genericElem)
+                            && !CONTAINER_INFRASTRUCTURE_TYPES.contains(genericElem)) {
+                        for (String pId : producersByType.getOrDefault(genericElem, Set.of())) {
+                            if (!pId.equals(bId)) {
+                                deps.add(pId);
+                            }
+                        }
+                        if (!enabledPropTypes.contains(genericElem)) {
+                            vars.add("bean:" + genericElem);
+                        }
+                    } else {
+                        // Unresolved generic ObjectProvider<T>/List<T>/Optional<T>: record explicit marker (no silent omission)
+                        vars.add("erased-param:" + bId + ":" + baseType);
+                    }
                     hasBeanStateOrParamDep = true;
                     continue;
                 }
@@ -606,6 +640,32 @@ public final class ConeOfInfluenceSlicer {
         }
     }
 
+    private static void indexTypeAnnotations(
+            String typeFqn,
+            String producerId,
+            Map<String, Set<String>> supertypesByType,
+            Map<String, Set<String>> annotationsByType,
+            Map<String, Set<String>> producersByAnnotation) {
+        if (typeFqn == null || typeFqn.isBlank() || PRIMITIVE_OR_OBJECT.contains(typeFqn)) {
+            return;
+        }
+        var queue = new ArrayDeque<String>();
+        var seen = new HashSet<String>();
+        queue.add(typeFqn);
+        seen.add(typeFqn);
+        while (!queue.isEmpty()) {
+            String cur = queue.poll();
+            for (String ann : annotationsByType.getOrDefault(cur, Set.of())) {
+                producersByAnnotation.computeIfAbsent(ann, ignored -> new LinkedHashSet<>()).add(producerId);
+            }
+            for (String sup : supertypesByType.getOrDefault(cur, Set.of())) {
+                if (sup != null && !sup.isBlank() && !PRIMITIVE_OR_OBJECT.contains(sup) && seen.add(sup)) {
+                    queue.add(sup);
+                }
+            }
+        }
+    }
+
     private static Set<String> extractExplicitMissingBeanTypes(
             List<BytecodeAutoConfigScanner.ConditionAnnotation> conditions) {
         var targets = new LinkedHashSet<String>();
@@ -693,6 +753,7 @@ public final class ConeOfInfluenceSlicer {
             Set<String> knownClasses,
             Map<String, Set<String>> producersByType,
             Map<String, Set<String>> producersByName,
+            Map<String, Set<String>> producersByAnnotation,
             Map<String, String> beanDeclaringClass,
             Set<String> varsOut,
             Set<String> depsOut) {
@@ -798,6 +859,11 @@ public final class ConeOfInfluenceSlicer {
             }
             for (String ann : annotationTargets) {
                 varsOut.add("bean-ann:" + ann);
+                for (String pId : producersByAnnotation.getOrDefault(ann, Set.of())) {
+                    if (isAllowedProducerTarget(pId, selfBeanId, classFqn, beanDeclaringClass)) {
+                        depsOut.add(pId);
+                    }
+                }
             }
             for (String c : containerTargets) {
                 varsOut.add("bean:" + c);

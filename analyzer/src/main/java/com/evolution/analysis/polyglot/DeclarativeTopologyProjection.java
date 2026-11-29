@@ -98,8 +98,13 @@ public final class DeclarativeTopologyProjection {
     private static final Set<String> DATASTORE_WELL_KNOWN_PORTS = Set.of(
             "6379", "5432", "3306", "27017", "11211", "9042", "5984", "7687");
 
+    private static final Set<String> RABBIT_WELL_KNOWN_PORTS = Set.of("5672", "5671", "15672");
+    private static final Set<String> KAFKA_WELL_KNOWN_PORTS = Set.of("9092", "9093", "29092");
+    private static final Set<String> NATS_WELL_KNOWN_PORTS = Set.of("4222");
+    private static final Set<String> ACTIVEMQ_WELL_KNOWN_PORTS = Set.of("61616");
+
     private static final Set<String> BROKER_WELL_KNOWN_PORTS = Set.of(
-            "5672", "9092", "4222", "61616");
+            "5672", "5671", "15672", "9092", "9093", "29092", "4222", "61616");
 
     private static final Set<String> SMTP_WELL_KNOWN_PORTS = Set.of(
             "25", "465", "587", "1025", "2525");
@@ -394,22 +399,49 @@ public final class DeclarativeTopologyProjection {
         boolean isBroker(ServiceEntry se) {
             if (se == null || se.hasCodeBuild()) return false;
             String n = se.canonicalName();
-            String img = imageOf(se).toLowerCase(Locale.ROOT);
             return matchesAnyToken(n, BROKER_TOKENS)
-                    || img.contains("rabbitmq") || img.contains("kafka") || img.contains("nats") || img.contains("activemq")
+                    || hasToken(n, "amqp")
+                    || hasAnyImageToken(se, Set.of("rabbitmq", "rabbit", "amqp", "kafka", "nats", "activemq"))
                     || hasAnyPort(se, BROKER_WELL_KNOWN_PORTS);
         }
 
         String brokerProtocolOf(ServiceEntry broker) {
             if (broker == null) return "";
-            String combined = (broker.canonicalName() + " " + imageOf(broker)).toLowerCase(Locale.ROOT);
-            if (combined.contains("rabbitmq") || combined.contains("amqp") || hasToken(broker.canonicalName(), "rabbit")) {
+            String n = broker.canonicalName();
+            if (hasToken(n, "rabbitmq") || hasToken(n, "rabbit") || hasToken(n, "amqp")
+                    || hasAnyImageToken(broker, Set.of("rabbitmq", "rabbit", "amqp"))
+                    || hasAnyPort(broker, RABBIT_WELL_KNOWN_PORTS)) {
                 return "RABBITMQ";
             }
-            if (combined.contains("kafka")) return "KAFKA";
-            if (combined.contains("nats")) return "NATS";
-            if (combined.contains("redis")) return "REDIS";
+            if (hasToken(n, "kafka") || hasImageToken(broker, "kafka")
+                    || hasAnyPort(broker, KAFKA_WELL_KNOWN_PORTS)) {
+                return "KAFKA";
+            }
+            if (hasToken(n, "nats") || hasImageToken(broker, "nats")
+                    || hasAnyPort(broker, NATS_WELL_KNOWN_PORTS)) {
+                return "NATS";
+            }
+            if (hasToken(n, "activemq") || hasImageToken(broker, "activemq")
+                    || hasAnyPort(broker, ACTIVEMQ_WELL_KNOWN_PORTS)) {
+                return "ACTIVEMQ";
+            }
+            if (hasToken(n, "redis") || hasImageToken(broker, "redis")
+                    || hasAnyPort(broker, Set.of("6379"))) {
+                return "REDIS";
+            }
             return "";
+        }
+
+        boolean hasImageToken(ServiceEntry se, String token) {
+            return imageTokens(imageOf(se)).contains(token);
+        }
+
+        boolean hasAnyImageToken(ServiceEntry se, Set<String> wanted) {
+            Set<String> tokens = imageTokens(imageOf(se));
+            for (String w : wanted) {
+                if (tokens.contains(w)) return true;
+            }
+            return false;
         }
 
         boolean isPureBrokerConsumer(ServiceEntry caller, ServiceEntry broker) {
@@ -451,12 +483,13 @@ public final class DeclarativeTopologyProjection {
 
         boolean isKafka(ServiceEntry se) {
             return se != null && (hasToken(se.canonicalName(), "kafka")
-                    || imageOf(se).toLowerCase(Locale.ROOT).contains("kafka"));
+                    || hasImageToken(se, "kafka")
+                    || hasAnyPort(se, KAFKA_WELL_KNOWN_PORTS));
         }
 
         boolean isZookeeper(ServiceEntry se) {
             return se != null && (hasToken(se.canonicalName(), "zookeeper")
-                    || imageOf(se).toLowerCase(Locale.ROOT).contains("zookeeper"));
+                    || hasImageToken(se, "zookeeper"));
         }
 
         boolean isEurekaDisabled(ServiceEntry se) {
@@ -567,6 +600,7 @@ public final class DeclarativeTopologyProjection {
         var starterSites = new ArrayList<StarterSite>();
         var eventProducerProtosByDir = new HashMap<String, Set<String>>();
         var eventConsumerProtosByDir = new HashMap<String, Set<String>>();
+        var amqpFactDirs = new HashSet<String>();
         var packagingByDir = new HashMap<String, String>();
         var executableDirs = new HashSet<String>();
         var descriptorTestProjectDirs = new HashSet<String>();
@@ -713,6 +747,11 @@ public final class DeclarativeTopologyProjection {
                         String proto = str(attrs.get("protocol")).toUpperCase(Locale.ROOT);
                         eventConsumerProtosByDir.computeIfAbsent(dir, k -> new TreeSet<>())
                                 .add(proto.isEmpty() ? "EVENT_BUS" : proto);
+                    }
+                }
+                case "SOURCE_AMQP_QUEUE", "SOURCE_AMQP_EXCHANGE", "SOURCE_AMQP_BINDING" -> {
+                    if (!Boolean.TRUE.equals(fact.get("recovered")) && !dir.isEmpty()) {
+                        amqpFactDirs.add(dir);
                     }
                 }
                 default -> {}
@@ -1773,12 +1812,14 @@ public final class DeclarativeTopologyProjection {
                     }
                 }
 
-                // Stream consumers (Turbine Stream / Zipkin Stream Server) reading from concrete broker
+                // Stream consumers (Turbine Stream / Zipkin Stream Server) reading from evidence-verified broker
                 if (roles.isStreamConsumer(src)) {
                     ContentDigest streamRoleProof = findRoleProofFast(roleProofByDirAndRole, src.dirPrefix(),
                             Set.of("TURBINE_STREAM", "ZIPKIN_STREAM_SERVER"));
                     if (streamRoleProof == null) streamRoleProof = modStarters.get("turbine-stream");
-                    ServiceEntry broker = existingRabbit != null ? existingRabbit : existingKafka;
+                    ServiceEntry broker = selectStreamConsumerBroker(
+                            src, modStarters, roles, amqpFactDirs,
+                            leafBuildServices.values(), startersByService, existingRabbit, existingKafka);
                     if (streamRoleProof != null && broker != null && !src.nodeId().equals(broker.nodeId())) {
                         recordOrientedEdge(profile, pendingEdges, existingCalls, infraAppLayersByNodeId, src, broker,
                                 streamRoleProof, "STARTER_STREAM_CONSUMER", "DERIVED_DFD_POLICY", "DFD_POLICY", true,
@@ -2769,8 +2810,8 @@ public final class DeclarativeTopologyProjection {
                 if (imgTok.isEmpty()) continue;
                 ServiceEntry found = null;
                 for (var se : infraEntries.values()) {
-                    String img = roles.imageOf(se).toLowerCase(Locale.ROOT);
-                    if (!img.isEmpty() && img.contains(imgTok)) {
+                    String img = roles.imageOf(se);
+                    if (!img.isEmpty() && imageTokenMatches(img, imgTok)) {
                         if (found != null && !found.nodeId().equals(se.nodeId())) {
                             found = null;
                             break;
@@ -2863,8 +2904,8 @@ public final class DeclarativeTopologyProjection {
                 ServiceEntry found = null;
                 for (var se : servicesByName.values()) {
                     if (se.hasCodeBuild()) continue;
-                    String img = roles.imageOf(se).toLowerCase(Locale.ROOT);
-                    if (!img.isEmpty() && img.contains(imgTok)) {
+                    String img = roles.imageOf(se);
+                    if (!img.isEmpty() && imageTokenMatches(img, imgTok)) {
                         if (found != null && !found.nodeId().equals(se.nodeId())) {
                             found = null;
                             break;
@@ -2876,6 +2917,110 @@ public final class DeclarativeTopologyProjection {
             }
         }
         return null;
+    }
+
+    private static ServiceEntry selectStreamConsumerBroker(
+            ServiceEntry src,
+            Map<String, ContentDigest> modStarters,
+            RoleContext roles,
+            Set<String> amqpFactDirs,
+            Collection<ServiceEntry> buildServices,
+            Map<String, Map<String, ContentDigest>> startersByService,
+            ServiceEntry existingRabbit,
+            ServiceEntry existingKafka) {
+        boolean srcKafka = modStarters.containsKey("stream-kafka") || modStarters.containsKey("kafka");
+        boolean srcRabbit = modStarters.containsKey("stream-rabbit")
+                || modStarters.containsKey("hystrix-stream")
+                || modStarters.containsKey("bus-amqp")
+                || modStarters.containsKey("amqp");
+        if (srcKafka && !srcRabbit) {
+            return existingKafka;
+        }
+        if (srcRabbit && !srcKafka) {
+            return existingRabbit;
+        }
+        var cons = roles.eventConsumerProtosByNodeId.getOrDefault(src.nodeId(), Set.of());
+        var prods = roles.eventProducerProtosByNodeId.getOrDefault(src.nodeId(), Set.of());
+        boolean protoKafka = cons.contains("KAFKA") || prods.contains("KAFKA");
+        boolean protoRabbit = cons.contains("RABBITMQ") || prods.contains("RABBITMQ");
+        if (protoKafka && !protoRabbit) {
+            return existingKafka;
+        }
+        if (protoRabbit && !protoKafka) {
+            return existingRabbit;
+        }
+        if (!src.dirPrefix().isEmpty() && amqpFactDirs.contains(src.dirPrefix())) {
+            return existingRabbit;
+        }
+        // Inspect upstream circuit-breaker / stream producer starters when consumer itself only declares turbine-stream/zipkin-stream.
+        boolean upstreamRabbit = false;
+        boolean upstreamKafka = false;
+        for (ServiceEntry other : buildServices) {
+            if (other.nodeId().equals(src.nodeId())) continue;
+            var otherStarters = startersByService.getOrDefault(other.nodeId(), Map.of());
+            if (otherStarters.containsKey("hystrix-stream")
+                    || otherStarters.containsKey("stream-rabbit")
+                    || otherStarters.containsKey("amqp")
+                    || (otherStarters.containsKey("bus-amqp") && roles.hasRole(other, "CIRCUIT_BREAKER"))) {
+                upstreamRabbit = true;
+            }
+            if (otherStarters.containsKey("stream-kafka") || otherStarters.containsKey("kafka")) {
+                upstreamKafka = true;
+            }
+        }
+        if (upstreamRabbit && !upstreamKafka) {
+            return existingRabbit;
+        }
+        if (upstreamKafka && !upstreamRabbit) {
+            return existingKafka;
+        }
+        if (existingRabbit != null && existingKafka == null) {
+            return existingRabbit;
+        }
+        if (existingKafka != null && existingRabbit == null) {
+            return existingKafka;
+        }
+        return null;
+    }
+
+    private static boolean imageTokenMatches(String rawImage, String wantedToken) {
+        if (wantedToken == null || wantedToken.isEmpty()) return false;
+        Set<String> tokens = imageTokens(rawImage);
+        if (tokens.contains(wantedToken)) {
+            return true;
+        }
+        return "postgres".equals(wantedToken) && tokens.contains("postgresql");
+    }
+
+    private static Set<String> imageTokens(String rawImage) {
+        if (rawImage == null || rawImage.isBlank()) {
+            return Set.of();
+        }
+        String s = rawImage.trim().toLowerCase(Locale.ROOT);
+        int at = s.indexOf('@');
+        if (at >= 0) {
+            s = s.substring(0, at);
+        }
+        int lastSlash = s.lastIndexOf('/');
+        int colonAfterSlash = s.indexOf(':', lastSlash + 1);
+        if (colonAfterSlash >= 0) {
+            s = s.substring(0, colonAfterSlash);
+        }
+        int firstSlash = s.indexOf('/');
+        if (firstSlash > 0) {
+            String firstSeg = s.substring(0, firstSlash);
+            if (firstSeg.contains(".") || firstSeg.contains(":") || "localhost".equals(firstSeg)) {
+                s = s.substring(firstSlash + 1);
+            }
+        }
+        String[] parts = s.split("[/\\\\_.:-]+");
+        var tokens = new HashSet<String>(parts.length);
+        for (String part : parts) {
+            if (!part.isBlank()) {
+                tokens.add(part);
+            }
+        }
+        return tokens;
     }
 
     private static String imageSearchToken(String infraName) {

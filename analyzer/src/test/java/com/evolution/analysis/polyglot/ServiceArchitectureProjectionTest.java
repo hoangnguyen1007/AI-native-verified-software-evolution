@@ -1400,6 +1400,73 @@ class ServiceArchitectureProjectionTest {
         assertEquals(dfdEdgesBefore, dfdStore.records("edges", GraphSnapshotCodec::edge));
     }
 
+    @Test
+    void streamConsumerHonorsStreamKafkaStarterAndIgnoresAmqproxySubstringFalseMatch() throws Exception {
+        var s = newMemoryStore();
+        putNode(s, root, id("bc-mon"), "BUILD_COMPONENT",
+                GraphEvidence.capture("polyglot.build-component", Map.of("id", "stream-monitor", "directory", "stream-monitor")));
+        putNode(s, root, id("r-ts"), "SOURCE_SPRING_CLOUD_ROLE",
+                GraphEvidence.capture("polyglot.source-syntax", Map.of("fields", Map.of(
+                        "path", b64("stream-monitor/src/Monitor.java"),
+                        "fact", Map.of("name", "TURBINE_STREAM", "attributes", Map.of("role", "TURBINE_STREAM"))))));
+        putNode(s, root, id("st-ts"), "SOURCE_INFRA_DEPENDENCY_STARTER",
+                GraphEvidence.capture("polyglot.source-syntax", Map.of("fields", Map.of(
+                        "path", b64("stream-monitor/pom.xml"),
+                        "fact", Map.of("name", "turbine-stream", "attributes", Map.of("starter", "turbine-stream"))))));
+        putNode(s, root, id("st-kafka"), "SOURCE_INFRA_DEPENDENCY_STARTER",
+                GraphEvidence.capture("polyglot.source-syntax", Map.of("fields", Map.of(
+                        "path", b64("stream-monitor/pom.xml"),
+                        "fact", Map.of("name", "stream-kafka", "attributes", Map.of("starter", "stream-kafka"))))));
+        // Include BOTH rabbitmq and kafka compose declarations plus a non-broker proxy named/imaged `amqproxy`
+        putNode(s, root, id("dc-r"), "SOURCE_DECLARATION",
+                GraphEvidence.capture("polyglot.source-syntax", Map.of("fields", Map.of(
+                        "document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "rabbitmq", "span", Map.of("start", 1, "end", 2), "attributes", Map.of())))));
+        putNode(s, root, id("img-r"), "SOURCE_INFRA_BASE_IMAGE",
+                GraphEvidence.capture("polyglot.source-syntax", Map.of("fields", Map.of(
+                        "document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("owner", "1:2", "name", "rabbitmq:3-management", "attributes", Map.of("image", "rabbitmq:3-management"))))));
+        putNode(s, root, id("dc-k"), "SOURCE_DECLARATION",
+                GraphEvidence.capture("polyglot.source-syntax", Map.of("fields", Map.of(
+                        "document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "kafka", "span", Map.of("start", 3, "end", 4), "attributes", Map.of())))));
+        putNode(s, root, id("img-k"), "SOURCE_INFRA_BASE_IMAGE",
+                GraphEvidence.capture("polyglot.source-syntax", Map.of("fields", Map.of(
+                        "document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("owner", "3:4", "name", "confluentinc/cp-kafka:7.5", "attributes", Map.of("image", "confluentinc/cp-kafka:7.5"))))));
+        putNode(s, root, id("amqproxy-decl"), "SOURCE_DECLARATION",
+                GraphEvidence.capture("polyglot.source-syntax", Map.of("fields", Map.of(
+                        "document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "amqproxy", "span", Map.of("start", 5, "end", 6), "attributes", Map.of())))));
+        putNode(s, root, id("img-amqproxy"), "SOURCE_INFRA_BASE_IMAGE",
+                GraphEvidence.capture("polyglot.source-syntax", Map.of("fields", Map.of(
+                        "document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("owner", "5:6", "name", "cloudamqp/amqproxy:1.0", "attributes", Map.of("image", "cloudamqp/amqproxy:1.0"))))));
+
+        DeclarativeTopologyProjection.project(s, root, ServiceArchitectureProjection.ProjectionProfile.DFD_EXPORT, () -> false);
+
+        var pairs = declarativePairs(s);
+        assertTrue(hasDeclarativeEdgeWithTrust(s, "kafka", "stream-monitor", "DERIVED_DFD_POLICY"),
+                "TURBINE_STREAM + stream-kafka starter must wire to kafka, got: " + pairs);
+        assertFalse(pairs.contains("rabbitmq->stream-monitor") || pairs.contains("stream-monitor->rabbitmq"),
+                "stream-kafka consumer must NOT fall back to rabbitmq: " + pairs);
+        // Verify amqproxy was NOT classified with broker protocol RABBITMQ
+        var evs = s.records("evidence", GraphSnapshotCodec::evidence);
+        for (var n : s.records("nodes", GraphSnapshotCodec::node).values()) {
+            if (!"INFRA_COMPONENT".equals(n.kind())) continue;
+            for (var ref : n.evidence()) {
+                var ev = evs.get(ref.value());
+                if (ev != null && "architecture.infra-component".equals(ev.family())) {
+                    var obj = GraphJson.object(GraphJson.read(ev.canonicalJson(), GraphJson.Limits.defaults()));
+                    if ("amqproxy".equals(obj.get("name"))) {
+                        assertNotEquals("MESSAGE_BROKER", obj.get("role"),
+                                "amqproxy image must not be tokenized as amqp/rabbitmq broker");
+                    }
+                }
+            }
+        }
+    }
+
     private static String nodeConcordance(KnowledgeGraph.Node node, Map<String, GraphEvidence> evs) {
         assertNotNull(node);
         for (var ref : node.evidence()) {

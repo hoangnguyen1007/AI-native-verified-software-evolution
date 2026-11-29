@@ -441,7 +441,8 @@ public final class UniversalIngestionPipeline {
                 validationMode);
         var build = SpringBuildContext.fromExactRequest(request, pipeline.sourceIngestion().identity());
         var normalized = SourceToSpringPlan.normalize(build, source, unit.components().orElseThrow(),
-                unit.constructors().orElseThrow(), scope, limit, validationMode);
+                unit.constructors().orElseThrow(), scope, limit, validationMode,
+                SourceToSpringPlan.SupplementalInputs.ofConfig(input.configuration()));
         var inherited = workspace.gaps(pipeline.gaps());
         inherited.addAll(normalized.gaps());
         var gapRows = workspace.<CapabilityGapRecord>list();
@@ -467,7 +468,8 @@ public final class UniversalIngestionPipeline {
         var build = SpringBuildContext.fromExactRequest(request, pipeline.sourceIngestion().identity());
         var normalized = SourceToSpringPlan.normalizeAutoScoped(build, source, unit.components().orElseThrow(),
                 unit.constructors().orElseThrow(),
-                container, scopeEvidence, validationMode, limit);
+                container, scopeEvidence, validationMode, limit,
+                SourceToSpringPlan.SupplementalInputs.ofConfig(input.configuration()));
         var inherited = workspace.gaps(pipeline.gaps());
         inherited.addAll(normalized.gaps());
         var gapRows = workspace.<CapabilityGapRecord>list();

@@ -59,7 +59,8 @@ public final class ClosedLoopRepairOrchestrator {
             int maxRefactoringIterations,
             int augmentationVariants,
             int totalPatchBudget,
-            double qmoodUnderstandabilityFloorPercent) {
+            double qmoodUnderstandabilityFloorPercent,
+            boolean allowUntestedOverride) {
         public LoopConfig {
             mode = mode == null ? LoopMode.APR : mode;
             maxOuterRestarts = Math.max(1, Math.min(APR_MAX_OUTER_RESTARTS, maxOuterRestarts));
@@ -69,16 +70,28 @@ public final class ClosedLoopRepairOrchestrator {
             totalPatchBudget = Math.max(1, Math.min(MAX_TOTAL_PATCH_BUDGET, totalPatchBudget));
         }
 
+        public LoopConfig(
+                LoopMode mode,
+                int maxOuterRestarts,
+                int maxInnerTurns,
+                int maxRefactoringIterations,
+                int augmentationVariants,
+                int totalPatchBudget,
+                double qmoodUnderstandabilityFloorPercent) {
+            this(mode, maxOuterRestarts, maxInnerTurns, maxRefactoringIterations,
+                    augmentationVariants, totalPatchBudget, qmoodUnderstandabilityFloorPercent, false);
+        }
+
         public static LoopConfig aprDefault() {
             return new LoopConfig(LoopMode.APR, APR_MAX_OUTER_RESTARTS, APR_MAX_INNER_TURNS,
                     REFACTORING_MAX_ITERATIONS, MAX_AUGMENTATION_VARIANTS, MAX_TOTAL_PATCH_BUDGET,
-                    QmoodQualityModel.DEFAULT_UNDERSTANDABILITY_FLOOR_PERCENT);
+                    QmoodQualityModel.DEFAULT_UNDERSTANDABILITY_FLOOR_PERCENT, false);
         }
 
         public static LoopConfig refactoringDefault() {
             return new LoopConfig(LoopMode.ARCHITECTURAL_REFACTORING, 1, 1,
                     REFACTORING_MAX_ITERATIONS, 5, MAX_TOTAL_PATCH_BUDGET,
-                    QmoodQualityModel.DEFAULT_UNDERSTANDABILITY_FLOOR_PERCENT);
+                    QmoodQualityModel.DEFAULT_UNDERSTANDABILITY_FLOOR_PERCENT, false);
         }
     }
 
@@ -160,9 +173,26 @@ public final class ClosedLoopRepairOrchestrator {
             boolean astPurityPassed,
             Optional<AstRefactoringPurityVerifier.VerificationResult> astPurity,
             boolean allFourGatesPassed,
-            List<String> gateFailures) {
+            List<String> gateFailures,
+            boolean provisionalUntested) {
         public FourGateEvaluation {
             gateFailures = List.copyOf(gateFailures == null ? List.of() : gateFailures);
+        }
+
+        public FourGateEvaluation(
+                PatchCandidate candidate,
+                boolean springPreserved,
+                boolean behavioralAcceptable,
+                BehavioralDiffService.BehavioralVerdict behavioralVerdict,
+                boolean qmoodGuardPassed,
+                Optional<QmoodQualityModel.GuardResult> qmoodGuard,
+                boolean astPurityPassed,
+                Optional<AstRefactoringPurityVerifier.VerificationResult> astPurity,
+                boolean allFourGatesPassed,
+                List<String> gateFailures) {
+            this(candidate, springPreserved, behavioralAcceptable, behavioralVerdict,
+                    qmoodGuardPassed, qmoodGuard, astPurityPassed, astPurity,
+                    allFourGatesPassed, gateFailures, false);
         }
     }
 
@@ -253,9 +283,23 @@ public final class ClosedLoopRepairOrchestrator {
                     }
                     SandboxRoundOutcome outcome = sandboxEvaluator.evaluate(cand);
                     if (outcome.plausible()) {
-                        firstPlausible = cand;
-                        plausibleEvaluations.add(evaluateFourGates(cand, outcome, qmoodBefore, config.qmoodUnderstandabilityFloorPercent()));
-                        break outerLoop;
+                        FourGateEvaluation eval = evaluateFourGates(
+                                cand, outcome, qmoodBefore,
+                                config.qmoodUnderstandabilityFloorPercent(),
+                                config.allowUntestedOverride());
+                        plausibleEvaluations.add(eval);
+                        if (firstPlausible == null) {
+                            firstPlausible = cand;
+                        }
+                        if (eval.allFourGatesPassed()) {
+                            firstPlausible = cand;
+                            break outerLoop;
+                        }
+                        feedback = Optional.of(new CapturedRepair.ClosedLoopFeedback(
+                                totalAttempts, 0, 0, List.of(),
+                                "DETERMINISTIC_GATE_REJECTED: " + String.join("; ", eval.gateFailures()),
+                                eval.gateFailures(), List.of(), List.of()));
+                        continue;
                     }
                     feedback = Optional.of(outcome.toClosedLoopFeedback(totalAttempts));
                 }
@@ -279,7 +323,10 @@ public final class ClosedLoopRepairOrchestrator {
                 }
                 SandboxRoundOutcome outcome = sandboxEvaluator.evaluate(cand);
                 if (outcome.plausible()) {
-                    FourGateEvaluation eval = evaluateFourGates(cand, outcome, qmoodBefore, config.qmoodUnderstandabilityFloorPercent());
+                    FourGateEvaluation eval = evaluateFourGates(
+                            cand, outcome, qmoodBefore,
+                            config.qmoodUnderstandabilityFloorPercent(),
+                            config.allowUntestedOverride());
                     plausibleEvaluations.add(eval);
                     if (eval.allFourGatesPassed()) {
                         firstPlausible = cand;
@@ -315,7 +362,9 @@ public final class ClosedLoopRepairOrchestrator {
                         SandboxRoundOutcome vOut = sandboxEvaluator.evaluate(v);
                         if (vOut.plausible()) {
                             plausibleEvaluations.add(evaluateFourGates(
-                                    v, vOut, qmoodBefore, config.qmoodUnderstandabilityFloorPercent()));
+                                    v, vOut, qmoodBefore,
+                                    config.qmoodUnderstandabilityFloorPercent(),
+                                    config.allowUntestedOverride()));
                         }
                     }
                 }
@@ -374,37 +423,68 @@ public final class ClosedLoopRepairOrchestrator {
                 null);
     }
 
-    /** Evaluates Evo's 4 Deterministic Gates on a single plausible candidate patch. */
+    /** Evaluates Evo's 4 Deterministic Gates (fail-closed) on a single plausible candidate patch. */
     public static FourGateEvaluation evaluateFourGates(
             PatchCandidate candidate,
             SandboxRoundOutcome outcome,
             Optional<QmoodQualityModel.QmoodSnapshot> qmoodBefore,
             double understandabilityFloorPercent) {
+        return evaluateFourGates(candidate, outcome, qmoodBefore, understandabilityFloorPercent, false);
+    }
+
+    /**
+     * Evaluates Evo's 4 Deterministic Gates with fail-closed enforcement on missing gate reports
+     * and {@code UNKNOWN_UNTESTED} behavioral verdicts (unless {@code allowUntestedOverride == true},
+     * which accepts {@code UNKNOWN_UNTESTED} as {@code provisionalUntested=true}).
+     */
+    public static FourGateEvaluation evaluateFourGates(
+            PatchCandidate candidate,
+            SandboxRoundOutcome outcome,
+            Optional<QmoodQualityModel.QmoodSnapshot> qmoodBefore,
+            double understandabilityFloorPercent,
+            boolean allowUntestedOverride) {
         var failures = new ArrayList<String>();
 
-        // Gate 1: SpringPreservationChecker == PRESERVED (or NOT_APPLICABLE when non-Spring)
-        boolean springOk = true;
-        if (outcome.springPreservation().isPresent()) {
+        // Gate 1: SpringPreservationChecker == PRESERVED or NOT_APPLICABLE (fail-closed when missing)
+        boolean springOk = false;
+        if (outcome.springPreservation().isEmpty()) {
+            failures.add("SPRING_PRESERVATION_MISSING: SpringPreservationReport required");
+        } else {
             var sp = outcome.springPreservation().orElseThrow();
-            springOk = sp.status() != SpringPreservationChecker.Status.DRIFT_DETECTED;
+            springOk = sp.status() == SpringPreservationChecker.Status.PRESERVED
+                    || sp.status() == SpringPreservationChecker.Status.NOT_APPLICABLE;
             if (!springOk) {
                 failures.add("SPRING_PRESERVATION_" + sp.status().name() + ": " + sp.summary());
             }
         }
 
-        // Gate 2: BehavioralDiffService == EQUIVALENT_ON_BOUNDED_CHECKS (UNKNOWN_UNTESTED honestly preserved)
+        // Gate 2: BehavioralDiffService == EQUIVALENT_ON_BOUNDED_CHECKS (UNKNOWN_UNTESTED fails closed unless overridden)
         BehavioralDiffService.BehavioralVerdict behVerdict = outcome.behavioralDiff()
                 .map(BehavioralDiffService.BehavioralDiffReport::verdict)
                 .orElse(BehavioralDiffService.BehavioralVerdict.UNKNOWN_UNTESTED);
-        boolean behOk = behVerdict != BehavioralDiffService.BehavioralVerdict.BEHAVIOR_CHANGED;
-        if (!behOk) {
+        boolean behOk = false;
+        boolean provisionalUntested = false;
+        if (outcome.behavioralDiff().isEmpty()) {
+            failures.add("BEHAVIORAL_DIFF_MISSING: BehavioralDiffReport required");
+        } else if (behVerdict == BehavioralDiffService.BehavioralVerdict.EQUIVALENT_ON_BOUNDED_CHECKS) {
+            behOk = true;
+        } else if (behVerdict == BehavioralDiffService.BehavioralVerdict.UNKNOWN_UNTESTED) {
+            if (allowUntestedOverride) {
+                behOk = true;
+                provisionalUntested = true;
+            } else {
+                failures.add("BEHAVIORAL_UNKNOWN_UNTESTED: " + outcome.behavioralDiff().orElseThrow().summary());
+            }
+        } else {
             failures.add("BEHAVIORAL_REGRESSION: " + outcome.behavioralDiff().orElseThrow().summary());
         }
 
-        // Gate 3: QMOOD Understandability (>= -2.0%) & Tarjan SCC Non-Regression Guard
-        boolean qmoodOk = true;
+        // Gate 3: QMOOD Understandability (>= -2.0%) & Tarjan SCC Non-Regression Guard (fail-closed when missing)
+        boolean qmoodOk = false;
         Optional<QmoodQualityModel.GuardResult> qmoodGuard = Optional.empty();
-        if (qmoodBefore != null && qmoodBefore.isPresent() && outcome.qmoodAfter().isPresent()) {
+        if (qmoodBefore == null || qmoodBefore.isEmpty() || outcome.qmoodAfter().isEmpty()) {
+            failures.add("QMOOD_GUARD_MISSING: baseline and candidate QMOOD snapshots required");
+        } else {
             var guard = QmoodQualityModel.evaluateNonRegression(
                     qmoodBefore.orElseThrow(), outcome.qmoodAfter().orElseThrow(), understandabilityFloorPercent);
             qmoodGuard = Optional.of(guard);
@@ -414,9 +494,11 @@ public final class ClosedLoopRepairOrchestrator {
             }
         }
 
-        // Gate 4: AstRefactoringPurityVerifier Dual-Gate (WP4.3)
-        boolean astPurityOk = true;
-        if (outcome.astPurity().isPresent()) {
+        // Gate 4: AstRefactoringPurityVerifier Dual-Gate (fail-closed when missing)
+        boolean astPurityOk = false;
+        if (outcome.astPurity().isEmpty()) {
+            failures.add("AST_PURITY_MISSING: AstRefactoringPurityVerifier report required");
+        } else {
             var ap = outcome.astPurity().orElseThrow();
             astPurityOk = ap.passed();
             if (!astPurityOk) {
@@ -427,7 +509,7 @@ public final class ClosedLoopRepairOrchestrator {
         boolean allFour = springOk && behOk && qmoodOk && astPurityOk;
         return new FourGateEvaluation(
                 candidate, springOk, behOk, behVerdict, qmoodOk, qmoodGuard,
-                astPurityOk, outcome.astPurity(), allFour, failures);
+                astPurityOk, outcome.astPurity(), allFour, failures, provisionalUntested);
     }
 
     /**
@@ -506,18 +588,67 @@ public final class ClosedLoopRepairOrchestrator {
                 afterFiles));
     }
 
-    private static int countChangedLines(String before, String after) {
-        String[] bLines = before.isEmpty() ? new String[0] : before.split("\\R", -1);
-        String[] aLines = after.isEmpty() ? new String[0] : after.split("\\R", -1);
-        var bSet = new HashSet<>(Arrays.asList(bLines));
-        var aSet = new HashSet<>(Arrays.asList(aLines));
-        int delta = 0;
-        for (String s : aLines) {
-            if (!bSet.contains(s)) delta++;
+    static int countChangedLines(String before, String after) {
+        String safeBefore = before == null ? "" : before;
+        String safeAfter = after == null ? "" : after;
+        if (safeBefore.equals(safeAfter)) {
+            return 0;
         }
-        for (String s : bLines) {
-            if (!aSet.contains(s)) delta++;
+        String[] bLines = safeBefore.isEmpty() ? new String[0] : safeBefore.split("\\R", -1);
+        String[] aLines = safeAfter.isEmpty() ? new String[0] : safeAfter.split("\\R", -1);
+        int prefix = 0;
+        int minLen = Math.min(bLines.length, aLines.length);
+        while (prefix < minLen && bLines[prefix].equals(aLines[prefix])) {
+            prefix++;
         }
-        return Math.max(1, delta);
+        int suffix = 0;
+        while (suffix < (minLen - prefix)
+                && bLines[bLines.length - 1 - suffix].equals(aLines[aLines.length - 1 - suffix])) {
+            suffix++;
+        }
+        int bMidLen = bLines.length - prefix - suffix;
+        int aMidLen = aLines.length - prefix - suffix;
+        if (bMidLen == 0) return aMidLen;
+        if (aMidLen == 0) return bMidLen;
+        int lcs = longestCommonSubsequenceLength(bLines, prefix, bMidLen, aLines, prefix, aMidLen);
+        return (bMidLen - lcs) + (aMidLen - lcs);
+    }
+
+    private static int longestCommonSubsequenceLength(
+            String[] bLines, int bOff, int bLen, String[] aLines, int aOff, int aLen) {
+        if ((long) bLen * aLen > 4_000_000L) {
+            // Bounded multiset fallback for extreme multi-thousand-line diffs without O(N*M) memory blowup
+            var bCounts = new HashMap<String, Integer>();
+            for (int i = 0; i < bLen; i++) {
+                bCounts.merge(bLines[bOff + i], 1, Integer::sum);
+            }
+            int common = 0;
+            for (int j = 0; j < aLen; j++) {
+                String line = aLines[aOff + j];
+                Integer rem = bCounts.get(line);
+                if (rem != null && rem > 0) {
+                    common++;
+                    bCounts.put(line, rem - 1);
+                }
+            }
+            return common;
+        }
+        int[] prev = new int[aLen + 1];
+        int[] curr = new int[aLen + 1];
+        for (int i = 1; i <= bLen; i++) {
+            String bi = bLines[bOff + i - 1];
+            for (int j = 1; j <= aLen; j++) {
+                if (bi.equals(aLines[aOff + j - 1])) {
+                    curr[j] = prev[j - 1] + 1;
+                } else {
+                    curr[j] = Math.max(prev[j], curr[j - 1]);
+                }
+            }
+            int[] tmp = prev;
+            prev = curr;
+            curr = tmp;
+            Arrays.fill(curr, 0);
+        }
+        return prev[aLen];
     }
 }

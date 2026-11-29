@@ -47,27 +47,47 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
     @Override
     public FiniteConfigurationEvaluation.Result enumerate(
             ConditionModel m, ConditionExpression.Semantics s, FiniteConfigurationEvaluation.Limits l) {
-        return ExhaustiveConfigurationReasoner.INSTANCE.enumerate(m, s, l);
+        return FiniteConfigurationEvaluation.evaluate(m, s, l);
     }
 
     @Override
     public Satisfiability satisfiability(Region r) {
-        return ExhaustiveConfigurationReasoner.INSTANCE.satisfiability(r);
+        if (!r.members().isEmpty()) {
+            return Satisfiability.SATISFIABLE;
+        }
+        return r.complete() ? Satisfiability.UNSATISFIABLE : Satisfiability.UNKNOWN;
     }
 
     @Override
     public Optional<WorldKey> witness(Region r) {
-        return ExhaustiveConfigurationReasoner.INSTANCE.witness(r);
+        return r.members().stream().min(Comparator.naturalOrder());
     }
 
     @Override
     public LogicalValue implies(Region a, Region b) {
-        return ExhaustiveConfigurationReasoner.INSTANCE.implies(a, b);
+        var counterexamples = new TreeSet<>(a.members());
+        counterexamples.retainAll(b.universe());
+        counterexamples.removeAll(b.members());
+        if (!counterexamples.isEmpty()) {
+            return LogicalValue.FALSE;
+        }
+        return a.complete() && b.complete() && a.universe().equals(b.universe())
+                ? LogicalValue.TRUE : LogicalValue.UNKNOWN;
     }
 
     @Override
     public LogicalValue equivalent(Region a, Region b) {
-        return ExhaustiveConfigurationReasoner.INSTANCE.equivalent(a, b);
+        var leftTrueRightFalse = new TreeSet<>(a.members());
+        leftTrueRightFalse.retainAll(b.universe());
+        leftTrueRightFalse.removeAll(b.members());
+        var rightTrueLeftFalse = new TreeSet<>(b.members());
+        rightTrueLeftFalse.retainAll(a.universe());
+        rightTrueLeftFalse.removeAll(a.members());
+        if (!leftTrueRightFalse.isEmpty() || !rightTrueLeftFalse.isEmpty()) {
+            return LogicalValue.FALSE;
+        }
+        return a.complete() && b.complete() && a.universe().equals(b.universe())
+                ? LogicalValue.TRUE : LogicalValue.UNKNOWN;
     }
 
     /**
@@ -431,6 +451,7 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
         private int totalRestarts;
         private int totalClauseReductions;
         private int totalPrunedClauses;
+        private int permanentPbCount;
         private boolean topLevelUnsat;
 
         public Session(SymbolicConfiguration.Limits limits) {
@@ -455,7 +476,7 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
         }
 
         public int pbConstraintCount() {
-            return pbConstraints.size();
+            return permanentPbCount;
         }
 
         public int pbLiteralCount() {
@@ -783,6 +804,7 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
             int pbIdx = pbConstraints.size();
             var pb = new InternalPb(finalLits, finalWeights, adjRhs, maxSum);
             pbConstraints.add(pb);
+            permanentPbCount++;
             pbLitCount += count;
             for (int i = 0; i < count; i++) {
                 int watchSlot = litIdx(finalLits[i]);
@@ -976,6 +998,62 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                             // no free search decisions exist on the trail -> UNSAT under assumptions.
                             return new SymbolicConfiguration.Answer(
                                     queryId, Satisfiability.UNSATISFIABLE, Map.of(), steps, Optional.empty());
+                        }
+                        if (confl < 0) {
+                            PbConflictOutcome pbOutcome = analyzePbConflict(confl);
+                            if (pbOutcome != null) {
+                                int btLevel = pbOutcome.btLevel();
+                                backtrackTo(btLevel);
+                                if (btLevel < maxAssumptionDecisionLevel) {
+                                    while (assumptionPtr > 0 && assumptionDecisionLevel[assumptionPtr - 1] > btLevel) {
+                                        assumptionPtr--;
+                                    }
+                                    maxAssumptionDecisionLevel = assumptionPtr == 0
+                                            ? 0
+                                            : assumptionDecisionLevel[assumptionPtr - 1];
+                                }
+                                if (pbOutcome.unsatAtBtLevel()) {
+                                    if (btLevel == 0) {
+                                        topLevelUnsat = true;
+                                    }
+                                    return new SymbolicConfiguration.Answer(
+                                            queryId, Satisfiability.UNSATISFIABLE, Map.of(), steps, Optional.empty());
+                                }
+                                if (pbOutcome.isClausal()) {
+                                    int[] cl = pbOutcome.lits();
+                                    if (cl.length == 1) {
+                                        if (!enqueue(cl[0], -1)) {
+                                            if (btLevel == 0) topLevelUnsat = true;
+                                            return new SymbolicConfiguration.Answer(
+                                                    queryId, Satisfiability.UNSATISFIABLE, Map.of(), steps, Optional.empty());
+                                        }
+                                    } else {
+                                        if (clauses.size() + pbConstraints.size() >= limits.maxClauses()) {
+                                            reduceLearnedClauses();
+                                            if (clauses.size() + pbConstraints.size() >= limits.maxClauses()) {
+                                                throw new Limit();
+                                            }
+                                        }
+                                        int newIdx = addClauseInternal(cl, true, computeLbd(cl));
+                                        enqueue(cl[0], newIdx);
+                                    }
+                                } else {
+                                    if (clauses.size() + pbConstraints.size() >= limits.maxClauses()) {
+                                        reduceLearnedClauses();
+                                        if (clauses.size() + pbConstraints.size() >= limits.maxClauses()) {
+                                            throw new Limit();
+                                        }
+                                    }
+                                    int pbIdx = addLearnedPbAtCurrentTrail(
+                                            pbOutcome.lits(), pbOutcome.weights(), pbOutcome.rhs());
+                                    if (!enqueue(pbOutcome.assertLit(), -(pbIdx + 2))) {
+                                        if (btLevel == 0) topLevelUnsat = true;
+                                        return new SymbolicConfiguration.Answer(
+                                                queryId, Satisfiability.UNSATISFIABLE, Map.of(), steps, Optional.empty());
+                                    }
+                                }
+                                continue;
+                            }
                         }
                         int[] outMeta = new int[2]; // [0] = btLevel, [1] = lbd
                         int[] learned = analyzeConflict(confl, outMeta);
@@ -1221,24 +1299,412 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                     acc += pbWeights[i];
                 }
             }
-            int[] buf = new int[pbLits.length];
-            int count = 0;
-            // Pass 2: collect minimal sufficient higher-level falsified literals (weights already descending)
-            for (int i = 0; i < pbLits.length && acc < need; i++) {
+            // Pass 2: collect minimal sufficient higher-level falsified literals, prioritizing:
+            //   1) already-seen literals (zero new LBD/vars),
+            //   2) lower decision levels (level < decisionLevel, ascending level, desc weight),
+            //   3) current decision level (desc weight).
+            int[] candIdx = new int[pbLits.length];
+            int candCount = 0;
+            for (int i = 0; i < pbLits.length; i++) {
                 int lit = pbLits[i];
                 if (lit == impliedLit) {
                     continue;
                 }
                 int v = Math.abs(lit);
                 if (litValue(lit) == -1 && trailPos[v] < tLimit && level[v] > 0) {
-                    buf[count++] = lit;
-                    acc += pbWeights[i];
+                    candIdx[candCount++] = i;
                 }
+            }
+            // Sort candidate indices by (seenMark desc, atDecisionLevel asc, level asc, weight desc, trailPos asc)
+            Integer[] sorted = new Integer[candCount];
+            for (int i = 0; i < candCount; i++) sorted[i] = candIdx[i];
+            Arrays.sort(sorted, (ia, ib) -> {
+                int la = pbLits[ia];
+                int lb = pbLits[ib];
+                int va = Math.abs(la);
+                int vb = Math.abs(lb);
+                boolean sa = seenMark[va];
+                boolean sb = seenMark[vb];
+                if (sa != sb) return sa ? -1 : 1;
+                boolean da = level[va] == decisionLevel;
+                boolean db = level[vb] == decisionLevel;
+                if (da != db) return da ? 1 : -1;
+                if (!da) {
+                    int lvlCmp = Integer.compare(level[va], level[vb]);
+                    if (lvlCmp != 0) return lvlCmp;
+                }
+                int wCmp = Integer.compare(pbWeights[ib], pbWeights[ia]);
+                return wCmp != 0 ? wCmp : Integer.compare(trailPos[va], trailPos[vb]);
+            });
+            int[] buf = new int[candCount];
+            int count = 0;
+            for (int k = 0; k < candCount && acc < need; k++) {
+                int idx = sorted[k];
+                buf[count++] = pbLits[idx];
+                acc += pbWeights[idx];
             }
             if (acc < need) {
                 throw new IllegalStateException("PB reason slack underflow: acc=" + acc + " need=" + need);
             }
             return Arrays.copyOf(buf, count);
+        }
+
+        private record PbConflictOutcome(
+                int btLevel,
+                boolean unsatAtBtLevel,
+                boolean isClausal,
+                int assertLit,
+                int[] lits,
+                int[] weights,
+                long rhs) {}
+
+        private int addLearnedPbAtCurrentTrail(int[] lits, int[] weights, long rhs) {
+            long maxSum = 0L;
+            for (int w : weights) {
+                maxSum += w;
+            }
+            int pbIdx = pbConstraints.size();
+            var pb = new InternalPb(lits, weights, rhs, maxSum);
+            long slack = maxSum;
+            for (int i = 0; i < lits.length; i++) {
+                if (litValue(lits[i]) == -1) {
+                    slack -= weights[i];
+                }
+            }
+            pb.slackMax = slack;
+            pbConstraints.add(pb);
+            for (int i = 0; i < lits.length; i++) {
+                int watchSlot = litIdx(lits[i]);
+                pbWatchIds[watchSlot].add(pbIdx);
+                pbWatchWeights[watchSlot].add(weights[i]);
+            }
+            return pbIdx;
+        }
+
+        /**
+         * RoundingSat-style PB cutting-planes conflict analyzer (weaken + divide + cancel + saturate + GCD).
+         * Returns {@code null} on overflow or non-asserting decision-level termination to fall back cleanly
+         * to level-aware clausal 1-UIP {@link #analyzeConflict}.
+         */
+        private PbConflictOutcome analyzePbConflict(int conflictRef) {
+            if (conflictRef >= 0) {
+                return null;
+            }
+            int initPbIdx = -(conflictRef + 2);
+            InternalPb initPb = pbConstraints.get(initPbIdx);
+            // Signed variable coefficients: sum(coeff[v] * x_v) >= signedRhs
+            var coeff = new HashMap<Integer, Long>(initPb.lits.length * 2);
+            long signedRhs = initPb.rhs;
+            for (int i = 0; i < initPb.lits.length; i++) {
+                int lit = initPb.lits[i];
+                long w = initPb.weights[i];
+                if (lit > 0) {
+                    coeff.merge(lit, w, Long::sum);
+                } else {
+                    coeff.merge(-lit, -w, Long::sum);
+                    signedRhs -= w;
+                }
+            }
+
+            int trailIdx = trailSize - 1;
+            int maxResSteps = 128;
+            for (int resStep = 0; resStep < maxResSteps; resStep++) {
+                step();
+                // Normalize/saturate/GCD-reduce current PB constraint C
+                long adjRhs = signedRhs;
+                long maxSum = 0L;
+                for (var e : coeff.entrySet()) {
+                    long c = e.getValue();
+                    if (c < 0L) {
+                        adjRhs += (-c);
+                    }
+                    maxSum += Math.abs(c);
+                }
+                if (adjRhs <= 0L) {
+                    return null; // Should never happen for conflicting C
+                }
+                // Saturate & GCD-divide in normalized positive-literal form
+                long g = 0L;
+                for (var it = coeff.entrySet().iterator(); it.hasNext(); ) {
+                    var e = it.next();
+                    long absC = Math.abs(e.getValue());
+                    if (absC == 0L) {
+                        it.remove();
+                        continue;
+                    }
+                    long sat = Math.min(absC, adjRhs);
+                    if (sat != absC) {
+                        long diff = absC - sat;
+                        if (e.getValue() < 0L) {
+                            signedRhs += diff;
+                        }
+                        e.setValue(e.getValue() > 0L ? sat : -sat);
+                    }
+                    g = gcdLong(g, sat);
+                }
+                // Recompute adjRhs & maxSum accurately after saturation
+                adjRhs = signedRhs;
+                for (var e : coeff.entrySet()) {
+                    if (e.getValue() < 0L) {
+                        adjRhs += (-e.getValue());
+                    }
+                }
+                if (g > 1L) {
+                    long newAdjRhs = Math.ceilDiv(adjRhs, g);
+                    long newSignedRhs = newAdjRhs;
+                    for (var e : coeff.entrySet()) {
+                        long div = e.getValue() > 0L ? (e.getValue() / g) : -(Math.abs(e.getValue()) / g);
+                        e.setValue(div);
+                        if (div < 0L) {
+                            newSignedRhs -= (-div);
+                        }
+                    }
+                    signedRhs = newSignedRhs;
+                    adjRhs = newAdjRhs;
+                }
+
+                // Check maxSum and safe int bounds
+                maxSum = 0L;
+                for (long c : coeff.values()) {
+                    long absC = Math.abs(c);
+                    if (absC > Integer.MAX_VALUE / 4) {
+                        return null;
+                    }
+                    maxSum += absC;
+                }
+                if (maxSum < adjRhs) {
+                    return new PbConflictOutcome(0, true, true, 0, new int[0], new int[0], 1L);
+                }
+
+                // Check if C is asserting at btLevel (highest level < decisionLevel among falsified literals)
+                int btLevel = 0;
+                long falsifiedBelowDecision = 0L;
+                long falsifiedAll = 0L;
+                int bestAssertLit = 0;
+                long bestAssertWeight = -1L;
+                int decisionLevelFalsifiedCount = 0;
+
+                for (var e : coeff.entrySet()) {
+                    int v = e.getKey();
+                    long c = e.getValue();
+                    int lit = c > 0L ? v : -v;
+                    long w = Math.abs(c);
+                    int lv = litValue(lit);
+                    if (lv == -1) {
+                        falsifiedAll += w;
+                        int lvl = level[v];
+                        if (lvl < decisionLevel) {
+                            falsifiedBelowDecision += w;
+                            if (lvl > btLevel) {
+                                btLevel = lvl;
+                            }
+                        } else {
+                            decisionLevelFalsifiedCount++;
+                            if (w > bestAssertWeight) {
+                                bestAssertWeight = w;
+                                bestAssertLit = lit;
+                            }
+                        }
+                    } else if (lv == 0 && level[v] == 0) {
+                        // unassigned
+                    }
+                }
+
+                if (maxSum - falsifiedAll >= adjRhs) {
+                    // Constraint is no longer conflicting on current trail -> abort to clausal 1-UIP
+                    return null;
+                }
+
+                long slackAtBt = maxSum - falsifiedBelowDecision;
+                if (slackAtBt < adjRhs) {
+                    // Already conflicting at btLevel (e.g. btLevel <= maxAssumptionDecisionLevel)!
+                    return new PbConflictOutcome(btLevel, true, true, 0, new int[0], new int[0], 1L);
+                }
+                if (decisionLevelFalsifiedCount >= 1 && bestAssertWeight > slackAtBt - adjRhs) {
+                    // Asserting at btLevel! Build sorted InternalPb or clause
+                    int count = coeff.size();
+                    int[] outLits = new int[count];
+                    int[] outWeights = new int[count];
+                    int idx = 0;
+                    boolean allWeightOne = (adjRhs == 1L);
+                    for (var e : coeff.entrySet()) {
+                        long c = e.getValue();
+                        int w = (int) Math.abs(c);
+                        outLits[idx] = c > 0L ? e.getKey() : -e.getKey();
+                        outWeights[idx] = w;
+                        if (w != 1) allWeightOne = false;
+                        idx++;
+                    }
+                    // Sort descending by weight, placing bestAssertLit at index 0 for clausal compatibility
+                    Integer[] order = new Integer[count];
+                    for (int i = 0; i < count; i++) order[i] = i;
+                    final int assertL = bestAssertLit;
+                    final long finalAdjRhs = adjRhs;
+                    Arrays.sort(order, (a, b) -> {
+                        if (finalAdjRhs == 1L) {
+                            if (outLits[a] == assertL) return -1;
+                            if (outLits[b] == assertL) return 1;
+                        }
+                        int cmp = Integer.compare(outWeights[b], outWeights[a]);
+                        return cmp != 0 ? cmp : Integer.compare(outLits[a], outLits[b]);
+                    });
+                    int[] sortedLits = new int[count];
+                    int[] sortedW = new int[count];
+                    for (int i = 0; i < count; i++) {
+                        sortedLits[i] = outLits[order[i]];
+                        sortedW[i] = outWeights[order[i]];
+                    }
+                    if (allWeightOne && adjRhs == 1L) {
+                        if (sortedLits.length > 2) {
+                            int maxPos = 1;
+                            int maxLvl = -1;
+                            for (int i = 1; i < sortedLits.length; i++) {
+                                int lvl = level[Math.abs(sortedLits[i])];
+                                if (lvl > maxLvl) {
+                                    maxLvl = lvl;
+                                    maxPos = i;
+                                }
+                            }
+                            if (maxPos != 1) {
+                                int tmp = sortedLits[1];
+                                sortedLits[1] = sortedLits[maxPos];
+                                sortedLits[maxPos] = tmp;
+                            }
+                        }
+                        return new PbConflictOutcome(btLevel, false, true, sortedLits[0], sortedLits, sortedW, 1L);
+                    }
+                    return new PbConflictOutcome(btLevel, false, false, bestAssertLit, sortedLits, sortedW, adjRhs);
+                }
+
+                // Find latest falsified literal p at decisionLevel on trail whose negation -p appears in C
+                int p = 0;
+                while (trailIdx >= 0) {
+                    int cand = trail[trailIdx--];
+                    int cv = Math.abs(cand);
+                    if (level[cv] < decisionLevel) {
+                        return null; // Reached below decisionLevel without becoming asserting
+                    }
+                    long cVal = coeff.getOrDefault(cv, 0L);
+                    // cand = +cv => falsified literal in C is -cv (cVal < 0); cand = -cv => +cv (cVal > 0)
+                    if ((cand > 0 && cVal < 0L) || (cand < 0 && cVal > 0L)) {
+                        p = cand;
+                        break;
+                    }
+                }
+                if (p == 0) {
+                    return null;
+                }
+                int pv = Math.abs(p);
+                int cRef = reason[pv];
+                if (cRef == -1) {
+                    return null; // Hit decision literal without asserting
+                }
+                long wC = Math.abs(coeff.get(pv));
+                bumpActivity(pv);
+
+                // Load reason R for +p and perform RoundingSat weaken + divide by w_R
+                int[] rLits;
+                int[] rWeights;
+                long rRhs;
+                if (cRef >= 0) {
+                    int[] cl = clauses.get(cRef);
+                    rLits = cl;
+                    rWeights = new int[cl.length];
+                    Arrays.fill(rWeights, 1);
+                    rRhs = 1L;
+                } else {
+                    InternalPb rPb = pbConstraints.get(-(cRef + 2));
+                    rLits = rPb.lits;
+                    rWeights = rPb.weights;
+                    rRhs = rPb.rhs;
+                }
+
+                long wR = 0L;
+                for (int i = 0; i < rLits.length; i++) {
+                    if (rLits[i] == p) {
+                        wR = rWeights[i];
+                        break;
+                    }
+                }
+                if (wR <= 0L) {
+                    return null;
+                }
+
+                // Weaken non-falsified literals in R (whose weights are not multiples of wR), then divide by wR
+                long divRhs = rRhs;
+                var scaledR = new HashMap<Integer, Long>(rLits.length * 2);
+                long divSignedRhs;
+                if (wR == 1L) {
+                    divSignedRhs = divRhs;
+                    for (int i = 0; i < rLits.length; i++) {
+                        int lit = rLits[i];
+                        long w = rWeights[i];
+                        if (lit > 0) {
+                            scaledR.merge(lit, w, Long::sum);
+                        } else {
+                            scaledR.merge(-lit, -w, Long::sum);
+                            divSignedRhs -= w;
+                        }
+                    }
+                } else {
+                    long adjRRhs = rRhs;
+                    for (int i = 0; i < rLits.length; i++) {
+                        int lit = rLits[i];
+                        long w = rWeights[i];
+                        if (lit != p && litValue(lit) != -1) {
+                            long rem = w % wR;
+                            w -= rem;
+                            adjRRhs -= rem;
+                        }
+                    }
+                    if (adjRRhs <= 0L) {
+                        return null;
+                    }
+                    divRhs = Math.ceilDiv(adjRRhs, wR);
+                    divSignedRhs = divRhs;
+                    for (int i = 0; i < rLits.length; i++) {
+                        int lit = rLits[i];
+                        long w = rWeights[i];
+                        if (lit != p && litValue(lit) != -1) {
+                            w -= (w % wR);
+                        }
+                        if (w <= 0L) continue;
+                        long dw = Math.ceilDiv(w, wR);
+                        if (lit > 0) {
+                            scaledR.merge(lit, dw, Long::sum);
+                        } else {
+                            scaledR.merge(-lit, -dw, Long::sum);
+                            divSignedRhs -= dw;
+                        }
+                    }
+                }
+
+                // Add wC * R' into C (p cancels automatically: coeff[pv] goes to 0)
+                try {
+                    signedRhs = Math.addExact(signedRhs, Math.multiplyExact(wC, divSignedRhs));
+                    for (var re : scaledR.entrySet()) {
+                        long delta = Math.multiplyExact(wC, re.getValue());
+                        long next = Math.addExact(coeff.getOrDefault(re.getKey(), 0L), delta);
+                        if (next == 0L) {
+                            coeff.remove(re.getKey());
+                        } else {
+                            coeff.put(re.getKey(), next);
+                        }
+                    }
+                } catch (ArithmeticException overflow) {
+                    return null;
+                }
+            }
+            return null;
+        }
+
+        private static long gcdLong(long a, long b) {
+            while (b != 0L) {
+                long t = a % b;
+                a = b;
+                b = t;
+            }
+            return a;
         }
 
         private int computeLbd(int[] clause) {

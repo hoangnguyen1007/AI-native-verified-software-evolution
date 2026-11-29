@@ -385,5 +385,115 @@ class FailCloseResilienceAnalyzerTest {
                         && c.terminalService().equals("ledger-db-svc")
                         && c.cumulativeRetryMultiplier() == 9
                         && c.retryAmplificationStorm()));
+        assertTrue(blastReport.retryStormChains().stream().anyMatch(c ->
+                c.certainty() == CascadeCertainty.MIXED_PATHS_POSSIBLE),
+                "Service-name-only join without CallGraph must downgrade certainty to MIXED_PATHS_POSSIBLE");
+    }
+
+    @Test
+    void missingCallerSummaryAndTargetMismatchFailClosedAsUnknownOpaque() {
+        // 1. Intermediate non-transparent METHOD node with missing MethodErrorSummary must emit UNKNOWN_OPAQUE (MISSING_CALLER_ERROR_SUMMARY)
+        var nodes = new TreeMap<String, CallNode>();
+        nodes.put("ib:api", new CallNode("ib:api", "GET /pay", "ENDPOINT", "orders", "src/Api.java", 10, 20, true));
+        nodes.put("m:helper", new CallNode("m:helper", "OrderHelper.process", "METHOD", "orders", "src/Helper.java", 25, 35, false));
+        nodes.put("m:sink", new CallNode("m:sink", "PaymentClient.charge", "METHOD", "orders", "src/Client.java", 40, 50, false));
+        nodes.put("ob:pay", new CallNode("ob:pay", "payment-svc", "SERVICE", "payment", "pay.proto", 1, 5, false));
+        var edges = List.of(
+                new CallEdge("ib:api", "m:helper", "java.calls"),
+                new CallEdge("m:helper", "m:sink", "java.calls"),
+                new CallEdge("m:sink", "ob:pay", "CALLS_SERVICE"));
+
+        var sinkSummary = new MethodErrorSummary(
+                "java", "m:sink", "src/Client.java:42#paymentClient.charge",
+                "src/Client.java", 42, 42, "payment-svc", "FEIGN",
+                Set.of("FeignException"), Set.of("FeignException"), List.of(),
+                PropagationDisposition.PROPAGATES_ERROR, true, false, false, false,
+                Optional.empty(), Optional.empty(), TrustTier.SOURCE_SYNTAX);
+
+        ResilienceReport missingCallerReport = FailCloseResilienceAnalyzer.analyzeCallGraph(
+                ContentDigest.sha256Utf8("missing-caller-summary"),
+                sampleContext(),
+                new CallGraph(nodes, edges),
+                Map.of("m:sink", List.of(sinkSummary)),
+                AnalysisConfig.defaults());
+
+        PathVerdict missingCallerPv = missingCallerReport.pathVerdicts().values().iterator().next();
+        assertEquals(ResilienceVerdict.UNKNOWN, missingCallerPv.verdict());
+        assertEquals(Optional.of(FailCloseResilienceAnalyzer.GAP_REASON_MISSING_CALLER_ERROR_SUMMARY), missingCallerPv.gapReason());
+        assertTrue(missingCallerReport.gaps().stream().anyMatch(g ->
+                FailCloseResilienceAnalyzer.GAP_REASON_MISSING_CALLER_ERROR_SUMMARY.equals(g.reasonCode())));
+
+        // 2. Single candidate summary targeting an unrelated client (paymentClient.charge vs inventory-svc) must fail closed
+        var mismatchNodes = new TreeMap<String, CallNode>();
+        mismatchNodes.put("ib:inv", new CallNode("ib:inv", "GET /stock", "ENDPOINT", "orders", "src/Api.java", 60, 70, true));
+        mismatchNodes.put("m:wrongTarget", new CallNode("m:wrongTarget", "Client.call", "METHOD", "orders", "src/Client.java", 75, 85, false));
+        mismatchNodes.put("ob:inv", new CallNode("ob:inv", "inventory-svc", "SERVICE", "inventory", "inv.proto", 1, 5, false));
+        var mismatchEdges = List.of(
+                new CallEdge("ib:inv", "m:wrongTarget", "java.calls"),
+                new CallEdge("m:wrongTarget", "ob:inv", "CALLS_SERVICE"));
+        var unrelatedSingleSummary = new MethodErrorSummary(
+                "java", "m:wrongTarget", "src/Client.java:78#paymentClient.charge",
+                "src/Client.java", 78, 78, "paymentClient.charge", "FEIGN",
+                Set.of("FeignException"), Set.of("FeignException"), List.of(),
+                PropagationDisposition.PROPAGATES_ERROR, true, false, false, false,
+                Optional.empty(), Optional.empty(), TrustTier.SOURCE_SYNTAX);
+
+        ResilienceReport mismatchReport = FailCloseResilienceAnalyzer.analyzeCallGraph(
+                ContentDigest.sha256Utf8("target-mismatch"),
+                sampleContext(),
+                new CallGraph(mismatchNodes, mismatchEdges),
+                Map.of("m:wrongTarget", List.of(unrelatedSingleSummary)),
+                AnalysisConfig.defaults());
+        PathVerdict mismatchPv = mismatchReport.pathVerdicts().values().iterator().next();
+        assertEquals(ResilienceVerdict.UNKNOWN, mismatchPv.verdict());
+    }
+
+    @Test
+    void transitiveBlastRadiusRejectsEndpointMismatchAndMarksVerifiedCallGraphChainsGuaranteed() {
+        var nodes = new TreeMap<String, CallNode>();
+        nodes.put("ib:gw", new CallNode("ib:gw", "POST /order", "ENDPOINT", "api-gateway", "gw/Order.java", 10, 20, true));
+        nodes.put("ob:gw->b-health", new CallNode("ob:gw->b-health", "svc-b:/health", "SERVICE", "svc-b", "gw/Client.java", 12, 18, false));
+        nodes.put("ib:b-health", new CallNode("ib:b-health", "GET /health", "ENDPOINT", "svc-b", "b/Health.java", 5, 10, true));
+        nodes.put("ob:b->c", new CallNode("ob:b->c", "svc-c:/charge", "SERVICE", "svc-c", "b/Charge.java", 15, 20, false));
+        nodes.put("ib:b-checkout", new CallNode("ib:b-checkout", "POST /checkout", "ENDPOINT", "svc-b", "b/Checkout.java", 10, 20, true));
+        nodes.put("ob:b-checkout->d", new CallNode("ob:b-checkout->d", "svc-d:/ledger", "SERVICE", "svc-d", "b/Ledger.java", 15, 20, false));
+
+        var edges = List.of(
+                new CallEdge("ib:gw", "ob:gw->b-health", "CALLS_SERVICE"),
+                new CallEdge("ob:gw->b-health", "ib:b-health", "CALLS_SERVICE"),
+                new CallEdge("ib:b-health", "ob:b->c", "CALLS_SERVICE"),
+                new CallEdge("ib:b-checkout", "ob:b-checkout->d", "CALLS_SERVICE"));
+
+        var cg = new CallGraph(nodes, edges);
+        Map<String, List<MethodErrorSummary>> summaries = Map.of(
+                "ib:gw", List.of(new MethodErrorSummary("java", "ib:gw", "gw:12", "gw/Order.java", 12, 12,
+                        "svc-b", "FEIGN", Set.of("FeignException"), Set.of("FeignException"), List.of(),
+                        PropagationDisposition.PROPAGATES_ERROR, true, false, false, false, Optional.empty(), Optional.empty(), TrustTier.SOURCE_SYNTAX)),
+                "ib:b-health", List.of(new MethodErrorSummary("java", "ib:b-health", "b:7", "b/Health.java", 7, 7,
+                        "svc-c", "FEIGN", Set.of("FeignException"), Set.of("FeignException"), List.of(),
+                        PropagationDisposition.PROPAGATES_ERROR, true, false, false, false, Optional.empty(), Optional.empty(), TrustTier.SOURCE_SYNTAX)),
+                "ib:b-checkout", List.of(new MethodErrorSummary("java", "ib:b-checkout", "b:14", "b/Checkout.java", 14, 14,
+                        "svc-d", "FEIGN", Set.of("FeignException"), Set.of("FeignException"), List.of(),
+                        PropagationDisposition.PROPAGATES_ERROR, true, false, false, false, Optional.empty(), Optional.empty(), TrustTier.SOURCE_SYNTAX)));
+
+        ResilienceReport singleHop = FailCloseResilienceAnalyzer.analyzeCallGraph(
+                ContentDigest.sha256Utf8("endpoint-precise-cascade"),
+                sampleContext(),
+                cg,
+                summaries,
+                AnalysisConfig.defaults());
+
+        var report = FailCloseResilienceAnalyzer.analyzeTransitiveBlastRadius(singleHop, cg, Map.of(), 8);
+        // Edge ob:gw->b-health -> ib:b-health -> ob:b->c must compose cleanly with GUARANTEED_FAIL_CLOSE
+        var cBlast = report.forService("svc-c").orElseThrow();
+        assertTrue(cBlast.criticalChains().stream().anyMatch(c ->
+                c.serviceChain().equals(List.of("api-gateway", "svc-b", "svc-c"))
+                        && c.certainty() == CascadeCertainty.GUARANTEED_FAIL_CLOSE));
+
+        // Explicit endpoint mismatch :/health -> :/checkout must NEVER join into api-gateway -> svc-b -> svc-d!
+        assertTrue(report.forService("svc-d")
+                .map(b -> b.criticalChains().stream().noneMatch(c -> c.entryService().equals("api-gateway")))
+                .orElse(true),
+                "Explicit :/health vs :/checkout endpoint mismatch must never join across svc-b");
     }
 }

@@ -7,13 +7,9 @@ import com.github.javaparser.ParseResult;
 import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.Modifier;
+import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.*;
-import com.github.javaparser.ast.expr.EnclosedExpr;
-import com.github.javaparser.ast.expr.Expression;
-import com.github.javaparser.ast.expr.MethodCallExpr;
-import com.github.javaparser.ast.expr.NullLiteralExpr;
-import com.github.javaparser.ast.expr.SuperExpr;
-import com.github.javaparser.ast.expr.ThisExpr;
+import com.github.javaparser.ast.expr.*;
 import com.github.javaparser.ast.stmt.*;
 import org.openrewrite.ExecutionContext;
 import org.openrewrite.InMemoryExecutionContext;
@@ -408,15 +404,19 @@ public final class AstRefactoringPurityVerifier {
             methodKeys.addAll(beforeMethods.keySet());
             methodKeys.addAll(afterMethods.keySet());
             for (String mKey : methodKeys) {
-                String methodName = mKey.contains("(") ? mKey.substring(0, mKey.indexOf('(')) : mKey;
+                int typeSep = mKey.indexOf('#');
+                String sigPart = typeSep >= 0 ? mKey.substring(typeSep + 1) : mKey;
+                String methodName = sigPart.contains("(") ? sigPart.substring(0, sigPart.indexOf('(')) : sigPart;
                 boolean isPrimarySymbol = methodName.equals(spec.sourceMethodName()) || methodName.equals(spec.targetMethodName());
                 boolean inScopeMethod;
                 if (isPrimaryFile) {
                     inScopeMethod = spec.allowedTouchedMethods().contains(methodName)
+                            || spec.allowedTouchedMethods().contains(sigPart)
                             || spec.allowedTouchedMethods().contains(mKey);
                 } else {
                     // External caller files may only touch explicitly allowed caller methods (never accidental name collision with sourceMethod/targetMethod!)
                     boolean isExplicitExternalCaller = spec.allowedTouchedMethods().contains(methodName)
+                            || spec.allowedTouchedMethods().contains(sigPart)
                             || spec.allowedTouchedMethods().contains(mKey);
                     inScopeMethod = isExplicitExternalCaller
                             && (!isPrimarySymbol || spec.kind() == RefactoringKind.MOVE_AND_RENAME_METHOD);
@@ -442,6 +442,80 @@ public final class AstRefactoringPurityVerifier {
                 }
             }
 
+            // Verify package declaration remains unmutated
+            String beforePkg = before.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
+            String afterPkg = after.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
+            if (!Objects.equals(beforePkg, afterPkg)) {
+                outOfScopeMutations.add("OUT_OF_SCOPE_PACKAGE_MUTATED:" + path);
+            }
+
+            // Verify imports remain unmutated outside cross-file structural/dependency refactorings
+            String sccIfaceSimple = spec.kind() == RefactoringKind.BREAK_SCC_CYCLE
+                    ? simpleTypeNameFromPath(spec.targetPath())
+                    : "";
+            boolean allowsImportRewrite = isPrimaryFile && (spec.kind() == RefactoringKind.BREAK_SCC_CYCLE
+                    || spec.kind() == RefactoringKind.EXTRACT_CLASS
+                    || spec.kind() == RefactoringKind.MOVE_METHOD
+                    || spec.kind() == RefactoringKind.MOVE_AND_RENAME_METHOD
+                    || spec.kind() == RefactoringKind.EXTRACT_AND_MOVE_METHOD);
+            if (!allowsImportRewrite) {
+                List<String> bImports = normalizeImports(before);
+                List<String> aImports = normalizeImports(after);
+                boolean importsOk = Objects.equals(bImports, aImports);
+                if (!importsOk && spec.kind() == RefactoringKind.BREAK_SCC_CYCLE && !sccIfaceSimple.isEmpty()) {
+                    // BREAK_SCC_CYCLE cycle target legitimately adds `import <pkg>.<Iface>;`
+                    var extra = new ArrayList<String>(aImports);
+                    extra.removeAll(bImports);
+                    importsOk = aImports.containsAll(bImports)
+                            && extra.stream().allMatch(imp -> imp.endsWith("." + sccIfaceSimple + ";"));
+                }
+                if (!importsOk) {
+                    outOfScopeMutations.add("OUT_OF_SCOPE_IMPORTS_MUTATED:" + path);
+                }
+            }
+
+            // Verify static / instance initializer blocks remain unmutated
+            Map<String, String> beforeInits = indexNormalizedInitializers(before);
+            Map<String, String> afterInits = indexNormalizedInitializers(after);
+            var initKeys = new TreeSet<String>();
+            initKeys.addAll(beforeInits.keySet());
+            initKeys.addAll(afterInits.keySet());
+            for (String iKey : initKeys) {
+                if (!Objects.equals(beforeInits.get(iKey), afterInits.get(iKey))) {
+                    outOfScopeMutations.add("OUT_OF_SCOPE_INITIALIZER_MUTATED:" + path + "#" + iKey);
+                }
+            }
+
+            // Verify type headers (annotations, modifiers, extends, implements) remain unmutated
+            Map<String, TypeHeader> beforeTypes = indexTypeHeaders(before);
+            Map<String, TypeHeader> afterTypes = indexTypeHeaders(after);
+            var typeKeys = new TreeSet<String>();
+            typeKeys.addAll(beforeTypes.keySet());
+            typeKeys.addAll(afterTypes.keySet());
+            for (String tKey : typeKeys) {
+                TypeHeader bt = beforeTypes.get(tKey);
+                TypeHeader at = afterTypes.get(tKey);
+                if (bt == null || at == null) {
+                    outOfScopeMutations.add("OUT_OF_SCOPE_TYPE_DECL_MUTATED:" + path + "#" + tKey);
+                    continue;
+                }
+                if (!Objects.equals(bt.annotations(), at.annotations())) {
+                    outOfScopeMutations.add("OUT_OF_SCOPE_TYPE_ANNOTATION_MUTATED:" + path + "#" + tKey);
+                }
+                boolean implOk = Objects.equals(bt.implementedTypes(), at.implementedTypes());
+                if (!implOk && spec.kind() == RefactoringKind.BREAK_SCC_CYCLE && !sccIfaceSimple.isEmpty()) {
+                    var addedImpl = new ArrayList<String>(at.implementedTypes());
+                    addedImpl.removeAll(bt.implementedTypes());
+                    implOk = at.implementedTypes().containsAll(bt.implementedTypes())
+                            && addedImpl.stream().allMatch(it -> it.equals(sccIfaceSimple) || it.endsWith("." + sccIfaceSimple));
+                }
+                if (!Objects.equals(bt.modifiers(), at.modifiers())
+                        || !Objects.equals(bt.extendedTypes(), at.extendedTypes())
+                        || !implOk) {
+                    outOfScopeMutations.add("OUT_OF_SCOPE_TYPE_HEADER_MUTATED:" + path + "#" + tKey);
+                }
+            }
+
             // Also verify field declarations remain unmutated outside structural class/SCC refactorings
             if (!(isPrimaryFile && (spec.kind() == RefactoringKind.EXTRACT_CLASS || spec.kind() == RefactoringKind.BREAK_SCC_CYCLE))) {
                 Map<String, String> beforeFields = indexNormalizedFields(before);
@@ -460,37 +534,128 @@ public final class AstRefactoringPurityVerifier {
     }
 
     /**
-     * Detects empty-method or hollow-stub overfitting cheats (SWE-Refactor Sec. 5):
-     * empty body, comments-only body, single {@code return;} / {@code return null/0/false/"";} without
-     * computation, or {@code throw new UnsupportedOperationException(...)}.
+     * Detects empty-method or semantically inert hollow-stub overfitting cheats (SWE-Refactor Sec. 5):
+     * empty body, dead {@code if (false)} branches, inert constant/no-op variable prelude ending in
+     * trivial {@code return;} / {@code return 0/false/null/""/List.of()}, no-op logging stubs, or
+     * {@code throw new UnsupportedOperationException(...)}.
      */
     public static boolean isHollowStubMethod(MethodDeclaration md) {
         if (md == null) return true;
         Optional<BlockStmt> bodyOpt = md.getBody();
         if (bodyOpt.isEmpty()) return true;
-        List<Statement> nonEmpty = bodyOpt.get().getStatements().stream()
-                .filter(s -> !(s instanceof EmptyStmt))
-                .toList();
-        if (nonEmpty.isEmpty()) return true;
-        if (nonEmpty.size() == 1) {
-            Statement only = nonEmpty.get(0);
-            if (only instanceof ReturnStmt ret) {
-                if (ret.getExpression().isEmpty()) return true;
-                var expr = ret.getExpression().get();
-                if (expr instanceof NullLiteralExpr) return true;
-                String s = expr.toString().strip();
-                if (s.equals("0") || s.equals("0L") || s.equals("0.0") || s.equals("false")
-                        || s.equals("true") || s.equals("\"\"") || s.equals("List.of()")
-                        || s.equals("Collections.emptyList()") || s.equals("Optional.empty()")) {
+        var flat = new ArrayList<Statement>();
+        flattenLiveStatements(bodyOpt.get(), flat);
+        if (flat.isEmpty()) return true;
+
+        var inertLocals = new HashMap<String, Boolean>();
+        for (Statement stmt : flat) {
+            if (stmt instanceof EmptyStmt || stmt instanceof AssertStmt) {
+                continue;
+            }
+            if (stmt instanceof ReturnStmt ret) {
+                if (ret.getExpression().isEmpty()) {
                     return true;
                 }
+                return isTrivialOrInertLocalExpr(ret.getExpression().get(), inertLocals);
             }
-            if (only instanceof ThrowStmt thr) {
+            if (stmt instanceof ThrowStmt thr) {
                 String s = thr.getExpression().toString();
                 if (s.contains("UnsupportedOperationException") || s.contains("TODO")) {
                     return true;
                 }
+                return false;
             }
+            if (stmt instanceof ExpressionStmt es) {
+                Expression expr = es.getExpression();
+                if (expr instanceof VariableDeclarationExpr vde) {
+                    for (VariableDeclarator vd : vde.getVariables()) {
+                        if (vd.getInitializer().isEmpty()) {
+                            inertLocals.put(vd.getNameAsString(), Boolean.TRUE);
+                        } else if (isTrivialOrInertLocalExpr(vd.getInitializer().get(), inertLocals)) {
+                            inertLocals.put(vd.getNameAsString(), Boolean.TRUE);
+                        } else {
+                            return false;
+                        }
+                    }
+                    continue;
+                }
+                if (expr instanceof AssignExpr ae
+                        && ae.getOperator() == AssignExpr.Operator.ASSIGN
+                        && ae.getTarget() instanceof NameExpr ne
+                        && inertLocals.containsKey(ne.getNameAsString())
+                        && isTrivialOrInertLocalExpr(ae.getValue(), inertLocals)) {
+                    continue;
+                }
+                if (isNoOpLogOrPrintCall(expr)) {
+                    continue;
+                }
+                return false;
+            }
+            // Any loop, conditional that isn't statically false, switch, try/catch, etc. is real logic
+            return false;
+        }
+        // Reached end of statements with no return/side effect -> hollow void stub
+        return true;
+    }
+
+    private static void flattenLiveStatements(BlockStmt block, List<Statement> out) {
+        for (Statement s : block.getStatements()) {
+            if (s instanceof EmptyStmt) {
+                continue;
+            }
+            if (s instanceof BlockStmt inner) {
+                flattenLiveStatements(inner, out);
+            } else if (s instanceof IfStmt ifs && isStaticBooleanLiteral(ifs.getCondition(), false)) {
+                ifs.getElseStmt().ifPresent(elseSt -> {
+                    if (elseSt instanceof BlockStmt eb) {
+                        flattenLiveStatements(eb, out);
+                    } else {
+                        out.add(elseSt);
+                    }
+                });
+            } else {
+                out.add(s);
+            }
+        }
+    }
+
+    private static boolean isStaticBooleanLiteral(Expression expr, boolean expected) {
+        Expression cur = expr;
+        while (cur instanceof EnclosedExpr enc) {
+            cur = enc.getInner();
+        }
+        return cur instanceof BooleanLiteralExpr ble && ble.getValue() == expected;
+    }
+
+    private static boolean isTrivialOrInertLocalExpr(Expression expr, Map<String, Boolean> inertLocals) {
+        Expression cur = expr;
+        while (cur instanceof EnclosedExpr enc) {
+            cur = enc.getInner();
+        }
+        if (cur instanceof NullLiteralExpr) {
+            return true;
+        }
+        if (cur instanceof NameExpr ne) {
+            return Boolean.TRUE.equals(inertLocals.get(ne.getNameAsString()));
+        }
+        String s = cur.toString().replaceAll("\\s+", "");
+        return s.equals("0") || s.equals("0L") || s.equals("0l") || s.equals("0.0") || s.equals("0.0f")
+                || s.equals("false") || s.equals("true") || s.equals("\"\"") || s.equals("''")
+                || s.equals("List.of()") || s.equals("Collections.emptyList()")
+                || s.equals("Set.of()") || s.equals("Collections.emptySet()")
+                || s.equals("Map.of()") || s.equals("Collections.emptyMap()")
+                || s.equals("Optional.empty()");
+    }
+
+    private static boolean isNoOpLogOrPrintCall(Expression expr) {
+        if (!(expr instanceof MethodCallExpr mc)) return false;
+        String scope = mc.getScope().map(s -> s.toString().toLowerCase(Locale.ROOT)).orElse("");
+        String name = mc.getNameAsString().toLowerCase(Locale.ROOT);
+        if (scope.equals("system.out") || scope.equals("system.err")) {
+            return name.startsWith("print");
+        }
+        if (scope.endsWith("log") || scope.endsWith("logger")) {
+            return Set.of("trace", "debug", "info", "warn", "error").contains(name);
         }
         return false;
     }
@@ -618,12 +783,12 @@ public final class AstRefactoringPurityVerifier {
     private static Map<String, String> indexNormalizedMethods(CompilationUnit cu) {
         var map = new TreeMap<String, String>();
         for (MethodDeclaration md : cu.findAll(MethodDeclaration.class)) {
-            map.put(md.getSignature().asString(), normalizedMethodEntry(md));
+            map.put(enclosingTypeKey(md) + "#" + md.getSignature().asString(), normalizedMethodEntry(md));
         }
         for (ConstructorDeclaration cd : cu.findAll(ConstructorDeclaration.class)) {
             String params = String.join(", ", cd.getParameters().stream()
                     .map(p -> p.getTypeAsString()).toList());
-            String key = "<init>(" + params + ")";
+            String key = enclosingTypeKey(cd) + "#<init>(" + params + ")";
             String bodyNorm = normalizeAstString(cd.getBody());
             String sigNorm = cd.getDeclarationAsString(true, true, true).replaceAll("\\s+", " ").strip();
             map.put(key, sigNorm + " " + bodyNorm);
@@ -634,12 +799,99 @@ public final class AstRefactoringPurityVerifier {
     private static Map<String, String> indexNormalizedFields(CompilationUnit cu) {
         var map = new TreeMap<String, String>();
         for (FieldDeclaration fd : cu.findAll(FieldDeclaration.class)) {
+            String owner = enclosingTypeKey(fd);
             String fullNorm = fd.toString().replaceAll("\\s+", " ").strip();
             for (VariableDeclarator vd : fd.getVariables()) {
-                map.put(vd.getNameAsString(), fullNorm);
+                map.put(owner + "#" + vd.getNameAsString(), fullNorm);
             }
         }
         return map;
+    }
+
+    private static Map<String, String> indexNormalizedInitializers(CompilationUnit cu) {
+        var map = new TreeMap<String, String>();
+        var counters = new HashMap<String, Integer>();
+        for (InitializerDeclaration init : cu.findAll(InitializerDeclaration.class)) {
+            String prefix = enclosingTypeKey(init) + (init.isStatic() ? "#static_init#" : "#instance_init#");
+            int idx = counters.merge(prefix, 1, Integer::sum);
+            map.put(prefix + idx, normalizeAstString(init.getBody()));
+        }
+        return map;
+    }
+
+    private record TypeHeader(
+            List<String> annotations,
+            List<String> modifiers,
+            List<String> extendedTypes,
+            List<String> implementedTypes) {}
+
+    private static Map<String, TypeHeader> indexTypeHeaders(CompilationUnit cu) {
+        var map = new TreeMap<String, TypeHeader>();
+        for (TypeDeclaration<?> td : cu.findAll(TypeDeclaration.class)) {
+            String key = selfAndEnclosingTypeKey(td);
+            List<String> anns = td.getAnnotations().stream()
+                    .map(a -> a.toString().replaceAll("\\s+", " ").strip())
+                    .toList();
+            List<String> mods = td.getModifiers().stream()
+                    .map(m -> m.getKeyword().asString())
+                    .toList();
+            List<String> ext = td instanceof ClassOrInterfaceDeclaration cid
+                    ? cid.getExtendedTypes().stream().map(t -> t.toString().replaceAll("\\s+", " ").strip()).toList()
+                    : List.of();
+            List<String> impl = td instanceof ClassOrInterfaceDeclaration cid
+                    ? cid.getImplementedTypes().stream().map(t -> t.toString().replaceAll("\\s+", " ").strip()).toList()
+                    : td instanceof EnumDeclaration ed
+                    ? ed.getImplementedTypes().stream().map(t -> t.toString().replaceAll("\\s+", " ").strip()).toList()
+                    : td instanceof RecordDeclaration rd
+                    ? rd.getImplementedTypes().stream().map(t -> t.toString().replaceAll("\\s+", " ").strip()).toList()
+                    : List.of();
+            map.put(key, new TypeHeader(anns, mods, ext, impl));
+        }
+        return map;
+    }
+
+    private static String simpleTypeNameFromPath(String path) {
+        if (path == null || path.isBlank()) return "";
+        String norm = path.replace('\\', '/');
+        int slash = norm.lastIndexOf('/');
+        String file = slash >= 0 ? norm.substring(slash + 1) : norm;
+        return file.endsWith(".java") ? file.substring(0, file.length() - 5) : file;
+    }
+
+    private static List<String> normalizeImports(CompilationUnit cu) {
+        return cu.getImports().stream()
+                .map(i -> i.toString().replaceAll("\\s+", " ").strip())
+                .sorted()
+                .toList();
+    }
+
+    private static String enclosingTypeKey(Node node) {
+        Optional<Node> parent = node.getParentNode();
+        while (parent.isPresent()) {
+            Node p = parent.get();
+            if (p instanceof TypeDeclaration<?> td) {
+                return selfAndEnclosingTypeKey(td);
+            }
+            if (p instanceof ObjectCreationExpr oce && oce.getAnonymousClassBody().isPresent()) {
+                return enclosingTypeKey(oce) + "$anon:" + oce.getType().asString();
+            }
+            parent = p.getParentNode();
+        }
+        return "<top>";
+    }
+
+    private static String selfAndEnclosingTypeKey(TypeDeclaration<?> td) {
+        var parts = new ArrayList<String>();
+        Node cur = td;
+        while (cur != null) {
+            if (cur instanceof TypeDeclaration<?> enclosingTd) {
+                parts.addFirst(enclosingTd.getNameAsString());
+            } else if (cur instanceof ObjectCreationExpr oce && oce.getAnonymousClassBody().isPresent()) {
+                parts.addFirst("anon:" + oce.getType().asString());
+            }
+            cur = cur.getParentNode().orElse(null);
+        }
+        return parts.isEmpty() ? "<top>" : String.join(".", parts);
     }
 
     private static String normalizeAstString(BlockStmt block) {

@@ -354,6 +354,17 @@ class AstRefactoringPurityVerifierTest {
                 g -> ClosedLoopRepairOrchestrator.GAP_REPAIR_BUDGET_EXHAUSTED.equals(g.reasonCode())));
 
         // Case B: APR mode with Patch Augmentation ranks clean 4-gate deterministic recipe above QMOOD-degraded plausible patch
+        var springOkReport = new SpringPreservationChecker.SpringPreservationReport(
+                SpringPreservationChecker.Status.NOT_APPLICABLE, 0, 0, 0, 0, 0, 0,
+                List.of(), ContentDigest.sha256Utf8("spring-ok"), "not-spring");
+        var behOkReport = new BehavioralDiffService.BehavioralDiffReport(
+                BehavioralDiffService.BehavioralVerdict.EQUIVALENT_ON_BOUNDED_CHECKS,
+                1, 1, 0, 1, 0, 0, 0, 0, Optional.empty(), List.of(),
+                ContentDigest.sha256Utf8("beh-ok"), "eq");
+        var purityOkReport = new AstRefactoringPurityVerifier.VerificationResult(
+                AstRefactoringPurityVerifier.VERSION, true, true, true, true, false,
+                AstRefactoringPurityVerifier.RefactoringKind.EXTRACT_AND_MOVE_METHOD,
+                List.of(), List.of(), null);
         var aprResult = CapturedRepair.executeClosedLoopCampaign(
                 snapshot,
                 ClosedLoopRepairOrchestrator.LoopConfig.aprDefault(),
@@ -366,9 +377,9 @@ class AstRefactoringPurityVerifierTest {
                                 "aug-clean", null, "patch-aug-clean", true, "java.extract-and-move-method", 6, Map.of())),
                 cand -> new ClosedLoopRepairOrchestrator.SandboxRoundOutcome(
                         true, true, 0, 0, List.of(), List.of(),
-                        Optional.empty(), Optional.empty(),
+                        Optional.of(springOkReport), Optional.of(behOkReport),
                         Optional.of(cand.candidateId().equals("aug-clean") ? qmoodClean : qmoodDegraded),
-                        Optional.empty()),
+                        Optional.of(purityOkReport)),
                 () -> {});
         assertTrue(aprResult.succeeded());
         assertEquals("aug-clean", aprResult.winningCandidate().orElseThrow().candidate().candidateId());
@@ -1034,5 +1045,218 @@ class AstRefactoringPurityVerifierTest {
                 baseline2,
                 cand2.afterFiles());
         assertTrue(purity2.passed(), () -> "Hybrid MOVE_AND_RENAME_METHOD must pass AST purity gate: " + purity2.violations());
+    }
+
+    @Test
+    void failClosedFourGatesRejectMissingReportsAndUnknownUntestedUnlessExplicitlyOverridden() {
+        var snap = new SnapshotIdentity("snapshot:sha256:" + "a".repeat(64));
+        var cand = new ClosedLoopRepairOrchestrator.PatchCandidate(
+                "c1", null, "patch-1", true, "r1", 2, Map.of());
+        var emptyOutcome = new ClosedLoopRepairOrchestrator.SandboxRoundOutcome(
+                true, true, 0, 0, List.of(), List.of(),
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+
+        var failMissing = ClosedLoopRepairOrchestrator.evaluateFourGates(
+                cand, emptyOutcome, Optional.empty(), -2.0);
+        assertFalse(failMissing.allFourGatesPassed());
+        assertTrue(failMissing.gateFailures().stream().anyMatch(f -> f.startsWith("SPRING_PRESERVATION_MISSING")));
+        assertTrue(failMissing.gateFailures().stream().anyMatch(f -> f.startsWith("BEHAVIORAL_DIFF_MISSING")));
+        assertTrue(failMissing.gateFailures().stream().anyMatch(f -> f.startsWith("QMOOD_GUARD_MISSING")));
+        assertTrue(failMissing.gateFailures().stream().anyMatch(f -> f.startsWith("AST_PURITY_MISSING")));
+
+        var springOk = new SpringPreservationChecker.SpringPreservationReport(
+                SpringPreservationChecker.Status.NOT_APPLICABLE, 0, 0, 0, 0, 0, 0,
+                List.of(), ContentDigest.sha256Utf8("sp"), "ok");
+        var behUntested = new BehavioralDiffService.BehavioralDiffReport(
+                BehavioralDiffService.BehavioralVerdict.UNKNOWN_UNTESTED,
+                0, 0, 0, 0, 0, 0, 0, 0, Optional.empty(), List.of(),
+                ContentDigest.sha256Utf8("bu"), "untested");
+        var qmood = QmoodQualityModel.compute(List.of(
+                new QmoodQualityModel.ClassMetricProfile("com.acme.Svc", 0, 2, 2, 1, 0.8, 1, 0, 4, 0, 2, 4, false)),
+                0, 90.0);
+        var purityOk = new AstRefactoringPurityVerifier.VerificationResult(
+                AstRefactoringPurityVerifier.VERSION, true, true, true, true, false,
+                AstRefactoringPurityVerifier.RefactoringKind.EXTRACT_METHOD, List.of(), List.of(), null);
+        var untestedOutcome = new ClosedLoopRepairOrchestrator.SandboxRoundOutcome(
+                true, true, 0, 0, List.of(), List.of(),
+                Optional.of(springOk), Optional.of(behUntested), Optional.of(qmood), Optional.of(purityOk));
+
+        var strictEval = ClosedLoopRepairOrchestrator.evaluateFourGates(
+                cand, untestedOutcome, Optional.of(qmood), -2.0, false);
+        assertFalse(strictEval.allFourGatesPassed(), "UNKNOWN_UNTESTED must fail closed when override=false");
+        assertFalse(strictEval.provisionalUntested());
+        assertTrue(strictEval.gateFailures().stream().anyMatch(f -> f.startsWith("BEHAVIORAL_UNKNOWN_UNTESTED")));
+
+        var overrideEval = ClosedLoopRepairOrchestrator.evaluateFourGates(
+                cand, untestedOutcome, Optional.of(qmood), -2.0, true);
+        assertTrue(overrideEval.allFourGatesPassed(), "allowUntestedOverride=true accepts UNKNOWN_UNTESTED");
+        assertTrue(overrideEval.provisionalUntested(), "provisionalUntested must record override usage");
+
+        // APR loop must continue past a plausible candidate that fails Gate 1..4 until finding a 4-gate winner
+        var behEq = new BehavioralDiffService.BehavioralDiffReport(
+                BehavioralDiffService.BehavioralVerdict.EQUIVALENT_ON_BOUNDED_CHECKS,
+                1, 1, 0, 1, 0, 0, 0, 0, Optional.empty(), List.of(),
+                ContentDigest.sha256Utf8("be"), "eq");
+        var badPurity = new AstRefactoringPurityVerifier.VerificationResult(
+                AstRefactoringPurityVerifier.VERSION, false, false, true, true, true,
+                AstRefactoringPurityVerifier.RefactoringKind.EXTRACT_METHOD, List.of("HOLLOW_STUB"), List.of(), null);
+        var sawFeedback = new AtomicBoolean(false);
+        var aprSearch = ClosedLoopRepairOrchestrator.execute(
+                snap,
+                ClosedLoopRepairOrchestrator.LoopConfig.aprDefault(),
+                Optional.of(qmood),
+                false,
+                (outer, inner, fb) -> {
+                    if (fb.isPresent() && fb.get().logTail().contains("DETERMINISTIC_GATE_REJECTED")) {
+                        sawFeedback.set(true);
+                        return Optional.of(new ClosedLoopRepairOrchestrator.PatchCandidate(
+                                "good", null, "good-patch", true, "r", 2, Map.of()));
+                    }
+                    return Optional.of(new ClosedLoopRepairOrchestrator.PatchCandidate(
+                            "bad-seed", null, "bad-patch", false, "", 2, Map.of()));
+                },
+                null,
+                patch -> new ClosedLoopRepairOrchestrator.SandboxRoundOutcome(
+                        true, true, 0, 0, List.of(), List.of(),
+                        Optional.of(springOk), Optional.of(behEq), Optional.of(qmood),
+                        Optional.of(patch.candidateId().equals("good") ? purityOk : badPurity)),
+                () -> {});
+        assertTrue(sawFeedback.get(), "APR loop must feed back gate rejection and keep searching");
+        assertTrue(aprSearch.succeeded());
+        assertEquals("good", aprSearch.winningCandidate().orElseThrow().candidate().candidateId());
+
+        // Exact LCS/Myers line diff must count duplicate inserted/removed lines
+        assertEquals(0, ClosedLoopRepairOrchestrator.countChangedLines("same\nline", "same\nline"));
+        assertEquals(2, ClosedLoopRepairOrchestrator.countChangedLines("a\nb\na", "a\nb\na\na\na"));
+    }
+
+    @Test
+    void compoundRecipesPreserveStringLiteralsPropagateThrowsAndRejectAmbiguousOverloads() {
+        String svcPath = "src/main/java/com/acme/Svc.java";
+        String calcPath = "src/main/java/com/acme/Calc.java";
+        String svcSrc = """
+                package com.acme;
+                import java.io.IOException;
+                public class Svc {
+                    private final Calc calc = new Calc();
+                    public int run(int a) throws IOException {
+                        String label = "calc.base()";
+                        int v = calc.base() + a + label.length();
+                        return v;
+                    }
+                    public int overloaded(int a) { return a + 1; }
+                    public String overloaded(String s) { return s; }
+                }
+                """;
+        String calcSrc = """
+                package com.acme;
+                public class Calc {
+                    public int base() { return 7; }
+                }
+                """;
+        // 1. EXTRACT_AND_MOVE_METHOD must preserve string literal "calc.base()" while unscoping real calc.base() call
+        var exMoveReq = new OpenRewriteCompoundRecipes.CompoundRequest(
+                JavaRepairRecipes.Recipe.EXTRACT_AND_MOVE_METHOD,
+                svcPath, "run", 6, 7, calcPath, "Calc", "compute", "calc", Set.of(), Set.of());
+        var exMoveRes = OpenRewriteCompoundRecipes.apply(exMoveReq, Map.of(svcPath, svcSrc, calcPath, calcSrc));
+        assertTrue(exMoveRes.applied(), exMoveRes.reason());
+        String afterCalc = exMoveRes.changes().stream()
+                .filter(c -> c.path().equals(calcPath)).findFirst().orElseThrow().afterText();
+        assertTrue(afterCalc.contains("\"calc.base()\""), "String literal must NOT be mutated by text replace");
+        assertTrue(afterCalc.contains("throws IOException"), "throws IOException must propagate to extracted method");
+
+        // 2. Ambiguous overloaded bare method name fails closed; signature disambiguates cleanly
+        var ambigReq = new OpenRewriteCompoundRecipes.CompoundRequest(
+                JavaRepairRecipes.Recipe.MOVE_INSTANCE_METHOD,
+                svcPath, "overloaded", 0, 0, calcPath, "Calc", "", "calc", Set.of(), Set.of());
+        var ambigRes = OpenRewriteCompoundRecipes.apply(ambigReq, Map.of(svcPath, svcSrc, calcPath, calcSrc));
+        assertFalse(ambigRes.applied());
+        assertEquals("AMBIGUOUS_OVERLOADED_METHOD:overloaded", ambigRes.reason());
+
+        var sigReq = new OpenRewriteCompoundRecipes.CompoundRequest(
+                JavaRepairRecipes.Recipe.MOVE_INSTANCE_METHOD,
+                svcPath, "overloaded(int)", 0, 0, calcPath, "Calc", "", "calc", Set.of(), Set.of());
+        var sigRes = OpenRewriteCompoundRecipes.apply(sigReq, Map.of(svcPath, svcSrc, calcPath, calcSrc));
+        assertTrue(sigRes.applied(), sigRes.reason());
+    }
+
+    @Test
+    void purityVerifierCatchesMultiStmtHollowStubNestedClassCollisionAndTypeHeaderOrStaticInitMutations() {
+        // 1. Multi-statement hollow stub (`int x = 0; return x;`) detected
+        String pBefore = """
+                package com.acme;
+                public class StubCheck {
+                    public int work(int a) {
+                        int r = a * 2;
+                        return r + 1;
+                    }
+                }
+                """;
+        String multiStmtStubAfter = """
+                package com.acme;
+                public class StubCheck {
+                    public int work(int a) {
+                        int z = stubHelper();
+                        int r = a * 2;
+                        return r + z + 1;
+                    }
+                    private int stubHelper() {
+                        int x = 0;
+                        if (false) { System.out.println("dead"); }
+                        return x;
+                    }
+                }
+                """;
+        var stubRes = AstRefactoringPurityVerifier.verify(
+                AstRefactoringPurityVerifier.RefactoringSpec.extractMethod("StubCheck.java", "work", "stubHelper"),
+                Map.of("StubCheck.java", pBefore),
+                Map.of("StubCheck.java", multiStmtStubAfter));
+        assertFalse(stubRes.passed());
+        assertTrue(stubRes.hollowStubDetected(), "2-statement constant-prelude stub must trigger HOLLOW_STUB_DETECTED");
+
+        // 2. Nested class method collision + @Transactional removal + static {} initializer mutation caught by Gate 2
+        String txBefore = """
+                package com.acme;
+                import org.springframework.transaction.annotation.Transactional;
+                @Transactional
+                public class TxService {
+                    static { System.setProperty("x", "1"); }
+                    public int compute(int a) {
+                        int x = a * 2;
+                        return x + 1;
+                    }
+                    public int sibling() { return 1; }
+                    public static class Inner {
+                        public int sibling() { return 2; }
+                    }
+                }
+                """;
+        String txMutated = """
+                package com.acme;
+                import org.springframework.transaction.annotation.Transactional;
+                public class TxService {
+                    static { System.setProperty("x", "999"); }
+                    public int compute(int a) {
+                        int x = scale(a);
+                        return x + 1;
+                    }
+                    private int scale(int a) { return a * 2; }
+                    public int sibling() { return 1; }
+                    public static class Inner {
+                        public int sibling() { return 42; }
+                    }
+                }
+                """;
+        var txRes = AstRefactoringPurityVerifier.verify(
+                AstRefactoringPurityVerifier.RefactoringSpec.extractMethod("TxService.java", "compute", "scale"),
+                Map.of("TxService.java", txBefore),
+                Map.of("TxService.java", txMutated));
+        assertFalse(txRes.purityPassed(), "Removing @Transactional, mutating static {}, and mutating Inner.sibling must fail Gate 2");
+        assertTrue(txRes.outOfScopeMutations().stream().anyMatch(m -> m.contains("OUT_OF_SCOPE_TYPE_ANNOTATION_MUTATED")),
+                () -> "Expected type annotation mutation violation, got: " + txRes.outOfScopeMutations());
+        assertTrue(txRes.outOfScopeMutations().stream().anyMatch(m -> m.contains("OUT_OF_SCOPE_INITIALIZER_MUTATED")),
+                () -> "Expected static initializer mutation violation, got: " + txRes.outOfScopeMutations());
+        assertTrue(txRes.outOfScopeMutations().stream().anyMatch(m -> m.contains("TxService.Inner#sibling")),
+                () -> "Expected nested Inner#sibling mutation caught cleanly, got: " + txRes.outOfScopeMutations());
     }
 }

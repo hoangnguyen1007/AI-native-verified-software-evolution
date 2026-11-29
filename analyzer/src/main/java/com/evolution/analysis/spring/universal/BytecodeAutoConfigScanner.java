@@ -42,6 +42,8 @@ import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
+import org.objectweb.asm.signature.SignatureReader;
+import org.objectweb.asm.signature.SignatureVisitor;
 
 /**
  * Passive {@code --build=off} ASM bytecode extractor for Spring Boot starter JARs
@@ -228,7 +230,9 @@ public final class BytecodeAutoConfigScanner {
             List<ConditionAnnotation> conditions,
             ConditionEvidence.Artifact evidence,
             String scope,
-            List<String> qualifiers) {
+            List<String> qualifiers,
+            List<String> genericParameterTypeFqns,
+            List<String> methodAnnotations) {
         public StarterBean(
                 String declaringClassFqn,
                 String methodName,
@@ -243,7 +247,26 @@ public final class BytecodeAutoConfigScanner {
                 ConditionEvidence.Artifact evidence) {
             this(declaringClassFqn, methodName, methodDescriptor, returnTypeFqn, beanNames,
                     parameterTypeFqns, primary, fallback, lazy, conditions, evidence,
-                    "singleton", List.of());
+                    "singleton", List.of(), List.of(), List.of());
+        }
+
+        public StarterBean(
+                String declaringClassFqn,
+                String methodName,
+                String methodDescriptor,
+                String returnTypeFqn,
+                List<String> beanNames,
+                List<String> parameterTypeFqns,
+                boolean primary,
+                boolean fallback,
+                boolean lazy,
+                List<ConditionAnnotation> conditions,
+                ConditionEvidence.Artifact evidence,
+                String scope,
+                List<String> qualifiers) {
+            this(declaringClassFqn, methodName, methodDescriptor, returnTypeFqn, beanNames,
+                    parameterTypeFqns, primary, fallback, lazy, conditions, evidence,
+                    scope, qualifiers, List.of(), List.of());
         }
 
         public StarterBean {
@@ -257,6 +280,8 @@ public final class BytecodeAutoConfigScanner {
             evidence = Objects.requireNonNull(evidence);
             scope = SpringXmlBeanExtractor.normalizeScope(scope);
             qualifiers = qualifiers == null ? List.of() : qualifiers.stream().filter(s -> s != null && !s.isBlank()).distinct().sorted().toList();
+            genericParameterTypeFqns = genericParameterTypeFqns == null ? List.of() : List.copyOf(genericParameterTypeFqns);
+            methodAnnotations = methodAnnotations == null ? List.of() : methodAnnotations.stream().filter(s -> s != null && !s.isBlank()).distinct().sorted().toList();
         }
     }
 
@@ -315,7 +340,9 @@ public final class BytecodeAutoConfigScanner {
             Map<String, Integer> conditionHistogram,
             Set<String> indexedClassFqns,
             long elapsedMs,
-            List<StarterAspect> aspects) {
+            List<StarterAspect> aspects,
+            Map<String, Set<String>> supertypesByType,
+            Map<String, Set<String>> annotationsByType) {
         public ScanResult(
                 ContentDigest identity,
                 int scannedJars,
@@ -327,7 +354,22 @@ public final class BytecodeAutoConfigScanner {
                 Set<String> indexedClassFqns,
                 long elapsedMs) {
             this(identity, scannedJars, metadataFilesRead, seedCandidates, configurations, problems,
-                    conditionHistogram, indexedClassFqns, elapsedMs, List.of());
+                    conditionHistogram, indexedClassFqns, elapsedMs, List.of(), Map.of(), Map.of());
+        }
+
+        public ScanResult(
+                ContentDigest identity,
+                int scannedJars,
+                int metadataFilesRead,
+                int seedCandidates,
+                List<StarterConfiguration> configurations,
+                List<ScanProblem> problems,
+                Map<String, Integer> conditionHistogram,
+                Set<String> indexedClassFqns,
+                long elapsedMs,
+                List<StarterAspect> aspects) {
+            this(identity, scannedJars, metadataFilesRead, seedCandidates, configurations, problems,
+                    conditionHistogram, indexedClassFqns, elapsedMs, aspects, Map.of(), Map.of());
         }
 
         public ScanResult {
@@ -337,6 +379,29 @@ public final class BytecodeAutoConfigScanner {
             conditionHistogram = Collections.unmodifiableMap(new TreeMap<>(conditionHistogram));
             indexedClassFqns = Collections.unmodifiableSet(new TreeSet<>(indexedClassFqns));
             aspects = aspects == null ? List.of() : aspects.stream().sorted().distinct().toList();
+            supertypesByType = freezeSortedSetMap(supertypesByType);
+            annotationsByType = freezeSortedSetMap(annotationsByType);
+        }
+
+        private static Map<String, Set<String>> freezeSortedSetMap(Map<String, Set<String>> input) {
+            if (input == null || input.isEmpty()) {
+                return Map.of();
+            }
+            var copy = new TreeMap<String, Set<String>>();
+            input.forEach((k, v) -> {
+                if (k != null && !k.isBlank() && v != null && !v.isEmpty()) {
+                    var s = new TreeSet<String>();
+                    for (String item : v) {
+                        if (item != null && !item.isBlank()) {
+                            s.add(item);
+                        }
+                    }
+                    if (!s.isEmpty()) {
+                        copy.put(k, Collections.unmodifiableSet(s));
+                    }
+                }
+            });
+            return Collections.unmodifiableMap(copy);
         }
 
         public int totalBeans() {
@@ -705,6 +770,8 @@ public final class BytecodeAutoConfigScanner {
         var configurations = new ArrayList<StarterConfiguration>();
         var aspects = new ArrayList<StarterAspect>();
         var histogram = new TreeMap<String, Integer>();
+        var supertypesByType = new TreeMap<String, Set<String>>();
+        var annotationsByType = new TreeMap<String, Set<String>>();
         int inspectedClasses = 0;
 
         try {
@@ -811,7 +878,18 @@ public final class BytecodeAutoConfigScanner {
                             sortedBeanConds,
                             rawBean.evidence(),
                             rawBean.scope(),
-                            rawBean.qualifiers()));
+                            rawBean.qualifiers(),
+                            rawBean.genericParameterTypeFqns(),
+                            rawBean.methodAnnotations()));
+                }
+
+                if (!parsed.supertypes.isEmpty()) {
+                    supertypesByType.computeIfAbsent(parsed.classFqn, ignored -> new TreeSet<>())
+                            .addAll(parsed.supertypes);
+                }
+                if (!parsed.classAnnotations.isEmpty()) {
+                    annotationsByType.computeIfAbsent(parsed.classFqn, ignored -> new TreeSet<>())
+                            .addAll(parsed.classAnnotations);
                 }
 
                 if (parsed.aspect || !parsed.pointcuts.isEmpty() || !parsed.advices.isEmpty()) {
@@ -892,6 +970,10 @@ public final class BytecodeAutoConfigScanner {
                     }
                 }
             }
+
+            // Passive header-only hierarchy & annotation scan for referenced bean/condition types in indexedClasses
+            collectReferencedTypeHierarchies(
+                    configurations, indexedClasses, openZips, limits, supertypesByType, annotationsByType);
         } finally {
             for (var z : openZips.values()) {
                 try {
@@ -920,6 +1002,12 @@ public final class BytecodeAutoConfigScanner {
         if (!aspects.isEmpty()) {
             digestInput.put("aspects", aspects);
         }
+        if (!supertypesByType.isEmpty()) {
+            digestInput.put("supertypesByType", supertypesByType);
+        }
+        if (!annotationsByType.isEmpty()) {
+            digestInput.put("annotationsByType", annotationsByType);
+        }
         ContentDigest identity = IngestionEvidence.digest(digestInput);
 
         return new ScanResult(
@@ -932,7 +1020,9 @@ public final class BytecodeAutoConfigScanner {
                 histogram,
                 indexedFqns,
                 elapsedMs,
-                aspects);
+                aspects,
+                supertypesByType,
+                annotationsByType);
     }
 
     /**
@@ -1558,7 +1648,9 @@ public final class BytecodeAutoConfigScanner {
             List<RawAnnUse> candidateMetaAnnotations,
             ConditionEvidence.Artifact evidence,
             String scope,
-            List<String> qualifiers) {}
+            List<String> qualifiers,
+            List<String> genericParameterTypeFqns,
+            List<String> methodAnnotations) {}
 
     private static final class ParsedClass {
         String classFqn;
@@ -1576,6 +1668,8 @@ public final class BytecodeAutoConfigScanner {
         final List<ParsedBean> beans = new ArrayList<>();
         final List<BytecodePointcut> pointcuts = new ArrayList<>();
         final List<BytecodeAdvice> advices = new ArrayList<>();
+        final Set<String> supertypes = new TreeSet<>();
+        final Set<String> classAnnotations = new TreeSet<>();
     }
 
     private static ParsedClass parseClassBytes(
@@ -1592,6 +1686,16 @@ public final class BytecodeAutoConfigScanner {
             public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
                 this.currentInternalName = name;
                 parsed.classFqn = name.replace('/', '.');
+                if (superName != null && !"java/lang/Object".equals(superName)) {
+                    parsed.supertypes.add(superName.replace('/', '.'));
+                }
+                if (interfaces != null) {
+                    for (String iface : interfaces) {
+                        if (iface != null && !"java/lang/Object".equals(iface)) {
+                            parsed.supertypes.add(iface.replace('/', '.'));
+                        }
+                    }
+                }
             }
 
             @Override
@@ -1608,6 +1712,9 @@ public final class BytecodeAutoConfigScanner {
             @Override
             public AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
                 String annFqn = Type.getType(descriptor).getClassName();
+                if (!annFqn.startsWith("java.lang.")) {
+                    parsed.classAnnotations.add(annFqn);
+                }
                 return new CollectingAnnotationVisitor(attrs -> {
                     switch (annFqn) {
                         case ANN_AUTO_CONFIGURATION -> {
@@ -1686,10 +1793,14 @@ public final class BytecodeAutoConfigScanner {
                     final List<String> beanNames = new ArrayList<>();
                     final List<ConditionAnnotation> methodConditions = new ArrayList<>();
                     final List<RawAnnUse> candidateMethodMeta = new ArrayList<>();
+                    final Set<String> methodMarkerAnnotations = new TreeSet<>();
 
                     @Override
                     public AnnotationVisitor visitAnnotation(String annDesc, boolean visible) {
                         String annFqn = Type.getType(annDesc).getClassName();
+                        if (!annFqn.startsWith("java.lang.")) {
+                            methodMarkerAnnotations.add(annFqn);
+                        }
                         return new CollectingAnnotationVisitor(attrs -> {
                             switch (annFqn) {
                                 case ANN_BEAN -> {
@@ -1758,6 +1869,7 @@ public final class BytecodeAutoConfigScanner {
                         var argTypes = Arrays.stream(Type.getArgumentTypes(descriptor))
                                 .map(Type::getClassName)
                                 .toList();
+                        var genericElemTypes = extractWrapperElementTypes(signature, argTypes);
                         String returnFqn = Type.getReturnType(descriptor).getClassName();
                         parsed.beans.add(new ParsedBean(
                                 parsed.classFqn,
@@ -1773,12 +1885,324 @@ public final class BytecodeAutoConfigScanner {
                                 candidateMethodMeta,
                                 evidence,
                                 scope,
-                                qualifiers.stream().distinct().sorted().toList()));
+                                qualifiers.stream().distinct().sorted().toList(),
+                                genericElemTypes,
+                                List.copyOf(methodMarkerAnnotations)));
                     }
                 };
             }
         }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
         return parsed;
+    }
+
+    private static final Set<String> GENERIC_WRAPPER_TYPES = Set.of(
+            "org.springframework.beans.factory.ObjectProvider",
+            "org.springframework.beans.factory.ObjectFactory",
+            "java.util.List",
+            "java.util.Collection",
+            "java.util.Set",
+            "java.util.Map",
+            "java.util.Optional",
+            "java.util.stream.Stream");
+
+    private static final class SigTypeNode {
+        String rawFqn;
+        char wildcard = '=';
+        boolean unbounded;
+        String typeVarName;
+        char baseType;
+        SigTypeNode arrayElement;
+        final List<SigTypeNode> typeArgs = new ArrayList<>();
+
+        static SigTypeNode unboundedWildcard() {
+            var n = new SigTypeNode();
+            n.unbounded = true;
+            return n;
+        }
+    }
+
+    private static final class SigTypeNodeBuilder extends SignatureVisitor {
+        private final SigTypeNode target;
+
+        SigTypeNodeBuilder(SigTypeNode target) {
+            super(Opcodes.ASM9);
+            this.target = target;
+        }
+
+        @Override
+        public void visitBaseType(char descriptor) {
+            target.baseType = descriptor;
+        }
+
+        @Override
+        public void visitTypeVariable(String name) {
+            target.typeVarName = name;
+        }
+
+        @Override
+        public SignatureVisitor visitArrayType() {
+            var elem = new SigTypeNode();
+            target.arrayElement = elem;
+            return new SigTypeNodeBuilder(elem);
+        }
+
+        @Override
+        public void visitClassType(String name) {
+            target.rawFqn = name.replace('/', '.');
+        }
+
+        @Override
+        public void visitInnerClassType(String name) {
+            target.rawFqn = (target.rawFqn == null ? "" : target.rawFqn + "$") + name;
+            target.typeArgs.clear();
+        }
+
+        @Override
+        public void visitTypeArgument() {
+            target.typeArgs.add(SigTypeNode.unboundedWildcard());
+        }
+
+        @Override
+        public SignatureVisitor visitTypeArgument(char wildcard) {
+            var child = new SigTypeNode();
+            child.wildcard = wildcard;
+            target.typeArgs.add(child);
+            return new SigTypeNodeBuilder(child);
+        }
+    }
+
+    static List<String> extractWrapperElementTypes(String methodSignature, List<String> erasedParamFqns) {
+        if (methodSignature == null || methodSignature.isBlank() || erasedParamFqns.isEmpty()) {
+            return List.of();
+        }
+        try {
+            var paramNodes = new ArrayList<SigTypeNode>();
+            var formalBounds = new HashMap<String, SigTypeNode>();
+            new SignatureReader(methodSignature).accept(new SignatureVisitor(Opcodes.ASM9) {
+                private String currentTypeVar;
+
+                @Override
+                public void visitFormalTypeParameter(String name) {
+                    currentTypeVar = name;
+                }
+
+                @Override
+                public SignatureVisitor visitClassBound() {
+                    if (currentTypeVar == null) {
+                        return super.visitClassBound();
+                    }
+                    var bound = new SigTypeNode();
+                    formalBounds.putIfAbsent(currentTypeVar, bound);
+                    return new SigTypeNodeBuilder(bound);
+                }
+
+                @Override
+                public SignatureVisitor visitInterfaceBound() {
+                    if (currentTypeVar == null) {
+                        return super.visitInterfaceBound();
+                    }
+                    var bound = new SigTypeNode();
+                    formalBounds.put(currentTypeVar, bound);
+                    return new SigTypeNodeBuilder(bound);
+                }
+
+                @Override
+                public SignatureVisitor visitParameterType() {
+                    var node = new SigTypeNode();
+                    paramNodes.add(node);
+                    return new SigTypeNodeBuilder(node);
+                }
+            });
+            if (paramNodes.size() != erasedParamFqns.size()) {
+                return List.of();
+            }
+            var out = new ArrayList<String>(paramNodes.size());
+            boolean anyResolved = false;
+            for (int i = 0; i < paramNodes.size(); i++) {
+                String baseErased = erasedParamFqns.get(i);
+                while (baseErased.endsWith("[]")) {
+                    baseErased = baseErased.substring(0, baseErased.length() - 2);
+                }
+                String resolved = "";
+                if (GENERIC_WRAPPER_TYPES.contains(baseErased)) {
+                    resolved = unwrapWrapperElementType(paramNodes.get(i), formalBounds, 0);
+                }
+                if (!resolved.isEmpty()) {
+                    anyResolved = true;
+                }
+                out.add(resolved);
+            }
+            return anyResolved ? List.copyOf(out) : List.of();
+        } catch (RuntimeException malformed) {
+            return List.of();
+        }
+    }
+
+    private static String unwrapWrapperElementType(
+            SigTypeNode node,
+            Map<String, SigTypeNode> formalBounds,
+            int depth) {
+        if (node == null || depth > 8 || node.unbounded || node.wildcard == '-') {
+            return "";
+        }
+        if (node.arrayElement != null) {
+            return unwrapWrapperElementType(node.arrayElement, formalBounds, depth + 1);
+        }
+        if (node.typeVarName != null) {
+            SigTypeNode bound = formalBounds.get(node.typeVarName);
+            if (bound == null || bound == node) {
+                return "";
+            }
+            return unwrapWrapperElementType(bound, formalBounds, depth + 1);
+        }
+        if (node.baseType != 0 || node.rawFqn == null || node.rawFqn.isBlank()) {
+            return "";
+        }
+        if (GENERIC_WRAPPER_TYPES.contains(node.rawFqn)) {
+            int argIdx = "java.util.Map".equals(node.rawFqn) ? 1 : 0;
+            if (node.typeArgs.size() <= argIdx) {
+                return "";
+            }
+            return unwrapWrapperElementType(node.typeArgs.get(argIdx), formalBounds, depth + 1);
+        }
+        if ("java.lang.Object".equals(node.rawFqn)) {
+            return "";
+        }
+        return node.rawFqn;
+    }
+
+    private static void collectReferencedTypeHierarchies(
+            List<StarterConfiguration> configurations,
+            Map<String, JarClassRef> indexedClasses,
+            Map<String, ZipFile> openZips,
+            Limits limits,
+            Map<String, Set<String>> supertypesByType,
+            Map<String, Set<String>> annotationsByType) {
+        var queue = new ArrayDeque<String>();
+        var visited = new HashSet<String>(supertypesByType.keySet());
+        for (var cfg : configurations) {
+            for (var cond : cfg.conditions()) {
+                enqueueConditionTypes(cond, queue);
+            }
+            for (var b : cfg.beans()) {
+                enqueueTypeName(b.returnTypeFqn(), queue);
+                for (String p : b.parameterTypeFqns()) {
+                    enqueueTypeName(p, queue);
+                }
+                for (String gp : b.genericParameterTypeFqns()) {
+                    enqueueTypeName(gp, queue);
+                }
+                for (var cond : b.conditions()) {
+                    enqueueConditionTypes(cond, queue);
+                }
+            }
+        }
+        // Seed already-discovered supertypes so transitive interfaces/superclasses are walked too
+        for (var sups : new ArrayList<>(supertypesByType.values())) {
+            for (String s : sups) {
+                enqueueTypeName(s, queue);
+            }
+        }
+        int scanned = 0;
+        while (!queue.isEmpty() && scanned < limits.maxTotalClasses()) {
+            String fqn = queue.poll();
+            if (!visited.add(fqn)) {
+                continue;
+            }
+            JarClassRef ref = indexedClasses.get(fqn);
+            if (ref == null) {
+                continue;
+            }
+            ZipFile zip = openZips.get(ref.binary().path().toString());
+            if (zip == null) {
+                try {
+                    zip = new ZipFile(ref.binary().path().toFile(), StandardCharsets.UTF_8);
+                    openZips.put(ref.binary().path().toString(), zip);
+                } catch (IOException ignored) {
+                    continue;
+                }
+            }
+            ZipEntry entry = zip.getEntry(ref.entryPath());
+            if (entry == null) {
+                continue;
+            }
+            byte[] bytes;
+            try {
+                bytes = readEntryBounded(zip, entry, limits.maxEntryBytes() + 1);
+            } catch (IOException ignored) {
+                continue;
+            }
+            if (bytes.length > limits.maxEntryBytes()) {
+                continue;
+            }
+            scanned++;
+            try {
+                var reader = new ClassReader(bytes);
+                var sups = new TreeSet<String>();
+                var anns = new TreeSet<String>();
+                reader.accept(new ClassVisitor(Opcodes.ASM9) {
+                    @Override
+                    public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+                        if (superName != null && !"java/lang/Object".equals(superName)) {
+                            sups.add(superName.replace('/', '.'));
+                        }
+                        if (interfaces != null) {
+                            for (String iface : interfaces) {
+                                if (iface != null && !"java/lang/Object".equals(iface)) {
+                                    sups.add(iface.replace('/', '.'));
+                                }
+                            }
+                        }
+                    }
+
+                    @Override
+                    public AnnotationVisitor visitAnnotation(String descriptor, boolean visible) {
+                        String annFqn = Type.getType(descriptor).getClassName();
+                        if (!annFqn.startsWith("java.lang.")) {
+                            anns.add(annFqn);
+                        }
+                        return null;
+                    }
+                }, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+                if (!sups.isEmpty()) {
+                    supertypesByType.computeIfAbsent(fqn, ignored -> new TreeSet<>()).addAll(sups);
+                    for (String sup : sups) {
+                        if (!visited.contains(sup)) {
+                            queue.add(sup);
+                        }
+                    }
+                }
+                if (!anns.isEmpty()) {
+                    annotationsByType.computeIfAbsent(fqn, ignored -> new TreeSet<>()).addAll(anns);
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private static void enqueueConditionTypes(ConditionAnnotation cond, ArrayDeque<String> queue) {
+        for (String v : cond.attributes().getOrDefault("value", List.of())) {
+            enqueueTypeName(v, queue);
+        }
+        for (String v : cond.attributes().getOrDefault("type", List.of())) {
+            enqueueTypeName(v, queue);
+        }
+        for (String v : cond.attributes().getOrDefault("parameterizedContainer", List.of())) {
+            enqueueTypeName(v, queue);
+        }
+    }
+
+    private static void enqueueTypeName(String raw, ArrayDeque<String> queue) {
+        if (raw == null || raw.isBlank()) {
+            return;
+        }
+        String clean = raw;
+        while (clean.endsWith("[]")) {
+            clean = clean.substring(0, clean.length() - 2);
+        }
+        if (!clean.isBlank() && !clean.startsWith("java.lang.") && clean.contains(".")) {
+            queue.add(clean);
+        }
     }
 
     private static void expandMetaAnnotations(

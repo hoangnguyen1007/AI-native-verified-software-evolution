@@ -1382,6 +1382,126 @@ class IncrementalCdclAndCoiSlicerTest {
                 -maxBits[0], -maxBits[1], maxBits[2], -maxBits[3], maxBits[4]).status());
     }
 
+    @Test
+    void spel27BitDurationParserAndCuttingPlanesPassEndToEnd() {
+        var snap = com.evolution.analysis.contract.identity.SnapshotIdentity.from(
+                com.evolution.analysis.contract.identity.RepositoryIdentity.fromCanonicalCoordinate("https://example.test/u14.git"),
+                ContentDigest.sha256Utf8("u14-snap"));
+
+        // 1. 86_400_000 ms (27-bit) timeout lowers cleanly with 0 ArithmeticException and exact SAT boundary
+        var daySpec = ConditionEvidenceLowering.parseSpelNumericThreshold(
+                "#{${app.timeout:86400000} >= 86400000}").orElseThrow();
+        var daySession = new IncrementalCdclReasoner.Session(Limits.defaults());
+        int[] dayBits = new int[27];
+        for (int i = 0; i < 27; i++) dayBits[i] = daySession.newVariable("d_b" + i);
+        int dayOk = daySession.newVariable("day_ok");
+        var dayOutcome = ConditionEvidenceLowering.tryLowerSpelNumericThresholdBinaryWeightedToPb(
+                daySpec,
+                Map.of("app.timeout", new ConditionEvidenceLowering.IntDomainBounds(0, 86_400_000)),
+                Map.of("app.timeout", dayBits),
+                dayOk,
+                daySession,
+                snap,
+                ContentDigest.sha256Utf8("day-timeout"),
+                "app.timeout");
+        assertTrue(dayOutcome.summary().isPresent(), "86_400_000 ms (27-bit) must lower without 24-bit crash");
+        assertTrue(dayOutcome.capabilityGap().isEmpty());
+        // 86_399_999 vs 86_400_000
+        int[] underLits = new int[28];
+        int[] exactLits = new int[28];
+        underLits[0] = dayOk;
+        exactLits[0] = dayOk;
+        for (int j = 0; j < 27; j++) {
+            underLits[j + 1] = ((86_399_999 >> j) & 1) != 0 ? dayBits[j] : -dayBits[j];
+            exactLits[j + 1] = ((86_400_000 >> j) & 1) != 0 ? dayBits[j] : -dayBits[j];
+        }
+        assertEquals(UNSATISFIABLE, daySession.solveIncremental(ContentDigest.sha256Utf8("day-under"), underLits).status());
+        assertEquals(SATISFIABLE, daySession.solveIncremental(ContentDigest.sha256Utf8("day-exact"), exactLits).status());
+
+        // 2. Out-of-range span emits SPEL_NUMERIC_RANGE_EXCEEDED fail-closed gap (no ArithmeticException)
+        var hugeSpec = ConditionEvidenceLowering.parseSpelNumericThreshold("#{1000 * ${huge.ms:1} >= 1000}").orElseThrow();
+        var hugeSession = new IncrementalCdclReasoner.Session(Limits.defaults());
+        int[] hugeBits = new int[31];
+        for (int i = 0; i < 31; i++) hugeBits[i] = hugeSession.newVariable("h_b" + i);
+        var hugeOutcome = ConditionEvidenceLowering.tryLowerSpelNumericThresholdBinaryWeightedToPb(
+                hugeSpec,
+                Map.of("huge.ms", new ConditionEvidenceLowering.IntDomainBounds(0, 2_000_000_000)),
+                Map.of("huge.ms", hugeBits),
+                0,
+                hugeSession,
+                snap,
+                ContentDigest.sha256Utf8("huge-timeout"),
+                "huge.ms");
+        assertTrue(hugeOutcome.summary().isEmpty());
+        assertEquals(ConditionEvidenceLowering.GAP_SPEL_NUMERIC_RANGE_EXCEEDED,
+                hugeOutcome.capabilityGap().orElseThrow().reasonCode());
+
+        // 3. Parenthesized SpEL (a + b) * 2, zero coefficients, constant-fold, and Duration literals
+        var paren = ConditionEvidenceLowering.parseSpelNumericThreshold(
+                "#{(${a:1} + ${b:2}) * 2 >= 10}").orElseThrow();
+        assertEquals(2, paren.terms().size());
+        assertEquals(2, paren.terms().get(0).coefficient());
+        assertEquals(2, paren.terms().get(1).coefficient());
+        assertEquals(10, paren.threshold());
+
+        var zeroCoeff = ConditionEvidenceLowering.parseSpelNumericThreshold(
+                "#{0 * ${a:7} + ${b:3} >= 5}").orElseThrow();
+        assertEquals(1, zeroCoeff.terms().size());
+        assertEquals("b", zeroCoeff.terms().getFirst().propertyKey());
+        assertEquals(5, zeroCoeff.threshold());
+
+        var constFold = ConditionEvidenceLowering.parseSpelNumericThreshold("#{0 * ${a:1} >= 0}").orElseThrow();
+        assertTrue(constFold.terms().isEmpty());
+        assertEquals(0, constFold.threshold());
+
+        var durParsed = ConditionEvidenceLowering.parseSpelNumericThreshold(
+                "#{${app.timeout:30s} >= PT15S}").orElseThrow();
+        assertEquals(15_000, durParsed.threshold());
+        assertEquals(Optional.of(30_000), durParsed.terms().getFirst().defaultValue());
+        var oneDayParsed = ConditionEvidenceLowering.parseSpelNumericThreshold(
+                "#{${app.ttl:1d} >= 500ms}").orElseThrow();
+        assertEquals(500, oneDayParsed.threshold());
+        assertEquals(Optional.of(86_400_000), oneDayParsed.terms().getFirst().defaultValue());
+
+        // 4. PB Cutting-Planes on Pigeonhole PHP(6,5): exact UNSAT with >=30% fewer conflicts than clausal CDCL
+        var phpSession = new IncrementalCdclReasoner.Session(Limits.defaults());
+        int pigeons = 6;
+        int holes = 5;
+        int[][] x = new int[pigeons][holes];
+        for (int p = 0; p < pigeons; p++) {
+            for (int h = 0; h < holes; h++) {
+                x[p][h] = phpSession.newVariable("php_" + p + "_" + h);
+            }
+            phpSession.addPbConstraint(IncrementalCdclReasoner.PbConstraint.atLeastK(x[p], 1));
+        }
+        for (int h = 0; h < holes; h++) {
+            int[] col = new int[pigeons];
+            for (int p = 0; p < pigeons; p++) col[p] = x[p][h];
+            phpSession.addPbConstraint(IncrementalCdclReasoner.PbConstraint.atMostK(col, 1));
+        }
+        var phpAns = phpSession.solveIncremental(ContentDigest.sha256Utf8("php-6-5-pb"));
+        assertEquals(UNSATISFIABLE, phpAns.status(), "PHP(6,5) must be UNSAT");
+
+        // Compare against pure clausal encoding of PHP(6,5) to verify >=30% conflict reduction
+        var cnfPhpSession = new IncrementalCdclReasoner.Session(Limits.defaults());
+        int[][] cx = new int[pigeons][holes];
+        for (int p = 0; p < pigeons; p++) {
+            for (int h = 0; h < holes; h++) cx[p][h] = cnfPhpSession.newVariable("cphp_" + p + "_" + h);
+            cnfPhpSession.addPbConstraint(IncrementalCdclReasoner.PbConstraint.clause(cx[p]));
+        }
+        for (int h = 0; h < holes; h++) {
+            for (int p1 = 0; p1 < pigeons; p1++) {
+                for (int p2 = p1 + 1; p2 < pigeons; p2++) {
+                    cnfPhpSession.addPbConstraint(IncrementalCdclReasoner.PbConstraint.clause(-cx[p1][h], -cx[p2][h]));
+                }
+            }
+        }
+        assertEquals(UNSATISFIABLE, cnfPhpSession.solveIncremental(ContentDigest.sha256Utf8("php-6-5-cnf")).status());
+        assertTrue(phpSession.conflicts() <= cnfPhpSession.conflicts() * 0.70,
+                () -> "Cutting-planes PHP(6,5) must reduce conflicts >=30% vs clausal CDCL: pb="
+                        + phpSession.conflicts() + " cnf=" + cnfPhpSession.conflicts());
+    }
+
     private static BytecodeAutoConfigScanner.StarterConfiguration starterCfg(
             String fqn,
             ContentDigest jarDigest,

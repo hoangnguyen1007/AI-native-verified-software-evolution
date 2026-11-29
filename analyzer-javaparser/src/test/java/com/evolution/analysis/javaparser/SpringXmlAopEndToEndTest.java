@@ -255,6 +255,124 @@ class SpringXmlAopEndToEndTest {
                 absentOffline.status());
     }
 
+    @Test
+    void proxyTrapDetectorFiltersNonDiReferencesRespectsYamlSatTruthAndRecognizesCurrentProxy() throws Exception {
+        var files = new LinkedHashMap<String, SourceInput>();
+        files.put("build.gradle", src("build.gradle", "plugins { java }"));
+        files.put("src/main/java/app/BootApp.java", src("src/main/java/app/BootApp.java", """
+                package app;
+                import org.springframework.boot.autoconfigure.SpringBootApplication;
+                import org.springframework.context.annotation.Configuration;
+                import org.springframework.context.annotation.Profile;
+                import org.springframework.transaction.annotation.EnableTransactionManagement;
+                @SpringBootApplication
+                public class BootApp {
+                    @Configuration
+                    @Profile("legacy")
+                    @EnableTransactionManagement(proxyTargetClass = false)
+                    static class LegacyProxyCfg {}
+                }"""));
+        files.put("src/main/java/app/PayApi.java", src("src/main/java/app/PayApi.java", """
+                package app;
+                public interface PayApi { void pay(); }"""));
+        files.put("src/main/java/app/PayServiceImpl.java", src("src/main/java/app/PayServiceImpl.java", """
+                package app;
+                import org.springframework.aop.framework.AopContext;
+                import org.springframework.stereotype.Service;
+                import org.springframework.transaction.annotation.Transactional;
+                @Service
+                public class PayServiceImpl implements PayApi {
+                    public static void staticUtil() {}
+                    public void viaProxy() {
+                        ((PayServiceImpl) AopContext.currentProxy()).commit();
+                    }
+                    @Transactional
+                    public void commit() {}
+                }"""));
+        files.put("src/main/java/app/NonDiHelper.java", src("src/main/java/app/NonDiHelper.java", """
+                package app;
+                public class NonDiHelper {
+                    public boolean isPay(Object x) {
+                        PayServiceImpl.staticUtil();
+                        PayServiceImpl local = new PayServiceImpl();
+                        return x instanceof PayServiceImpl && local != null;
+                    }
+                }"""));
+        files.put("src/main/java/app/RealDiConsumer.java", src("src/main/java/app/RealDiConsumer.java", """
+                package app;
+                import org.springframework.beans.factory.annotation.Autowired;
+                import org.springframework.stereotype.Component;
+                @Component
+                public class RealDiConsumer {
+                    @Autowired
+                    private PayServiceImpl injectedImpl;
+                }"""));
+        files.put("src/test/java/app/PayServiceImplTest.java", src("src/test/java/app/PayServiceImplTest.java", """
+                package app;
+                import org.springframework.beans.factory.annotation.Autowired;
+                public class PayServiceImplTest {
+                    @Autowired
+                    private PayServiceImpl testField;
+                }"""));
+
+        var docs = files.values().stream().map(SourceInput::document).toList();
+        var snapshot = RepositorySnapshot.create(TestInputs.REPO, Optional.empty(), false,
+                docs.stream().map(SnapshotFile::from).toList(), docs);
+        var inputs = new RepositoryInputs(snapshot, files);
+        var build = new UniversalBuildIngestion().ingest(inputs,
+                new UniversalBuildIngestion.Policy(Optional.of(21), Optional.of(21), Optional.of("UTF-8"), 100, 10000, 1000, 16),
+                Optional.empty(), Map.of(), new BuildModelPolicy(List.of(), List.of(), Map.of(), 10000, 100, 16));
+        var key = new UniversalSourceIngestion.SourceSet(build.modules().getFirst().descriptor().identity(), SourcePlanModel.Kind.MAIN);
+        var component = new ManifestComponent(new VersionedIdentifier("test.u13", "1"), ContentDigest.sha256Utf8("u13"));
+        var platform = ComponentIngestionTest.fixture(Map.of("app/Stub.java", "package app; class Stub {}"), false)
+                .request().platform();
+        var assembled = new UniversalSourceIngestion().assemble(inputs, build,
+                Map.of(key, new UniversalSourceIngestion.Resolution(
+                        platform, List.of(), ContentDigest.sha256Utf8("empty-cp"), Optional.empty(), false)),
+                component, component, com.evolution.analysis.graph.KnowledgeGraph.schemaComponent());
+        var pipeline = new UniversalIngestionPipeline();
+        var run = pipeline.run(assembled, new JavaParserFrontend(), JavaParserFrontend.PROVIDER, 100, 100,
+                SpringFrameworkEvidence.ValidationMode.COMPATIBLE_FAMILY_OR_SOURCE_SCOPED);
+        var unit = run.units().stream().filter(u -> u.sourceSet().equals(key)).findFirst().orElseThrow();
+        var req = assembled.outcomes().stream().filter(o -> o.sourceSet().equals(key)).findFirst().orElseThrow().request().orElseThrow();
+        var framework = new SpringFrameworkEvidence(false, Optional.of(req.plan().classpathManifest()), List.of());
+        var sourceEvidence = new SpringSourceEvidence(req, unit.frontend().orElseThrow(), framework,
+                SpringFrameworkEvidence.ValidationMode.COMPATIBLE_FAMILY_OR_SOURCE_SCOPED);
+
+        // 1. @Profile("legacy") @EnableTransactionManagement(proxyTargetClass=false) + Boot default => MAY_BOTH_MODES
+        assertEquals(SpringProxyTrapDetector.ProxyModeTruth.MAY_BOTH_MODES,
+                SpringProxyTrapDetector.inferProxyModeTruth(sourceEvidence, null));
+
+        // 2. application.yml with spring.aop.proxy-target-class=false => MUST_JDK_PROXY
+        var docEv = new ConditionEvidence.Derived(List.of(sourceEvidence.identity()), SourceToSpringPlan.PROVIDER, "cfg");
+        var yamlConfig = new com.evolution.analysis.spring.condition.ConfigDataIngestion.Result(
+                ContentDigest.sha256Utf8("yaml"),
+                List.of(new com.evolution.analysis.spring.condition.ConfigDataIngestion.Document(
+                        "src/main/resources/application.yml", 0, Optional.empty(),
+                        Map.of("spring.aop.proxy-target-class", "false"), docEv, true)),
+                Map.of("spring.aop.proxy-target-class", "false"),
+                List.of(), Optional.empty(), List.of(), List.of());
+        assertEquals(SpringProxyTrapDetector.ProxyModeTruth.MUST_JDK_PROXY,
+                SpringProxyTrapDetector.inferProxyModeTruth(sourceEvidence, yamlConfig));
+
+        // 3. Strict DI filtering: ONLY RealDiConsumer.java (@Autowired) is flagged, NEVER NonDiHelper or src/test!
+        //    AND AopContext.currentProxy().commit() is NOT flagged as self-invocation bypass!
+        var traps = SpringProxyTrapDetector.detect(
+                sourceEvidence, SpringAopMetadataExtractor.Result.empty(), Set.of(), yamlConfig);
+        assertEquals(1, traps.jdkDynamicProxyTypeFindings().size(),
+                () -> "Only RealDiConsumer @Autowired field should trigger: " + traps.jdkDynamicProxyTypeFindings());
+        assertTrue(traps.jdkDynamicProxyTypeFindings().getFirst().callerMethod().contains("RealDiConsumer.java"));
+        assertTrue(traps.selfInvocationFindings().isEmpty(),
+                () -> "AopContext.currentProxy() must NOT trigger self-invocation bypass: " + traps.selfInvocationFindings());
+    }
+
+    private static SourceInput src(String path, String text) {
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        SourceClassification cls = path.endsWith(".java") ? SourceClassification.MAIN : SourceClassification.OTHER;
+        var doc = SourceDocument.create(TestInputs.REPO, TestInputs.MODULE, path, ContentDigest.sha256(bytes), cls);
+        return new SourceInput(doc, bytes);
+    }
+
     private static void putZip(ZipOutputStream zos, String name, byte[] data) throws Exception {
         zos.putNextEntry(new ZipEntry(name));
         zos.write(data);

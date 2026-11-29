@@ -279,4 +279,95 @@ class SpringAopMetadataExtractorTest {
         assertTrue(mayMode.jdkDynamicProxyTypeFindings().getFirst().triggers()
                 .contains("SAT_TRUTH:MAY[spring.aop.proxy-target-class=false]"));
     }
+
+    @Test
+    void detectsClassLevelSelfInvocationOverloadDisambiguationAndAspectJMode() {
+        // 1. Class-level @Cacheable (public -> public) and class-level @Transactional (private -> public),
+        //    plus public -> public @Transactional (NO FP because entry already starts tx!),
+        //    plus overloaded methods save(Order) plain vs save(Order,boolean) @Transactional!
+        var cacheService = new SpringProxyTrapDetector.BeanClassInfo(
+                "com.acme.CatalogService",
+                Set.of("public"),
+                Set.of("org.springframework.stereotype.Service",
+                        "org.springframework.cache.annotation.Cacheable",
+                        "org.springframework.transaction.annotation.Transactional"),
+                true,
+                List.of(
+                        new SpringProxyTrapDetector.MethodInfo(
+                                "com.acme.CatalogService", "publicEntry",
+                                Set.of("public"), Set.of(), "CatalogService.java", 10, "publicEntry()"),
+                        new SpringProxyTrapDetector.MethodInfo(
+                                "com.acme.CatalogService", "privateHelper",
+                                Set.of("private"), Set.of(), "CatalogService.java", 20, "privateHelper()"),
+                        new SpringProxyTrapDetector.MethodInfo(
+                                "com.acme.CatalogService", "cachedLookup",
+                                Set.of("public"), Set.of(), "CatalogService.java", 30, "cachedLookup(java.lang.String)"),
+                        new SpringProxyTrapDetector.MethodInfo(
+                                "com.acme.CatalogService", "save",
+                                Set.of("public"), Set.of(), "CatalogService.java", 40, "save(com.acme.Order)"),
+                        new SpringProxyTrapDetector.MethodInfo(
+                                "com.acme.CatalogService", "save",
+                                Set.of("public"),
+                                Set.of("org.springframework.transaction.annotation.Transactional"),
+                                "CatalogService.java", 50, "save(com.acme.Order,boolean)")),
+                "CatalogService.java", 5);
+
+        var calls = List.of(
+                // publicEntry -> cachedLookup: triggers @Cacheable (per-invocation), NOT @Transactional (same public tx boundary)
+                new SpringProxyTrapDetector.IntraClassCall(
+                        "com.acme.CatalogService", "publicEntry", "cachedLookup", true, "CatalogService.java", 12,
+                        "publicEntry()", "cachedLookup(java.lang.String)"),
+                // privateHelper -> cachedLookup: triggers BOTH @Cacheable AND @Transactional (non-public caller)
+                new SpringProxyTrapDetector.IntraClassCall(
+                        "com.acme.CatalogService", "privateHelper", "cachedLookup", true, "CatalogService.java", 22,
+                        "privateHelper()", "cachedLookup(java.lang.String)"),
+                // Overload 1: plain save(Order) -> NO @Transactional bypass!
+                new SpringProxyTrapDetector.IntraClassCall(
+                        "com.acme.CatalogService", "publicEntry", "save", true, "CatalogService.java", 14,
+                        "publicEntry()", "save(com.acme.Order)"),
+                // Overload 2: @Transactional save(Order,boolean) -> triggers @Transactional!
+                new SpringProxyTrapDetector.IntraClassCall(
+                        "com.acme.CatalogService", "publicEntry", "save", true, "CatalogService.java", 15,
+                        "publicEntry()", "save(com.acme.Order,boolean)"));
+
+        var res = SpringProxyTrapDetector.detectVariabilityAware(
+                SNAPSHOT, List.of(cacheService), calls,
+                SpringAopMetadataExtractor.Result.empty(),
+                SpringProxyTrapDetector.ProxyModeTruth.MUST_CGLIB);
+
+        // Expect 4 self-invocation findings:
+        //  - publicEntry -> cachedLookup (@Cacheable)
+        //  - privateHelper -> cachedLookup (@Cacheable + @Transactional)
+        //  - publicEntry -> save(Order) (@Cacheable only, NO @Transactional)
+        //  - publicEntry -> save(Order,boolean) (@Cacheable + @Transactional)
+        assertEquals(4, res.selfInvocationFindings().size(), () -> "self=" + res.selfInvocationFindings());
+        var pubToCached = res.selfInvocationFindings().stream()
+                .filter(f -> f.callerMethod().equals("publicEntry") && f.targetMethod().equals("cachedLookup"))
+                .findFirst().orElseThrow();
+        assertTrue(pubToCached.triggers().contains("@Cacheable"));
+        assertFalse(pubToCached.triggers().contains("@Transactional"),
+                "Public caller on class-level @Transactional must not double-flag public target");
+
+        var privToCached = res.selfInvocationFindings().stream()
+                .filter(f -> f.callerMethod().equals("privateHelper") && f.targetMethod().equals("cachedLookup"))
+                .findFirst().orElseThrow();
+        assertTrue(privToCached.triggers().containsAll(Set.of("@Cacheable", "@Transactional")));
+
+        assertEquals(1, res.selfInvocationFindings().stream()
+                        .filter(f -> f.targetMethod().equals("save") && f.triggers().contains("@Transactional"))
+                        .count(),
+                "Only overloaded save(Order,boolean) should trigger @Transactional, not plain save(Order)");
+
+        // 2. AdviceMode.ASPECTJ suppresses @Transactional proxy traps while keeping @Cacheable if not ASPECTJ
+        var aspectjRes = SpringProxyTrapDetector.detectVariabilityAware(
+                SNAPSHOT, List.of(cacheService), calls,
+                SpringAopMetadataExtractor.Result.empty(),
+                SpringProxyTrapDetector.ProxyModeTruth.MUST_CGLIB,
+                Set.of("TRANSACTIONAL"));
+        assertFalse(aspectjRes.selfInvocationFindings().stream()
+                        .anyMatch(f -> f.triggers().contains("@Transactional")),
+                "AdviceMode.ASPECTJ on @EnableTransactionManagement must suppress @Transactional proxy traps");
+        assertTrue(aspectjRes.selfInvocationFindings().stream()
+                        .anyMatch(f -> f.triggers().contains("@Cacheable")));
+    }
 }

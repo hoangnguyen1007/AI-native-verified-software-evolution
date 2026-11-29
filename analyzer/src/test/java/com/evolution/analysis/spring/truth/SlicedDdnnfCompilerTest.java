@@ -1100,6 +1100,193 @@ class SlicedDdnnfCompilerTest {
                 () -> "Expected exact 1/6 projected exposure ratio, got " + ratio);
     }
 
+    @Test
+    void projectedCounterexampleAnd1000RandomMixedOrderFormulasMatchBruteForceExactly() {
+        // 1. Minimal counterexample: Phi(e, y) = (y & e) | (!y & !e)
+        // Even if compiled without exogenous markings (so Y may be decided above E),
+        // countProjectedModels(Set.of("e")) MUST return 2 (never 1 from unordered max(1,1))!
+        var ce = new SliceBuilder();
+        int e = ce.variable("e");
+        int y = ce.variable("y");
+        // (y & e) | (!y & !e) in CNF: (e | !y) & (!e | y)
+        ce.addClause(e, -y);
+        ce.addClause(-e, y);
+        // Add equivalence y <-> y2 so y has higher degree (4 vs 2) if unconstrained, while keeping both e=T and e=F valid
+        int y2 = ce.variable("y2");
+        ce.addClause(y, -y2);
+        ce.addClause(-y, y2);
+        SliceProblem unconstrainedProblem = ce.build();
+        CompiledDdnnf unconstrainedDdnnf = SlicedDdnnfCompiler.compile(unconstrainedProblem).ddnnf().orElseThrow();
+        assertEquals(BigInteger.valueOf(2), unconstrainedDdnnf.countProjectedModels(Set.of("e")),
+                "Equivalence (y & e) | (!y & !e) has 2 valid e-worlds even when y has higher degree");
+
+        // Explicitly construct an unordered DAG (OR on y sitting above OR on e) to verify fail-closed guard
+        byte[] kinds = { CompiledDdnnf.KIND_FALSE, CompiledDdnnf.KIND_TRUE,
+                CompiledDdnnf.KIND_LITERAL, CompiledDdnnf.KIND_LITERAL,
+                CompiledDdnnf.KIND_OR, CompiledDdnnf.KIND_OR, CompiledDdnnf.KIND_OR };
+        int[] dataA = { 0, 0, 1, -1, 1, 1, 2 };
+        int[] dataB = { 0, 0, 0, 0, 1, 0, 2 }; // OR(y, high=lit(e), low=lit(-e))
+        int[] dataC = { 0, 0, 0, 0, 0, 1, 3 };
+        int[][] children = new int[7][];
+        final var handUnordered = new CompiledDdnnf(
+                2,
+                Map.of("e", 1, "y", 2),
+                new String[] { null, "e", "y" },
+                6, 7, kinds, dataA, dataB, dataC, children, null);
+        assertFalse(handUnordered.isOrderedForProjection(Set.of("e")));
+        var ex = assertThrows(SlicedDdnnfCompiler.UnorderedProjectionException.class,
+                () -> handUnordered.countProjectedModels(Set.of("e")));
+        assertEquals(SlicedDdnnfCompiler.GAP_DDNNF_PROJECTION_UNORDERED, ex.reasonCode());
+
+        // 2. 1,000 random formulas (mixed E and Y, clauses + PB + (y <-> e) motifs)
+        var rng = new Random(2026112901L);
+        for (int trial = 0; trial < 1_000; trial++) {
+            int nE = 2 + rng.nextInt(3); // 2..4 exogenous vars
+            int nY = 2 + rng.nextInt(3); // 2..4 endogenous vars
+            int nTotal = nE + nY;
+            var b = new SliceBuilder();
+            String[] names = new String[nTotal + 1];
+            Set<String> exoSet = new TreeSet<>();
+            for (int i = 1; i <= nE; i++) {
+                names[i] = "e" + i;
+                b.variable(names[i]);
+                exoSet.add(names[i]);
+            }
+            for (int i = nE + 1; i <= nTotal; i++) {
+                names[i] = "y" + (i - nE);
+                b.variable(names[i]);
+            }
+            // Deliberately add a (y <-> e) equivalence motif on ~half the trials
+            if ((trial & 1) == 0) {
+                int ev = 1 + rng.nextInt(nE);
+                int yv = nE + 1 + rng.nextInt(nY);
+                b.addClause(ev, -yv);
+                b.addClause(-ev, yv);
+            }
+            int clauseCount = 2 + rng.nextInt(5);
+            for (int c = 0; c < clauseCount; c++) {
+                int k = 2 + rng.nextInt(2);
+                int[] lits = new int[k];
+                for (int j = 0; j < k; j++) {
+                    int v = 1 + rng.nextInt(nTotal);
+                    lits[j] = rng.nextBoolean() ? v : -v;
+                }
+                b.addClause(lits);
+            }
+            if (rng.nextBoolean()) {
+                int[] pbLits = { 1, nE + 1, nTotal };
+                int[] pbW = { 1 + rng.nextInt(2), 1 + rng.nextInt(3), 1 + rng.nextInt(2) };
+                int pbRhs = 1 + rng.nextInt(4);
+                b.addPbConstraint(new PbConstraint(pbLits, pbW, pbRhs));
+            }
+
+            SliceProblem rawProb = b.build();
+            // Compile WITHOUT marking exogenous on half the trials to exercise automatic ordered fallback
+            SliceProblem compileProb = (trial % 3 == 0) ? rawProb.withExogenousVariables(exoSet) : rawProb;
+            CompiledDdnnf ddnnf = SlicedDdnnfCompiler.compile(compileProb).ddnnf().orElseThrow();
+
+            // Brute-force #∃Y. Φ(E, Y) and phiLit = 1 ("e1")
+            int totalWorlds = 1 << nTotal;
+            int exoWorlds = 1 << nE;
+            boolean[] validE = new boolean[exoWorlds];
+            boolean[] validEWithE1 = new boolean[exoWorlds];
+            for (int mask = 0; mask < totalWorlds; mask++) {
+                boolean[] assign = new boolean[nTotal + 1];
+                for (int v = 1; v <= nTotal; v++) {
+                    assign[v] = ((mask >> (v - 1)) & 1) != 0;
+                }
+                boolean sat = true;
+                for (PbConstraint pb : rawProb.constraints()) {
+                    if (!pb.evaluate(assign)) {
+                        sat = false;
+                        break;
+                    }
+                }
+                if (sat) {
+                    int eMask = mask & (exoWorlds - 1);
+                    validE[eMask] = true;
+                    if (assign[1]) {
+                        validEWithE1[eMask] = true;
+                    }
+                }
+            }
+            int expectedProj = 0;
+            int expectedProjE1 = 0;
+            for (int em = 0; em < exoWorlds; em++) {
+                if (validE[em]) expectedProj++;
+                if (validEWithE1[em]) expectedProjE1++;
+            }
+
+            final int fTrial = trial;
+            assertEquals(BigInteger.valueOf(expectedProj), ddnnf.countProjectedModels(exoSet),
+                    () -> "Projected count mismatch on trial " + fTrial);
+            assertEquals(BigInteger.valueOf(expectedProjE1), ddnnf.countProjectedModelsUnder(exoSet, 1),
+                    () -> "Conditioned projected count mismatch on trial " + fTrial);
+            if (expectedProj > 0) {
+                BigDecimal expectedRatio = SlicedDdnnfCompiler.computeExposureRatio(
+                        BigInteger.valueOf(expectedProjE1), BigInteger.valueOf(expectedProj));
+                assertEquals(0, expectedRatio.compareTo(ddnnf.projectedExposureRatio(exoSet, 1).orElseThrow()),
+                        () -> "Projected exposureRatio mismatch on trial " + fTrial);
+            } else {
+                assertTrue(ddnnf.projectedExposureRatio(exoSet, 1).isEmpty());
+            }
+        }
+    }
+
+    @Test
+    void projectedUniformSamplingAndSymmetricWitnessPairAvoidEndogenousMultiplicityBias() {
+        // e=true has 8 Y-completions (y1, y2, y3 unconstrained); e=false forces y1=y2=y3=false (1 completion).
+        // Unprojected sampling would draw e=true 8/9 (~88.9%) of the time;
+        // projected sampling MUST draw e=true 50% of the time and report mayExposureRatio = 0.5!
+        var b = new SliceBuilder();
+        int e = b.variable("e");
+        int y1 = b.variable("y1");
+        int y2 = b.variable("y2");
+        int y3 = b.variable("y3");
+        b.markExogenous("e");
+        b.addClause(e, -y1);
+        b.addClause(e, -y2);
+        b.addClause(e, -y3);
+
+        CompiledDdnnf ddnnf = SlicedDdnnfCompiler.compile(b.build()).ddnnf().orElseThrow();
+        assertEquals(BigInteger.valueOf(9), ddnnf.countModels());
+        assertEquals(BigInteger.valueOf(2), ddnnf.countProjectedModels());
+
+        int n = 2_000;
+        var samples = ddnnf.sampleUniform(n, 2026112902L);
+        long eTrue = samples.stream().filter(w -> Boolean.TRUE.equals(w.get("e"))).count();
+        double frac = (double) eTrue / n;
+        assertTrue(frac >= 0.45 && frac <= 0.55,
+                () -> "Projected sampleUniform biased by Y-multiplicity: frac=" + frac);
+
+        var projSamples = ddnnf.sampleProjectedUniform(Set.of("e"), n, 2026112903L);
+        long peTrue = projSamples.stream().filter(w -> Boolean.TRUE.equals(w.get("e"))).count();
+        double pFrac = (double) peTrue / n;
+        assertTrue(pFrac >= 0.45 && pFrac <= 0.55,
+                () -> "sampleProjectedUniform biased by Y-multiplicity: frac=" + pFrac);
+
+        var pair = ddnnf.sampleSymmetricMayWitnessPair(e, 2026112904L).orElseThrow();
+        assertEquals(BigInteger.ONE, pair.trueWorldCount());
+        assertEquals(BigInteger.ONE, pair.falseWorldCount());
+        assertEquals(BigInteger.valueOf(2), pair.validWorldCount());
+        assertEquals(0, new BigDecimal("0.5").compareTo(pair.mayExposureRatio()));
+    }
+
+    @Test
+    void largePbSumExceedingIntMaxCompilesAndCountsWithoutArithmeticException() {
+        var b = new SliceBuilder();
+        int x1 = b.variable("x1");
+        int x2 = b.variable("x2");
+        // maxSum = 3_000_000_000L > Integer.MAX_VALUE (used to crash CompilerSession ctor with Math.toIntExact)
+        b.addPbConstraint(new PbConstraint(
+                new int[] { x1, x2 },
+                new int[] { 1_500_000_000, 1_500_000_000 },
+                1_500_000_000));
+        var res = SlicedDdnnfCompiler.compile(b.build());
+        assertTrue(res.isComplete(), "Large PB sum > Integer.MAX_VALUE must compile cleanly");
+        assertEquals(BigInteger.valueOf(3), res.ddnnf().orElseThrow().countModels());
+    }
+
     private static int andClauseHelper(SliceBuilder b, int x, int y) {
         int out = b.newAuxiliaryVar();
         b.addClause(-out, x);

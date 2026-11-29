@@ -78,13 +78,9 @@ public final class PolyglotScopeGraphResolver {
 
     private static final Pattern GO_MODULE_LINE =
             Pattern.compile("^\\s*module\\s+(?:\"([^\"]+)\"|([^\\s/]+(?:/[^\\s/]+)*))\\s*(?://.*)?$");
-    private static final Pattern GO_REPLACE_LINE =
-            Pattern.compile("^\\s*(?:replace\\s+)?([^\\s]+)\\s+(?:v[^\\s]+\\s+)?=>\\s+(\\.\\.?/[^\\s]+)\\s*(?://.*)?$");
     private static final Pattern TOML_SECTION = Pattern.compile("^\\s*\\[\\s*([^\\]]+?)\\s*\\]\\s*(?:#.*)?$");
     private static final Pattern TOML_KV_STRING =
             Pattern.compile("^\\s*([A-Za-z0-9_.-]+)\\s*=\\s*[\"']([^\"']+)[\"']\\s*(?:#.*)?$");
-    private static final Pattern TOML_PATH_DEP =
-            Pattern.compile("^\\s*([A-Za-z0-9_-]+)\\s*=\\s*\\{[^}]*\\bpath\\s*=\\s*[\"']([^\"']+)[\"'][^}]*\\}");
     private static final Pattern PNPM_PKG_LINE =
             Pattern.compile("^\\s*-\\s*['\"]?([^'\"#]+?)['\"]?\\s*(?:#.*)?$");
     private static final Pattern STRING_TOKEN = Pattern.compile("[\"']([^\"']+)[\"']");
@@ -344,10 +340,28 @@ public final class PolyglotScopeGraphResolver {
             String crateName,
             String libPath,
             List<String> workspaceMembers,
-            Map<String, String> localPathDeps) {
+            Map<String, String> localPathDeps,
+            List<String> workspaceExclude,
+            Map<String, String> depPackageAliases,
+            Set<String> workspaceInheritedDeps) {
         public CargoCrateManifest {
             workspaceMembers = List.copyOf(workspaceMembers);
             localPathDeps = Collections.unmodifiableMap(new TreeMap<>(localPathDeps));
+            workspaceExclude = List.copyOf(workspaceExclude == null ? List.of() : workspaceExclude);
+            depPackageAliases = Collections.unmodifiableMap(new TreeMap<>(depPackageAliases == null ? Map.of() : depPackageAliases));
+            workspaceInheritedDeps = Collections.unmodifiableSet(new TreeSet<>(workspaceInheritedDeps == null ? Set.of() : workspaceInheritedDeps));
+        }
+
+        public CargoCrateManifest(
+                String manifestPath,
+                String rootDir,
+                String packageName,
+                String crateName,
+                String libPath,
+                List<String> workspaceMembers,
+                Map<String, String> localPathDeps) {
+            this(manifestPath, rootDir, packageName, crateName, libPath,
+                    workspaceMembers, localPathDeps, List.of(), Map.of(), Set.of());
         }
     }
 
@@ -3179,28 +3193,60 @@ public final class PolyglotScopeGraphResolver {
         if (importPath == null || importPath.isBlank()) return List.of();
         String spec = importPath.strip();
 
-        // Check local replace directives first
-        for (GoModuleManifest gm : manifests.goModules()) {
-            for (var rep : gm.localReplaces().entrySet()) {
-                if (spec.equals(rep.getKey()) || spec.startsWith(rep.getKey() + "/")) {
-                    String rem = spec.equals(rep.getKey()) ? "" : spec.substring(rep.getKey().length() + 1);
-                    String targetRoot = joinPaths(gm.rootDir(), rep.getValue());
-                    if (targetRoot != null) {
-                        String dir = rem.isEmpty() ? targetRoot : joinPaths(targetRoot, rem);
-                        if (dir != null) {
-                            List<String> files = selectGoPackageFiles(dir, goPackagesByDir);
-                            if (!files.isEmpty()) return files;
+        // Prioritize Go modules enclosing pf.path (most-specific rootDir first), then all remaining modules.
+        var prioritizedMods = new ArrayList<>(manifests.goModules());
+        prioritizedMods.sort(Comparator
+                .comparing((GoModuleManifest m) -> isEnclosedByDir(pf.path, m.rootDir())).reversed()
+                .thenComparingInt((GoModuleManifest m) -> m.rootDir().length()).reversed()
+                .thenComparingInt((GoModuleManifest m) -> m.modulePath().length()).reversed()
+                .thenComparing(GoModuleManifest::manifestPath));
+
+        // Check local replace directives first with longest-prefix matching.
+        for (GoModuleManifest gm : prioritizedMods) {
+            var sortedReplaces = new ArrayList<>(gm.localReplaces().entrySet());
+            sortedReplaces.sort(Comparator.<Map.Entry<String, String>>comparingInt(e -> e.getKey().length()).reversed()
+                    .thenComparing(Map.Entry::getKey));
+            for (var rep : sortedReplaces) {
+                String fromMod = rep.getKey();
+                if (spec.equals(fromMod) || spec.startsWith(fromMod + "/")) {
+                    String rem = spec.equals(fromMod) ? "" : spec.substring(fromMod.length() + 1);
+                    String repTarget = rep.getValue().replace('\\', '/').strip();
+                    if (isLocalGoReplacePath(repTarget)) {
+                        String relTarget = repTarget.startsWith("./") ? repTarget.substring(2) : repTarget;
+                        String targetRoot = joinPaths(gm.rootDir(), relTarget);
+                        if (targetRoot != null) {
+                            String dir = rem.isEmpty() ? targetRoot : joinPaths(targetRoot, rem);
+                            if (dir != null) {
+                                List<String> files = selectGoPackageFiles(dir, goPackagesByDir);
+                                if (!files.isEmpty()) return files;
+                            }
                         }
+                    } else {
+                        // Module-to-module replace directive pointing to another workspace Go module
+                        String rewritten = rem.isEmpty() ? repTarget : repTarget + "/" + rem;
+                        List<String> targetModFiles = resolveAgainstGoModules(rewritten, prioritizedMods, goPackagesByDir);
+                        if (!targetModFiles.isEmpty()) return targetModFiles;
                     }
                 }
             }
         }
 
         // Match longest go.mod module path
-        var sortedMods = new ArrayList<>(manifests.goModules());
-        sortedMods.sort(Comparator.comparingInt((GoModuleManifest m) -> m.modulePath().length()).reversed()
+        List<String> byModule = resolveAgainstGoModules(spec, prioritizedMods, goPackagesByDir);
+        if (!byModule.isEmpty()) return byModule;
+
+        // Fallback: direct repo-relative package path
+        return selectGoPackageFiles(spec, goPackagesByDir);
+    }
+
+    private static List<String> resolveAgainstGoModules(
+            String spec,
+            List<GoModuleManifest> candidateMods,
+            Map<String, List<ParsedFile>> goPackagesByDir) {
+        var sortedByModLen = new ArrayList<>(candidateMods);
+        sortedByModLen.sort(Comparator.comparingInt((GoModuleManifest m) -> m.modulePath().length()).reversed()
                 .thenComparing(GoModuleManifest::manifestPath));
-        for (GoModuleManifest gm : sortedMods) {
+        for (GoModuleManifest gm : sortedByModLen) {
             if (spec.equals(gm.modulePath()) || spec.startsWith(gm.modulePath() + "/")) {
                 String rem = spec.equals(gm.modulePath()) ? "" : spec.substring(gm.modulePath().length() + 1);
                 String dir = rem.isEmpty() ? gm.rootDir() : joinPaths(gm.rootDir(), rem);
@@ -3210,9 +3256,18 @@ public final class PolyglotScopeGraphResolver {
                 }
             }
         }
+        return List.of();
+    }
 
-        // Fallback: direct repo-relative package path
-        return selectGoPackageFiles(spec, goPackagesByDir);
+    private static boolean isEnclosedByDir(String filePath, String dir) {
+        if (dir == null || dir.isEmpty()) return true;
+        return filePath.equals(dir) || filePath.startsWith(dir + "/");
+    }
+
+    private static boolean isLocalGoReplacePath(String target) {
+        return target.startsWith("./") || target.startsWith("../")
+                || target.equals(".") || target.equals("..")
+                || !target.contains(".");
     }
 
     private static List<String> selectGoPackageFiles(String dir, Map<String, List<ParsedFile>> goPackagesByDir) {
@@ -3228,7 +3283,8 @@ public final class PolyglotScopeGraphResolver {
             Map<String, String> modPathToFile,
             Map<String, String> fileToModPath,
             Map<String, String> fileToCrateName,
-            Map<String, String> crateNameToRootFile) {
+            Map<String, String> crateNameToRootFile,
+            Map<String, Map<String, String>> depAliasToCrateByOwnerCrate) {
     }
 
     private static RustModuleIndex buildRustModuleIndex(
@@ -3237,25 +3293,57 @@ public final class PolyglotScopeGraphResolver {
         var fileToModPath = new TreeMap<String, String>();
         var fileToCrateName = new TreeMap<String, String>();
         var crateNameToRootFile = new TreeMap<String, String>();
+        var depAliasToCrateByOwnerCrate = new TreeMap<String, Map<String, String>>();
 
         var rsPaths = new TreeSet<String>();
         for (ParsedFile pf : parsedByPath.values()) {
             if (pf.language.equals("rust")) rsPaths.add(pf.path);
         }
         if (rsPaths.isEmpty()) {
-            return new RustModuleIndex(modPathToFile, fileToModPath, fileToCrateName, crateNameToRootFile);
+            return new RustModuleIndex(modPathToFile, fileToModPath, fileToCrateName,
+                    crateNameToRootFile, depAliasToCrateByOwnerCrate);
         }
 
+        // Determine workspace exclusions and member directories
+        var excludedCrateDirs = new TreeSet<String>();
+        var workspaceRoots = new ArrayList<CargoCrateManifest>();
+        for (CargoCrateManifest crate : manifests.cargoCrates()) {
+            if (!crate.workspaceMembers().isEmpty() || !crate.workspaceExclude().isEmpty()) {
+                workspaceRoots.add(crate);
+                for (CargoCrateManifest candidate : manifests.cargoCrates()) {
+                    if (matchesAnyCargoWorkspacePattern(crate.rootDir(), candidate.rootDir(), crate.workspaceExclude())) {
+                        excludedCrateDirs.add(candidate.rootDir());
+                    }
+                }
+            }
+        }
+
+        var dirToCrateName = new TreeMap<String, String>();
+        var crateByName = new TreeMap<String, CargoCrateManifest>();
         // Determine crate roots from Cargo.toml manifests (or fallback repo root src/lib.rs, src/main.rs)
         var crateRoots = new ArrayList<Map.Entry<String, String>>();
         for (CargoCrateManifest crate : manifests.cargoCrates()) {
-            if (crate.crateName().isEmpty()) continue;
+            if (crate.crateName().isEmpty() || excludedCrateDirs.contains(crate.rootDir())) continue;
+            // If crate sits inside a workspace that defines members globs without an explicit member match, keep it if not excluded.
             String rootFile = findRustCrateRootFile(crate, rsPaths);
             if (rootFile != null) {
                 crateRoots.add(Map.entry(crate.crateName(), rootFile));
                 crateNameToRootFile.putIfAbsent(crate.crateName(), rootFile);
+                dirToCrateName.putIfAbsent(crate.rootDir(), crate.crateName());
+                crateByName.putIfAbsent(crate.crateName(), crate);
             }
         }
+        // Synthesize workspace-member crates if a member dir matches workspace `members` glob even if Cargo.toml had minimal metadata
+        for (CargoCrateManifest ws : workspaceRoots) {
+            for (CargoCrateManifest candidate : manifests.cargoCrates()) {
+                if (candidate.crateName().isEmpty() || excludedCrateDirs.contains(candidate.rootDir())) continue;
+                if (matchesAnyCargoWorkspacePattern(ws.rootDir(), candidate.rootDir(), ws.workspaceMembers())) {
+                    dirToCrateName.putIfAbsent(candidate.rootDir(), candidate.crateName());
+                    crateByName.putIfAbsent(candidate.crateName(), candidate);
+                }
+            }
+        }
+
         if (crateRoots.isEmpty()) {
             for (String cand : List.of("src/lib.rs", "src/main.rs", "lib.rs", "main.rs")) {
                 if (rsPaths.contains(cand)) {
@@ -3263,6 +3351,64 @@ public final class PolyglotScopeGraphResolver {
                     crateNameToRootFile.putIfAbsent("crate", cand);
                     break;
                 }
+            }
+        }
+
+        // Build per-crate dependency alias map (including local path deps, package="..." aliases, and workspace inheritance)
+        for (CargoCrateManifest crate : manifests.cargoCrates()) {
+            if (crate.crateName().isEmpty() || excludedCrateDirs.contains(crate.rootDir())) continue;
+            CargoCrateManifest enclosingWs = findEnclosingWorkspaceManifest(crate, workspaceRoots);
+            var resolvedDeps = new TreeMap<String, String>();
+            // Inherit workspace = true dependencies from enclosing [workspace.dependencies]
+            for (String depAlias : crate.workspaceInheritedDeps()) {
+                String explicitPkg = crate.depPackageAliases().getOrDefault(depAlias, "");
+                if (!explicitPkg.isEmpty() && crateNameToRootFile.containsKey(explicitPkg)) {
+                    resolvedDeps.put(depAlias, explicitPkg);
+                    continue;
+                }
+                if (enclosingWs != null) {
+                    String wsRelPath = enclosingWs.localPathDeps().get(depAlias);
+                    if (wsRelPath != null) {
+                        String joined = joinPaths(enclosingWs.rootDir(), wsRelPath);
+                        if (joined != null && !excludedCrateDirs.contains(joined)) {
+                            String targetCrate = dirToCrateName.get(joined);
+                            if (targetCrate != null) {
+                                resolvedDeps.put(depAlias, targetCrate);
+                                continue;
+                            }
+                        }
+                    }
+                    String wsPkgAlias = enclosingWs.depPackageAliases().getOrDefault(depAlias, "");
+                    if (!wsPkgAlias.isEmpty() && crateNameToRootFile.containsKey(wsPkgAlias)) {
+                        resolvedDeps.put(depAlias, wsPkgAlias);
+                        continue;
+                    }
+                }
+                if (crateNameToRootFile.containsKey(depAlias)) {
+                    resolvedDeps.put(depAlias, depAlias);
+                }
+            }
+            // Explicit local path dependencies on this crate's own manifest
+            for (var depEntry : crate.localPathDeps().entrySet()) {
+                String depAlias = depEntry.getKey();
+                String targetDir = joinPaths(crate.rootDir(), depEntry.getValue());
+                if (targetDir != null && !excludedCrateDirs.contains(targetDir)) {
+                    String targetCrate = dirToCrateName.get(targetDir);
+                    if (targetCrate != null) {
+                        resolvedDeps.put(depAlias, targetCrate);
+                    }
+                }
+            }
+            // Explicit package = "..." aliases (e.g. my_alias = { package = "actual_lib", ... })
+            for (var aliasEntry : crate.depPackageAliases().entrySet()) {
+                String depAlias = aliasEntry.getKey();
+                String realPkg = aliasEntry.getValue();
+                if (!realPkg.isEmpty() && crateNameToRootFile.containsKey(realPkg)) {
+                    resolvedDeps.putIfAbsent(depAlias, realPkg);
+                }
+            }
+            if (!resolvedDeps.isEmpty()) {
+                depAliasToCrateByOwnerCrate.put(crate.crateName(), Collections.unmodifiableMap(resolvedDeps));
             }
         }
 
@@ -3294,7 +3440,64 @@ public final class PolyglotScopeGraphResolver {
             }
         }
 
-        return new RustModuleIndex(modPathToFile, fileToModPath, fileToCrateName, crateNameToRootFile);
+        return new RustModuleIndex(modPathToFile, fileToModPath, fileToCrateName,
+                crateNameToRootFile, depAliasToCrateByOwnerCrate);
+    }
+
+    private static CargoCrateManifest findEnclosingWorkspaceManifest(
+            CargoCrateManifest member, List<CargoCrateManifest> workspaceRoots) {
+        CargoCrateManifest best = null;
+        for (CargoCrateManifest ws : workspaceRoots) {
+            if (ws.rootDir().isEmpty() || member.rootDir().equals(ws.rootDir())
+                    || member.rootDir().startsWith(ws.rootDir() + "/")) {
+                if (best == null || ws.rootDir().length() > best.rootDir().length()) {
+                    best = ws;
+                }
+            }
+        }
+        return best;
+    }
+
+    private static boolean matchesAnyCargoWorkspacePattern(
+            String workspaceDir, String memberDir, List<String> patterns) {
+        if (patterns == null || patterns.isEmpty()) return false;
+        String rel;
+        if (workspaceDir.isEmpty()) {
+            rel = memberDir;
+        } else if (memberDir.equals(workspaceDir)) {
+            rel = ".";
+        } else if (memberDir.startsWith(workspaceDir + "/")) {
+            rel = memberDir.substring(workspaceDir.length() + 1);
+        } else {
+            return false;
+        }
+        for (String rawPat : patterns) {
+            String pat = normalizePath(rawPat).replace('\\', '/');
+            if (pat.startsWith("./")) pat = pat.substring(2);
+            if (globMatchPath(pat, rel)) return true;
+        }
+        return false;
+    }
+
+    private static boolean globMatchPath(String pattern, String target) {
+        StringBuilder rx = new StringBuilder("^");
+        for (int i = 0; i < pattern.length(); i++) {
+            char c = pattern.charAt(i);
+            if (c == '*') {
+                if (i + 1 < pattern.length() && pattern.charAt(i + 1) == '*') {
+                    rx.append(".*");
+                    i++;
+                } else {
+                    rx.append("[^/]*");
+                }
+            } else if ("\\.[]{}()+-^$|?".indexOf(c) >= 0) {
+                rx.append('\\').append(c);
+            } else {
+                rx.append(c);
+            }
+        }
+        rx.append('$');
+        return Pattern.compile(rx.toString()).matcher(target).matches();
     }
 
     private static void indexRustModuleDfs(
@@ -3389,9 +3592,16 @@ public final class PolyglotScopeGraphResolver {
             }
             canonical = rem.isEmpty() ? base : base + "::" + rem;
         } else {
-            // Either external workspace crate name (my_lib::sub) or relative module inside current crate
+            // External dependency alias, workspace crate name, or relative module inside current crate
             String first = firstSegment(spec, ':');
-            if (rustModules.crateNameToRootFile().containsKey(first)) {
+            String mappedTarget = rustModules.depAliasToCrateByOwnerCrate()
+                    .getOrDefault(currentCrate, Map.of())
+                    .get(first.replace('-', '_'));
+            if (mappedTarget != null) {
+                canonical = spec.equals(first)
+                        ? mappedTarget
+                        : mappedTarget + spec.substring(first.length());
+            } else if (rustModules.crateNameToRootFile().containsKey(first)) {
                 canonical = spec;
             } else {
                 canonical = currentMod + "::" + spec;
@@ -3428,17 +3638,9 @@ public final class PolyglotScopeGraphResolver {
         String modulePath = "";
         var replaces = new TreeMap<String, String>();
         boolean inReplaceBlock = false;
-        for (String line : content.split("\\R", -1)) {
-            String trimmed = line.strip();
-            if (trimmed.isEmpty() || trimmed.startsWith("//")) continue;
-            if (trimmed.startsWith("replace") && trimmed.contains("(")) {
-                inReplaceBlock = true;
-                continue;
-            }
-            if (inReplaceBlock && trimmed.startsWith(")")) {
-                inReplaceBlock = false;
-                continue;
-            }
+        for (String rawLine : content.split("\\R", -1)) {
+            String line = stripGoModLineComment(rawLine).strip();
+            if (line.isEmpty()) continue;
             if (modulePath.isEmpty()) {
                 Matcher mm = GO_MODULE_LINE.matcher(line);
                 if (mm.matches()) {
@@ -3446,14 +3648,83 @@ public final class PolyglotScopeGraphResolver {
                     continue;
                 }
             }
-            if (inReplaceBlock || trimmed.startsWith("replace ")) {
-                Matcher rm = GO_REPLACE_LINE.matcher(line);
-                if (rm.matches()) {
-                    replaces.put(rm.group(1).strip(), rm.group(2).strip());
+            if (!inReplaceBlock && line.startsWith("replace")
+                    && (line.length() == 7 || Character.isWhitespace(line.charAt(7)) || line.charAt(7) == '(')) {
+                String rest = line.substring(7).strip();
+                if (rest.startsWith("(")) {
+                    rest = rest.substring(1).strip();
+                    boolean closesSameLine = rest.endsWith(")");
+                    if (closesSameLine) {
+                        rest = rest.substring(0, rest.length() - 1).strip();
+                    } else {
+                        inReplaceBlock = true;
+                    }
+                    parseGoReplaceSpec(rest, replaces);
+                    continue;
+                }
+                parseGoReplaceSpec(rest, replaces);
+                continue;
+            }
+            if (inReplaceBlock) {
+                int closeIdx = line.indexOf(')');
+                if (closeIdx >= 0) {
+                    parseGoReplaceSpec(line.substring(0, closeIdx).strip(), replaces);
+                    inReplaceBlock = false;
+                } else {
+                    parseGoReplaceSpec(line, replaces);
                 }
             }
         }
         return modulePath.isEmpty() ? Optional.empty() : Optional.of(new GoModuleManifest(path, dir, modulePath, replaces));
+    }
+
+    private static String stripGoModLineComment(String raw) {
+        boolean inQuote = false;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c == '"' && (i == 0 || raw.charAt(i - 1) != '\\')) {
+                inQuote = !inQuote;
+            } else if (!inQuote && c == '/' && i + 1 < raw.length() && raw.charAt(i + 1) == '/') {
+                return raw.substring(0, i);
+            }
+        }
+        return raw;
+    }
+
+    private static void parseGoReplaceSpec(String spec, Map<String, String> replaces) {
+        if (spec == null || spec.isBlank()) return;
+        int arrow = spec.indexOf("=>");
+        if (arrow <= 0) return;
+        String lhs = spec.substring(0, arrow).strip();
+        String rhs = spec.substring(arrow + 2).strip();
+        List<String> lhsToks = tokenizeGoModClause(lhs);
+        List<String> rhsToks = tokenizeGoModClause(rhs);
+        if (lhsToks.isEmpty() || rhsToks.isEmpty()) return;
+        String oldMod = lhsToks.getFirst();
+        String newTarget = rhsToks.getFirst();
+        if (!oldMod.isEmpty() && !newTarget.isEmpty()) {
+            replaces.put(oldMod, newTarget);
+        }
+    }
+
+    private static List<String> tokenizeGoModClause(String clause) {
+        var toks = new ArrayList<String>();
+        int i = 0;
+        while (i < clause.length()) {
+            while (i < clause.length() && Character.isWhitespace(clause.charAt(i))) i++;
+            if (i >= clause.length()) break;
+            if (clause.charAt(i) == '"') {
+                int end = clause.indexOf('"', i + 1);
+                if (end < 0) end = clause.length();
+                toks.add(clause.substring(i + 1, end));
+                i = end + 1;
+            } else {
+                int start = i;
+                while (i < clause.length() && !Character.isWhitespace(clause.charAt(i))) i++;
+                toks.add(clause.substring(start, i));
+            }
+        }
+        return toks;
     }
 
     private static PythonProjectManifest parsePyprojectToml(
@@ -3533,28 +3804,54 @@ public final class PolyglotScopeGraphResolver {
         String packageName = "";
         String libPath = "";
         var workspaceMembers = new LinkedHashSet<String>();
+        var workspaceExclude = new LinkedHashSet<String>();
         var localPathDeps = new TreeMap<String, String>();
-        boolean readingMembers = false;
-        var membersBuf = new StringBuilder();
+        var depPackageAliases = new TreeMap<String, String>();
+        var workspaceInheritedDeps = new LinkedHashSet<String>();
+        String readingArrayField = "";
+        var arrayBuf = new StringBuilder();
+        String pendingDepName = "";
+        StringBuilder pendingInlineTable = null;
+        int inlineBraceDepth = 0;
 
-        for (String line : content.split("\\R", -1)) {
+        for (String rawLine : content.split("\\R", -1)) {
+            String line = stripTomlComment(rawLine);
             String trimmed = line.strip();
-            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue;
-            Matcher sm = TOML_SECTION.matcher(line);
-            if (sm.matches()) {
-                section = sm.group(1).strip();
-                readingMembers = false;
-                continue;
-            }
-            if (readingMembers) {
-                membersBuf.append(' ').append(trimmed);
-                if (trimmed.contains("]")) {
-                    workspaceMembers.addAll(extractTomlStrings(membersBuf.toString()));
-                    readingMembers = false;
-                    membersBuf.setLength(0);
+            if (trimmed.isEmpty()) continue;
+
+            if (pendingInlineTable != null) {
+                pendingInlineTable.append(' ').append(trimmed);
+                inlineBraceDepth += countNetBraces(trimmed);
+                if (inlineBraceDepth <= 0) {
+                    applyCargoInlineDep(pendingDepName, pendingInlineTable.toString(),
+                            localPathDeps, depPackageAliases, workspaceInheritedDeps);
+                    pendingDepName = "";
+                    pendingInlineTable = null;
+                    inlineBraceDepth = 0;
                 }
                 continue;
             }
+
+            if (!readingArrayField.isEmpty()) {
+                arrayBuf.append(' ').append(trimmed);
+                if (trimmed.contains("]")) {
+                    if ("members".equals(readingArrayField)) {
+                        workspaceMembers.addAll(extractTomlStrings(arrayBuf.toString()));
+                    } else if ("exclude".equals(readingArrayField)) {
+                        workspaceExclude.addAll(extractTomlStrings(arrayBuf.toString()));
+                    }
+                    readingArrayField = "";
+                    arrayBuf.setLength(0);
+                }
+                continue;
+            }
+
+            Matcher sm = TOML_SECTION.matcher(line);
+            if (sm.matches()) {
+                section = sm.group(1).strip();
+                continue;
+            }
+
             if (section.equals("package")) {
                 Matcher kv = TOML_KV_STRING.matcher(line);
                 if (kv.matches() && kv.group(1).equals("name") && packageName.isEmpty()) {
@@ -3565,24 +3862,164 @@ public final class PolyglotScopeGraphResolver {
                 if (kv.matches() && kv.group(1).equals("path") && libPath.isEmpty()) {
                     libPath = kv.group(2).strip();
                 }
-            } else if (section.equals("workspace") && trimmed.startsWith("members") && trimmed.contains("=")) {
-                String rhs = trimmed.substring(trimmed.indexOf('=') + 1);
-                if (rhs.contains("]")) {
-                    workspaceMembers.addAll(extractTomlStrings(rhs));
-                } else {
-                    readingMembers = true;
-                    membersBuf.append(rhs);
+            } else if (section.equals("workspace") && trimmed.contains("=")) {
+                int eq = trimmed.indexOf('=');
+                String lhs = trimmed.substring(0, eq).strip();
+                String rhs = trimmed.substring(eq + 1).strip();
+                if ("members".equals(lhs) || "exclude".equals(lhs)) {
+                    if (rhs.contains("]")) {
+                        var target = "members".equals(lhs) ? workspaceMembers : workspaceExclude;
+                        target.addAll(extractTomlStrings(rhs));
+                    } else {
+                        readingArrayField = lhs;
+                        arrayBuf.append(rhs);
+                    }
                 }
-            } else if (section.equals("dependencies") || section.equals("workspace.dependencies")) {
-                Matcher dep = TOML_PATH_DEP.matcher(line);
-                if (dep.find()) {
-                    localPathDeps.put(dep.group(1).strip().replace('-', '_'), dep.group(2).strip());
+            } else if (isCargoDepsSection(section)) {
+                if (!trimmed.contains("=")) continue;
+                int eq = trimmed.indexOf('=');
+                String lhs = trimmed.substring(0, eq).strip();
+                String rhs = trimmed.substring(eq + 1).strip();
+                if (lhs.endsWith(".workspace")) {
+                    String depAlias = lhs.substring(0, lhs.length() - ".workspace".length()).strip().replace('-', '_');
+                    if ("true".equalsIgnoreCase(rhs)) {
+                        workspaceInheritedDeps.add(depAlias);
+                    }
+                } else if (lhs.endsWith(".path")) {
+                    String depAlias = lhs.substring(0, lhs.length() - ".path".length()).strip().replace('-', '_');
+                    String val = unquoteTomlString(rhs);
+                    if (!val.isEmpty()) localPathDeps.put(depAlias, val);
+                } else if (lhs.endsWith(".package")) {
+                    String depAlias = lhs.substring(0, lhs.length() - ".package".length()).strip().replace('-', '_');
+                    String val = unquoteTomlString(rhs);
+                    if (!val.isEmpty()) depPackageAliases.put(depAlias, val.replace('-', '_'));
+                } else if (rhs.startsWith("{")) {
+                    String depAlias = lhs.replace('-', '_');
+                    int net = countNetBraces(rhs);
+                    if (net <= 0) {
+                        applyCargoInlineDep(depAlias, rhs, localPathDeps, depPackageAliases, workspaceInheritedDeps);
+                    } else {
+                        pendingDepName = depAlias;
+                        pendingInlineTable = new StringBuilder(rhs);
+                        inlineBraceDepth = net;
+                    }
+                }
+            } else {
+                String subDep = extractCargoSubDepName(section);
+                if (!subDep.isEmpty() && trimmed.contains("=")) {
+                    int eq = trimmed.indexOf('=');
+                    String lhs = trimmed.substring(0, eq).strip();
+                    String rhs = trimmed.substring(eq + 1).strip();
+                    String depAlias = subDep.replace('-', '_');
+                    if ("path".equals(lhs)) {
+                        String val = unquoteTomlString(rhs);
+                        if (!val.isEmpty()) localPathDeps.put(depAlias, val);
+                    } else if ("package".equals(lhs)) {
+                        String val = unquoteTomlString(rhs);
+                        if (!val.isEmpty()) depPackageAliases.put(depAlias, val.replace('-', '_'));
+                    } else if ("workspace".equals(lhs) && "true".equalsIgnoreCase(rhs)) {
+                        workspaceInheritedDeps.add(depAlias);
+                    }
                 }
             }
         }
         String crateName = packageName.replace('-', '_');
         return new CargoCrateManifest(path, dir, packageName, crateName, libPath,
-                List.copyOf(workspaceMembers), localPathDeps);
+                List.copyOf(workspaceMembers), localPathDeps,
+                List.copyOf(workspaceExclude), depPackageAliases, workspaceInheritedDeps);
+    }
+
+    private static boolean isCargoDepsSection(String section) {
+        if (section.equals("dependencies")
+                || section.equals("dev-dependencies")
+                || section.equals("build-dependencies")
+                || section.equals("workspace.dependencies")) {
+            return true;
+        }
+        return section.startsWith("target.") && section.endsWith(".dependencies");
+    }
+
+    private static String extractCargoSubDepName(String section) {
+        for (String prefix : List.of(
+                "workspace.dependencies.",
+                "dependencies.",
+                "dev-dependencies.",
+                "build-dependencies.")) {
+            if (section.startsWith(prefix) && section.length() > prefix.length()) {
+                return section.substring(prefix.length()).replace("\"", "").replace("'", "").strip();
+            }
+        }
+        int idx = section.indexOf(".dependencies.");
+        if (section.startsWith("target.") && idx > 0) {
+            return section.substring(idx + ".dependencies.".length()).replace("\"", "").replace("'", "").strip();
+        }
+        return "";
+    }
+
+    private static void applyCargoInlineDep(
+            String depAlias,
+            String tableText,
+            Map<String, String> localPathDeps,
+            Map<String, String> depPackageAliases,
+            Set<String> workspaceInheritedDeps) {
+        if (depAlias == null || depAlias.isBlank() || tableText == null) return;
+        Matcher pathM = Pattern.compile("\\bpath\\s*=\\s*[\"']([^\"']+)[\"']").matcher(tableText);
+        if (pathM.find()) {
+            localPathDeps.put(depAlias, pathM.group(1).strip());
+        }
+        Matcher pkgM = Pattern.compile("\\bpackage\\s*=\\s*[\"']([^\"']+)[\"']").matcher(tableText);
+        if (pkgM.find()) {
+            depPackageAliases.put(depAlias, pkgM.group(1).strip().replace('-', '_'));
+        }
+        Matcher wsM = Pattern.compile("\\bworkspace\\s*=\\s*true\\b").matcher(tableText);
+        if (wsM.find()) {
+            workspaceInheritedDeps.add(depAlias);
+        }
+    }
+
+    private static int countNetBraces(String text) {
+        int depth = 0;
+        boolean inStr = false;
+        char q = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (inStr) {
+                if (c == q && (i == 0 || text.charAt(i - 1) != '\\')) inStr = false;
+            } else if (c == '"' || c == '\'') {
+                inStr = true;
+                q = c;
+            } else if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+            }
+        }
+        return depth;
+    }
+
+    private static String stripTomlComment(String raw) {
+        boolean inStr = false;
+        char q = 0;
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (inStr) {
+                if (c == q && (i == 0 || raw.charAt(i - 1) != '\\')) inStr = false;
+            } else if (c == '"' || c == '\'') {
+                inStr = true;
+                q = c;
+            } else if (c == '#') {
+                return raw.substring(0, i);
+            }
+        }
+        return raw;
+    }
+
+    private static String unquoteTomlString(String raw) {
+        String s = raw == null ? "" : raw.strip();
+        if (s.length() >= 2 && ((s.startsWith("\"") && s.endsWith("\"")) || (s.startsWith("'") && s.endsWith("'")))) {
+            return s.substring(1, s.length() - 1).strip();
+        }
+        return "";
     }
 
     private static List<String> extractTomlStrings(String raw) {

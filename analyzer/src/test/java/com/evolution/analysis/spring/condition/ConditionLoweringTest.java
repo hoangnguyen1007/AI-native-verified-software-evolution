@@ -241,4 +241,68 @@ class ConditionLoweringTest {
         assertNull(ConditionEvidenceLowering.exactAnnotationType(
                 cloudRaw, framework, SpringFrameworkEvidence.ValidationMode.STRICT_R0_PINNED));
     }
+
+    @Test
+    void lowerWithPbContextWiresSpelNumericAndBeanStateDirectlyThroughMainPipeline() throws Exception {
+        String exprType = "org.springframework.boot.autoconfigure.condition.ConditionalOnExpression";
+        String singleType = "org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate";
+        String onBeanType = "org.springframework.boot.autoconfigure.condition.ConditionalOnBean";
+        String missingBeanType = "org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean";
+
+        var fx = fixture(List.of(
+                new Spec(exprType, "@ConditionalOnExpression(\"#{${app.timeout:86400000} >= 86400000}\")"),
+                new Spec(exprType, "@ConditionalOnExpression(\"#{${huge.span:0} >= 1}\")"),
+                new Spec(singleType, "@ConditionalOnSingleCandidate(javax.sql.DataSource.class)"),
+                new Spec(onBeanType, "@ConditionalOnBean(javax.sql.DataSource.class)"),
+                new Spec(missingBeanType, "@ConditionalOnMissingBean(javax.sql.DataSource.class)")));
+
+        var rawObs = fx.inventory().rawObservations();
+        var session = new com.evolution.analysis.spring.truth.IncrementalCdclReasoner.Session(
+                com.evolution.analysis.spring.truth.SymbolicConfiguration.Limits.defaults());
+        int[] timeoutBits = new int[27];
+        for (int i = 0; i < 27; i++) timeoutBits[i] = session.newVariable("to_b" + i);
+        int[] hugeBits = new int[31];
+        for (int i = 0; i < 31; i++) hugeBits[i] = session.newVariable("hg_b" + i);
+        int exprOk = session.newVariable("expr_ok");
+        int cand1 = session.newVariable("cand1");
+        int cand2 = session.newVariable("cand2");
+        int scOk = session.newVariable("sc_ok");
+        int obOk = session.newVariable("ob_ok");
+        int mbOk = session.newVariable("mb_ok");
+
+        var pbCtx = new ConditionEvidenceLowering.PbLoweringContext(
+                session,
+                Map.of(
+                        "app.timeout", new ConditionEvidenceLowering.IntDomainBounds(0, 86_400_000),
+                        "huge.span", new ConditionEvidenceLowering.IntDomainBounds(0, 2_000_000_000)),
+                Map.of("app.timeout", timeoutBits, "huge.span", hugeBits),
+                Map.of(),
+                Map.of(rawObs.get(0).identity(), exprOk, rawObs.get(1).identity(), session.newVariable("huge_ok")),
+                Map.of(
+                        rawObs.get(2).identity(), new ConditionEvidenceLowering.BeanCandidateBinding(
+                                new int[] { cand1, cand2 }, new boolean[] { true, false }, scOk),
+                        rawObs.get(3).identity(), new ConditionEvidenceLowering.BeanCandidateBinding(
+                                new int[] { cand1, cand2 }, new boolean[] { false, false }, obOk),
+                        rawObs.get(4).identity(), new ConditionEvidenceLowering.BeanCandidateBinding(
+                                new int[] { cand1, cand2 }, new boolean[] { false, false }, mbOk)),
+                fx.build().snapshotIdentity());
+
+        var res = ConditionEvidenceLowering.lower(
+                fx.build(), fx.inventory(), List.of(),
+                ConditionEvidenceLowering.Limits.conservative(),
+                SpringFrameworkEvidence.ValidationMode.STRICT_R0_PINNED,
+                pbCtx);
+
+        assertEquals(5, res.coverage().loweredRows(), () -> "issues=" + res.issues());
+        assertEquals(4, res.pbLowerings().size(), "Expected 4 PB lowerings (timeout + single + onBean + missingBean)");
+        assertTrue(res.capabilityGaps().stream().anyMatch(g ->
+                ConditionEvidenceLowering.GAP_SPEL_NUMERIC_RANGE_EXCEEDED.equals(g.reasonCode())),
+                () -> "Out-of-range span must emit SPEL_NUMERIC_RANGE_EXCEEDED gap, got " + res.capabilityGaps());
+        // Check SHA-256 parity: 5-arg default call (pbCtx=null) omits pbLowerings and leaves BeanState opaque
+        var legacyRes = ConditionEvidenceLowering.lower(
+                fx.build(), fx.inventory(), List.of(), ConditionEvidenceLowering.Limits.conservative());
+        assertTrue(legacyRes.pbLowerings().isEmpty());
+        assertEquals(2, legacyRes.coverage().loweredRows());
+        assertEquals(3, legacyRes.coverage().opaqueRows());
+    }
 }

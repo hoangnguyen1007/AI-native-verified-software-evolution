@@ -31,7 +31,15 @@
 - **CORE A\*/Q1 Statistical Evaluator (`§4.1`):** `benchmarks/e0-publication-suite/stats_publication_evaluator.py` (`47/47` suite tests PASS: Wilcoxon exact DP + tie-corrected, Holm–Bonferroni, Cliff's $\delta$ SSAR bands, SemRef `RDP`, Spearman $\rho$, Judge `StdDev`/`Range`).
 - **Real-Artifact Paired Audit & Closed-Denominator Ledger:** [Phase5-Statistical-Evaluation-And-Campaign-Ledger.md](research/Phase5-Statistical-Evaluation-And-Campaign-Ledger.md) (`17/17` `microSecEnD` `dfd-export` vs `strict`: `conn_f1` Holm $p_{\text{adj}} = 6.104 \times 10^{-5}$, Cliff's $\delta = +0.9516$ `large`; `comp_f1` $p_{\text{adj}} = 0.004969$, $\delta = +0.4533$ `medium`; `17/17` SHA-256 parity).
 
+## Wave 1 Soundness Hardening (`U1.1–U1.6`, P0 — `2026-11-29`)
+
+[Upgrade Proposal](research/2026-11-29-Evo-Final-Deep-Research-And-Comprehensive-Upgrade-Proposal.md) (`171/171` `T3`: `analyzer` `109/109`, `analyzer-javaparser` `4/4`, `analyzer-treesitter` `11/11`, `backend` `47/47`; `cli` `test-compile` PASS; `0` `I5` leaks):
+
+- **`U1.1–U1.2`:** `SlicedDdnnfCompiler` ordered-projection check/auto-recompile, projected sampling, `long[]` overflow-safe PB; `BytecodeAutoConfigScanner` & `ConeOfInfluenceSlicer` generic wrapper unwrapping + header supertype/annotation closure.
+- **`U1.3–U1.4`:** `SpringProxyTrapDetector` SAT `inferProxyModeTruth` (`ConfigDataIngestion.Result` wired in `SourceToSpringPlan`/`UniversalIngestionPipeline`), strict DI filter, overload-safe methods; `ConditionEvidenceLowering` 30-bit GCD PB + recursive SpEL/`Duration` + `PbLoweringContext`; `IncrementalCdclReasoner` level-aware `explainPbReason` & RoundingSat cutting-planes.
+- **`U1.5–U1.6`:** `FailCloseResilienceAnalyzer` `MISSING_CALLER_ERROR_SUMMARY`, target-checked `SummaryLookup`, 4-arg `CascadeCertainty`; `DeclarativeTopologyProjection` tokenized brokers + `selectStreamConsumerBroker`; `PolyglotScopeGraphResolver` Go `replace`/Cargo workspace inheritance; `ClosedLoopRepairOrchestrator` fail-closed 4-gate + APR loop + LCS diff; `OpenRewriteCompoundRecipes` AST/LPP/`throws`/overload guard; `AstRefactoringPurityVerifier` semantic-inertness hollow-stub + type-scoped/header/init checks.
+
 ## REPOSITORY REALITY & EXACT NEXT TASK
 
 - **Reactor (`8` modules, JDK `21`, Maven `3.9.16`):** `analyzer`, `analyzer-maven`, `analyzer-filesystem`, `analyzer-execution`, `analyzer-javaparser`, `analyzer-treesitter` (`16` langs), `backend` (OpenRewrite `8.87.7`, MCP `2025-11-25` **`23/7`**, Vanilla Web UI `49/49` Node), `cli` (frozen). Fast `T0–T4`: [docs/testing.md](testing.md). Historical `G-1..G7/M8.4..M11` CLOSED ([ADR-011](decisions/ADR-011-full-pipeline-demo.md)).
-- **Next Task (SuperPlan v2 Phần 4–5 External Campaigns `EXP-1..EXP-7` / `AB-01..AB-10` / `M1–M4`):** All `Phases 0–4` (`WP0.1–WP4.4`, `25/25` WPs) are **CLOSED / COMPLETE**. Remaining publication campaigns require external benchmark corpora, bare-metal Ubuntu `24.04` LTS (`n >= 5`) timing runs, and LLM API keys for `EXP-6`/`EXP-7`.
+- **Next Task:** Wave 2 (`U2.1–U2.7` from [2026-11-29 Upgrade Proposal](research/2026-11-29-Evo-Final-Deep-Research-And-Comprehensive-Upgrade-Proposal.md)) or full `T4` publication validation (`EXP-1..7`).

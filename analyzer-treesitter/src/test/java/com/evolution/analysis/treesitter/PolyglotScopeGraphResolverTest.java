@@ -473,4 +473,88 @@ class PolyglotScopeGraphResolverTest {
         assertTrue(graph.capabilityGaps().stream().anyMatch(g -> g.reasonCode().equals("AMBIGUOUS_POLYGLOT_CALL")
                 && g.limitations().contains("detail=ambiguous-wildcard-import-call")));
     }
+
+    @Test
+    void resolvesGoModReplaceVariantsLongestPrefixAndCargoWorkspaceInheritanceAndAliases() throws Exception {
+        var files = new LinkedHashMap<String, String>();
+
+        // Go workspace with single-line parenthesized replace, multi-line quoted replace, and longest-prefix match
+        files.put("go/app/go.mod", """
+                module "example.com/mono/app"
+
+                go 1.22
+
+                replace ( "example.com/mono/shared" => "../shared" )
+
+                replace (
+                    "example.com/mono/shared/sub" v1.2.3 => "../shared-sub" // quoted + versioned
+                )
+                """);
+        files.put("go/shared/base.go", "package shared\nfunc BaseOp() {}\n");
+        files.put("go/shared-sub/sub.go", "package sub\nfunc SubOp() {}\n");
+        files.put("go/app/main.go", """
+                package main
+                import (
+                    "example.com/mono/shared"
+                    "example.com/mono/shared/sub"
+                )
+                func main() {
+                    shared.BaseOp()
+                    sub.SubOp()
+                }
+                """);
+
+        // Rust Cargo workspace with members glob, exclude, [workspace.dependencies], inheritance, and package alias
+        files.put("rust/Cargo.toml", """
+                [workspace]
+                members = ["crates/*"]
+                exclude = ["crates/ignored"]
+
+                [workspace.dependencies]
+                shared_core = { path = "crates/core" }
+                """);
+        files.put("rust/crates/core/Cargo.toml", """
+                [package]
+                name = "shared-core"
+                version = "0.1.0"
+                """);
+        files.put("rust/crates/core/src/lib.rs", "pub fn core_fn() {}\n");
+        files.put("rust/crates/alias_target/Cargo.toml", """
+                [package]
+                name = "actual-helper"
+                version = "0.1.0"
+                """);
+        files.put("rust/crates/alias_target/src/lib.rs", "pub fn help_fn() {}\n");
+        files.put("rust/crates/app/Cargo.toml", """
+                [package]
+                name = "app-bin"
+                version = "0.1.0"
+
+                [dependencies]
+                shared_core.workspace = true
+
+                [dependencies.helper_alias]
+                package = "actual-helper"
+                path = "../alias_target"
+                """);
+        files.put("rust/crates/app/src/main.rs", """
+                use shared_core::core_fn;
+                use helper_alias::help_fn;
+                fn main() {
+                    core_fn();
+                    help_fn();
+                }
+                """);
+
+        ScopeGraph graph = new TreeSitterSourceFrontend().analyzeWorkspace(utf8Files(files), () -> false);
+
+        assertTrue(graph.hasEdge(EdgeKind.CALLS_SYMBOL, "go/app/main.go", "go/shared/base.go", "BaseOp"),
+                "Single-line parenthesized replace must resolve shared.BaseOp");
+        assertTrue(graph.hasEdge(EdgeKind.CALLS_SYMBOL, "go/app/main.go", "go/shared-sub/sub.go", "SubOp"),
+                "Longest-prefix quoted/versioned replace must beat shorter prefix and resolve shared-sub/sub.go");
+        assertTrue(graph.hasEdge(EdgeKind.CALLS_SYMBOL, "rust/crates/app/src/main.rs", "rust/crates/core/src/lib.rs", "core_fn"),
+                "Cargo workspace = true inheritance must resolve shared_core::core_fn");
+        assertTrue(graph.hasEdge(EdgeKind.CALLS_SYMBOL, "rust/crates/app/src/main.rs", "rust/crates/alias_target/src/lib.rs", "help_fn"),
+                "Cargo [dependencies.<alias>] package=... must resolve helper_alias::help_fn");
+    }
 }

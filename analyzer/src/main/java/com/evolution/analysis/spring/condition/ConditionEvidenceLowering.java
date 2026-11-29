@@ -2,12 +2,20 @@ package com.evolution.analysis.spring.condition;
 
 import com.evolution.analysis.contract.common.*;
 import com.evolution.analysis.contract.identity.EntityIdentity;
+import com.evolution.analysis.contract.identity.SnapshotIdentity;
 import com.evolution.analysis.contract.semantic.*;
+import com.evolution.analysis.evidence.AffectedOutput;
 import com.evolution.analysis.evidence.CapabilityGapRecord;
+import com.evolution.analysis.evidence.EvidenceContext;
+import com.evolution.analysis.evidence.EvidenceRequirement;
+import com.evolution.analysis.evidence.EvidenceSubject;
+import com.evolution.analysis.evidence.ProviderObservationReference;
 import com.evolution.analysis.frontend.JavaSymbolName;
 import com.evolution.analysis.spring.*;
 import com.evolution.analysis.spring.SpringMechanismInventory.*;
 import com.evolution.analysis.spring.truth.IncrementalCdclReasoner;
+import java.math.BigInteger;
+import java.time.Duration;
 import java.util.*;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -16,6 +24,7 @@ import static com.evolution.analysis.spring.condition.ConditionProcessing.Reason
 /** Passive evidence-to-IR boundary. Every M4A obligation is classified in the output denominator. */
 public final class ConditionEvidenceLowering {
     public static final VersionedIdentifier PROVIDER = new VersionedIdentifier("spring.condition-lowering", "m8.4-native-spel-v3");
+    public static final String GAP_SPEL_NUMERIC_RANGE_EXCEEDED = "SPEL_NUMERIC_RANGE_EXCEEDED";
     private static final java.util.regex.Pattern WRITTEN_ANNOTATION=java.util.regex.Pattern.compile("^\\s*@\\s*([\\p{javaJavaIdentifierPart}.]+)");
     private static final List<String> CONDITION_TYPES=SpringMechanismCatalog.entries().stream().filter(e->e.id().startsWith("spring.condition."))
             .flatMap(e->e.annotationTypes().stream()).distinct().sorted().toList();
@@ -104,6 +113,7 @@ public final class ConditionEvidenceLowering {
         private final List<ConditionProcessing.Issue> issues;
         private final List<CapabilityGapRecord> gaps;
         private final List<SourceCandidate> sourceCandidates;
+        private final Map<ConditionOccurrence.Identity, PbLoweringSummary> pbLowerings;
         private volatile ContentDigest cachedIdentity;
         Result(ContentDigest input, SpringMechanismInventory inventory, SpringBuildContext build,
                List<Row> rows, List<ConditionOccurrence> occurrences, Collection<ConditionProcessing.Issue> issues) {
@@ -112,16 +122,28 @@ public final class ConditionEvidenceLowering {
         Result(ContentDigest input, SpringMechanismInventory inventory, SpringBuildContext build,
                List<Row> rows, List<ConditionOccurrence> occurrences, Collection<ConditionProcessing.Issue> issues,
                SpringFrameworkEvidence.ValidationMode validationMode) {
+            this(input, inventory, build, rows, occurrences, issues, validationMode, Map.of(), List.of());
+        }
+        Result(ContentDigest input, SpringMechanismInventory inventory, SpringBuildContext build,
+               List<Row> rows, List<ConditionOccurrence> occurrences, Collection<ConditionProcessing.Issue> issues,
+               SpringFrameworkEvidence.ValidationMode validationMode,
+               Map<ConditionOccurrence.Identity, PbLoweringSummary> pbLowerings,
+               Collection<CapabilityGapRecord> extraGaps) {
             this.input = input; this.inventory = inventory.identity(); semantics = ConditionEvidenceLowering.semantics(inventory.frameworkEvidence());
             this.validationMode = Objects.requireNonNull(validationMode);
             this.rows = List.copyOf(rows); this.occurrences = List.copyOf(occurrences);
             this.issues = issues.stream().distinct().sorted(Comparator.comparing(ConditionProcessing.Issue::identity)).toList();
             var combinedGaps = new TreeSet<>(ConditionProcessing.gaps(PROVIDER, input, build, this.issues));
+            if (extraGaps != null) {
+                combinedGaps.addAll(extraGaps);
+            }
             if (validationMode == SpringFrameworkEvidence.ValidationMode.COMPATIBLE_FAMILY_OR_SOURCE_SCOPED
                     && !inventory.frameworkEvidence().acceptedConditionFragment(true)) {
                 combinedGaps.add(compatGap(build, input, inventory.frameworkEvidence()));
             }
             gaps = List.copyOf(combinedGaps);
+            this.pbLowerings = pbLowerings == null || pbLowerings.isEmpty()
+                    ? Map.of() : Collections.unmodifiableMap(new LinkedHashMap<>(pbLowerings));
             var candidates=new ArrayList<SourceCandidate>();
             for(var raw:inventory.rawObservations())if(raw.kind()==RawKind.ANNOTATION_USE&&raw.resolvedTarget().isEmpty()
                     && (validationMode == SpringFrameworkEvidence.ValidationMode.STRICT_R0_PINNED || !inventory.frameworkEvidence().artifacts().isEmpty())) {
@@ -140,6 +162,7 @@ public final class ConditionEvidenceLowering {
         public List<ConditionProcessing.Issue> issues() { return issues; }
         public List<CapabilityGapRecord> capabilityGaps() { return gaps; }
         public List<SourceCandidate> sourceCandidates() {return sourceCandidates;}
+        public Map<ConditionOccurrence.Identity, PbLoweringSummary> pbLowerings() { return pbLowerings; }
         public ContentDigest identity() {
             ContentDigest cached = cachedIdentity;
             if (cached != null) return cached;
@@ -177,7 +200,36 @@ public final class ConditionEvidenceLowering {
             entries.put("capabilityGaps", gaps);
             entries.put("coverage", coverage());
             entries.put("sourceCandidates", sourceCandidates);
+            if (!pbLowerings.isEmpty()) {
+                entries.put("pbLowerings", pbLowerings);
+            }
             return Collections.unmodifiableMap(entries);
+        }
+    }
+    public record BeanCandidateBinding(int[] candidateLits, boolean[] primaryFlags, int resultLit) {
+        public BeanCandidateBinding {
+            candidateLits = candidateLits == null ? new int[0] : Arrays.copyOf(candidateLits, candidateLits.length);
+            primaryFlags = primaryFlags == null ? new boolean[candidateLits.length] : Arrays.copyOf(primaryFlags, primaryFlags.length);
+            if (candidateLits.length != primaryFlags.length) {
+                throw new IllegalArgumentException("candidateLits/primaryFlags length mismatch");
+            }
+        }
+    }
+    public record PbLoweringContext(
+            IncrementalCdclReasoner.Session session,
+            Map<String, IntDomainBounds> propertyBounds,
+            Map<String, int[]> propertyBitLits,
+            Map<String, Map<Integer, Integer>> propertyValueLits,
+            Map<ContentDigest, Integer> resultLits,
+            Map<ContentDigest, BeanCandidateBinding> beanCandidates,
+            SnapshotIdentity snapshot) {
+        public PbLoweringContext {
+            Objects.requireNonNull(session, "session");
+            propertyBounds = propertyBounds == null ? Map.of() : Map.copyOf(propertyBounds);
+            propertyBitLits = propertyBitLits == null ? Map.of() : Map.copyOf(propertyBitLits);
+            propertyValueLits = propertyValueLits == null ? Map.of() : Map.copyOf(propertyValueLits);
+            resultLits = resultLits == null ? Map.of() : Map.copyOf(resultLits);
+            beanCandidates = beanCandidates == null ? Map.of() : Map.copyOf(beanCandidates);
         }
     }
     private ConditionEvidenceLowering() {}
@@ -186,11 +238,17 @@ public final class ConditionEvidenceLowering {
     }
     public static Result lower(SpringBuildContext build, SpringMechanismInventory inventory,
                                List<BuildObservation> observations, Limits limits) {
-        return lower(build, inventory, observations, limits, SpringFrameworkEvidence.ValidationMode.STRICT_R0_PINNED);
+        return lower(build, inventory, observations, limits, SpringFrameworkEvidence.ValidationMode.STRICT_R0_PINNED, null);
     }
     public static Result lower(SpringBuildContext build, SpringMechanismInventory inventory,
                                List<BuildObservation> observations, Limits limits,
                                SpringFrameworkEvidence.ValidationMode validationMode) {
+        return lower(build, inventory, observations, limits, validationMode, null);
+    }
+    public static Result lower(SpringBuildContext build, SpringMechanismInventory inventory,
+                               List<BuildObservation> observations, Limits limits,
+                               SpringFrameworkEvidence.ValidationMode validationMode,
+                               PbLoweringContext pbContext) {
         Objects.requireNonNull(build); Objects.requireNonNull(inventory); Objects.requireNonNull(limits);
         Objects.requireNonNull(validationMode);
         observations = ContractChecks.sortedDistinct(observations, Comparator.comparing(BuildObservation::identity), "build condition observations");
@@ -211,6 +269,8 @@ public final class ConditionEvidenceLowering {
         for (var observation : observations) builds.computeIfAbsent(observation.rawObservationIdentity(), ignored -> new ArrayList<>()).add(observation);
         List<Row> rows = new ArrayList<>(); List<ConditionOccurrence> occurrences = new ArrayList<>();
         List<ConditionProcessing.Issue> issues = new ArrayList<>();
+        Map<ConditionOccurrence.Identity, PbLoweringSummary> pbLowerings = new LinkedHashMap<>();
+        List<CapabilityGapRecord> extraGaps = new ArrayList<>();
         int attempted = 0;
         for (var obligation : inventory.obligations()) {
             boolean condition = obligation.primaryMechanism().startsWith("spring.condition.");
@@ -288,7 +348,8 @@ public final class ConditionEvidenceLowering {
                     } else if (type.equals("org.springframework.boot.autoconfigure.condition.ConditionalOnExpression")) {
                         var attributes=LiteralConditionAnnotation.parse(observation.spelling());
                         if(!Set.of("value").containsAll(attributes.keySet()))throw LiteralConditionAnnotation.unsupported();
-                        expression=ConditionExpression.atom(semantics,new ConditionExpression.BasicSpel(LiteralConditionAnnotation.string(attributes,"value","true")));
+                        String spelExpr = LiteralConditionAnnotation.string(attributes,"value","true");
+                        expression=ConditionExpression.atom(semantics,new ConditionExpression.BasicSpel(spelExpr));
                     } else if (type.equals("org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication")) {
                         var attributes = LiteralConditionAnnotation.parse(observation.spelling());
                         if (!Set.of("type").containsAll(attributes.keySet())) throw LiteralConditionAnnotation.unsupported();
@@ -323,8 +384,14 @@ public final class ConditionEvidenceLowering {
                     } else if (obligation.primaryMechanism().equals("spring.condition.bean-state")
                             || type.equals("org.springframework.boot.autoconfigure.condition.ConditionalOnBean")
                             || type.equals("org.springframework.boot.autoconfigure.condition.ConditionalOnMissingBean")
-                            || type.equals("org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate")) reason = BEAN_STATE_REQUIRED;
-                    else reason = OPAQUE_CONDITION;
+                            || type.equals("org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate")) {
+                        BeanCandidateBinding beanBinding = pbContext == null ? null : pbContext.beanCandidates().get(observation.identity());
+                        if (beanBinding != null) {
+                            expression = buildBeanConditionExpression(semantics, type, observation.spelling());
+                        } else {
+                            reason = BEAN_STATE_REQUIRED;
+                        }
+                    } else reason = OPAQUE_CONDITION;
                 } catch (IllegalArgumentException exception) {
                     // Only the bounded decoder/IR construction runs here. Never expose target text in diagnostics.
                     reason = ANNOTATION_METADATA_UNSUPPORTED;
@@ -338,14 +405,179 @@ public final class ConditionEvidenceLowering {
                     "m4a-obligation/" + obligation.identity().value(), obligation.role(), obligation.roleOrdinal());
             occurrences.add(occurrence);
             rows.add(new Row(obligation.identity(), observation.identity(), reason == null ? Outcome.LOWERED : Outcome.OPAQUE, Optional.of(occurrence.view())));
-            if (reason != null) issues.add(new ConditionProcessing.Issue(reason, obligation.identity().value(), Optional.of(occurrence.identity()), List.of(evidence)));
+            if (reason != null) {
+                issues.add(new ConditionProcessing.Issue(reason, obligation.identity().value(), Optional.of(occurrence.identity()), List.of(evidence)));
+            } else if (pbContext != null) {
+                attachPbLoweringIfApplicable(
+                        pbContext, build, input, type, observation, occurrence, pbLowerings, extraGaps);
+            }
         }
         // Extra supplied proofs stay explicit; they are neither silently applied nor allowed to alter another row.
         for (var observation : observations) if (!raw.containsKey(observation.rawObservationIdentity())) {
             issues.add(new ConditionProcessing.Issue(BUILD_EVIDENCE_CONFLICT, observation.identity().value(), Optional.empty(), List.of(observation.evidence())));
         }
-        return new Result(input, inventory, build, rows, occurrences, issues, validationMode);
+        return new Result(input, inventory, build, rows, occurrences, issues, validationMode, pbLowerings, extraGaps);
     }
+    private static ConditionExpression buildBeanConditionExpression(
+            ConditionExpression.Semantics semantics,
+            String type,
+            String spelling) {
+        ConditionExpression.BeanPredicate pred = type.endsWith("ConditionalOnMissingBean")
+                ? ConditionExpression.BeanPredicate.MISSING
+                : (type.endsWith("ConditionalOnSingleCandidate")
+                ? ConditionExpression.BeanPredicate.SINGLE_CANDIDATE
+                : ConditionExpression.BeanPredicate.PRESENT);
+        var types = new ArrayList<String>();
+        var names = new ArrayList<String>();
+        var anns = new ArrayList<String>();
+        try {
+            var attrs = LiteralConditionAnnotation.parse(spelling);
+            if (attrs.containsKey("value")) types.addAll(LiteralConditionAnnotation.classes(attrs, "value"));
+            types.addAll(LiteralConditionAnnotation.strings(attrs, "type", List.of()));
+            names.addAll(LiteralConditionAnnotation.strings(attrs, "name", List.of()));
+            if (attrs.containsKey("annotation")) anns.addAll(LiteralConditionAnnotation.classes(attrs, "annotation"));
+        } catch (RuntimeException ignored) {
+        }
+        if (types.isEmpty() && names.isEmpty() && anns.isEmpty()) {
+            types.add("java.lang.Object");
+        }
+        return ConditionExpression.atom(semantics, new ConditionExpression.Bean(
+                pred, "default", types, names, anns, ConditionExpression.Search.ALL));
+    }
+
+    private static void attachPbLoweringIfApplicable(
+            PbLoweringContext pbContext,
+            SpringBuildContext build,
+            ContentDigest inputIdentity,
+            String type,
+            RawObservation observation,
+            ConditionOccurrence occurrence,
+            Map<ConditionOccurrence.Identity, PbLoweringSummary> pbLowerings,
+            List<CapabilityGapRecord> extraGaps) {
+        SnapshotIdentity snapshot = pbContext.snapshot() != null
+                ? pbContext.snapshot() : build.snapshotIdentity();
+        if (occurrence.expression().operand() instanceof ConditionExpression.BasicSpel spel) {
+            var parsedOpt = parseSpelNumericThreshold(spel.expression());
+            if (parsedOpt.isEmpty()) {
+                return;
+            }
+            var spec = parsedOpt.orElseThrow();
+            int resultLit = pbContext.resultLits().getOrDefault(observation.identity(), 0);
+            boolean hasBinaryCoverage = !pbContext.propertyBounds().isEmpty()
+                    && !pbContext.propertyBitLits().isEmpty()
+                    && spec.terms().stream().allMatch(t ->
+                            pbContext.propertyBounds().containsKey(t.propertyKey())
+                                    && pbContext.propertyBitLits().containsKey(t.propertyKey()));
+            if (hasBinaryCoverage) {
+                var outcome = tryLowerSpelNumericThresholdBinaryWeightedToPb(
+                        spec, pbContext.propertyBounds(), pbContext.propertyBitLits(),
+                        resultLit, pbContext.session(), snapshot, inputIdentity,
+                        occurrence.identity().value());
+                outcome.summary().ifPresent(s -> pbLowerings.put(occurrence.identity(), s));
+                outcome.capabilityGap().ifPresent(extraGaps::add);
+                return;
+            }
+            boolean hasOneHotCoverage = !pbContext.propertyValueLits().isEmpty()
+                    && spec.terms().stream().allMatch(t ->
+                            pbContext.propertyValueLits().containsKey(t.propertyKey()));
+            if (hasOneHotCoverage) {
+                try {
+                    var summary = lowerSpelNumericThresholdToPb(
+                            spec, pbContext.propertyValueLits(), resultLit, pbContext.session());
+                    pbLowerings.put(occurrence.identity(), summary);
+                } catch (ArithmeticException overflow) {
+                    extraGaps.add(spelNumericRangeGap(
+                            snapshot, inputIdentity, occurrence.identity().value(), overflow.getMessage()));
+                }
+            }
+        } else if (type != null && pbContext.beanCandidates().containsKey(observation.identity())) {
+            var binding = pbContext.beanCandidates().get(observation.identity());
+            if (type.endsWith("ConditionalOnSingleCandidate")) {
+                var summary = lowerSingleCandidateToPb(
+                        binding.candidateLits(), binding.primaryFlags(),
+                        binding.resultLit(), pbContext.session());
+                pbLowerings.put(occurrence.identity(), summary);
+            } else if (type.endsWith("ConditionalOnBean")) {
+                var summary = lowerBeanPresenceToPb(
+                        binding.candidateLits(), binding.resultLit(), true, pbContext.session());
+                pbLowerings.put(occurrence.identity(), summary);
+            } else if (type.endsWith("ConditionalOnMissingBean")) {
+                var summary = lowerBeanPresenceToPb(
+                        binding.candidateLits(), binding.resultLit(), false, pbContext.session());
+                pbLowerings.put(occurrence.identity(), summary);
+            }
+        }
+    }
+
+    private static PbLoweringSummary lowerBeanPresenceToPb(
+            int[] candidateLits,
+            int resultLit,
+            boolean requirePresent,
+            IncrementalCdclReasoner.Session session) {
+        int n = candidateLits.length;
+        int[] weights = new int[n];
+        Arrays.fill(weights, 1);
+        var constraints = new ArrayList<IncrementalCdclReasoner.PbConstraint>();
+        int[] auxCounter = new int[] { 0 };
+        if (requirePresent) {
+            emitLinearGe(candidateLits, weights, 1L, 0L, n, resultLit, constraints);
+        } else {
+            int[] negLits = new int[n];
+            for (int i = 0; i < n; i++) {
+                negLits[i] = -candidateLits[i];
+            }
+            emitLinearGe(negLits, weights, n, 0L, n, resultLit, constraints);
+        }
+        if (session != null) {
+            for (var pb : constraints) {
+                session.addPbConstraint(pb);
+            }
+        }
+        int pbLits = constraints.stream().mapToInt(IncrementalCdclReasoner.PbConstraint::literalCount).sum();
+        int baselineLits = Math.max(1, n * 3);
+        double reduction = baselineLits <= 0 ? 0.0 : 1.0 - ((double) pbLits / baselineLits);
+        return new PbLoweringSummary(constraints, auxCounter[0], pbLits, baselineLits, reduction);
+    }
+
+    /** Builds a typed {@link CapabilityGapRecord} for {@code SPEL_NUMERIC_RANGE_EXCEEDED} (I3). */
+    public static CapabilityGapRecord spelNumericRangeGap(
+            SnapshotIdentity snapshot,
+            ContentDigest inputIdentity,
+            String targetId,
+            String detail) {
+        Objects.requireNonNull(snapshot, "snapshot");
+        Objects.requireNonNull(inputIdentity, "inputIdentity");
+        String note = "SpEL numeric threshold exceeded safe PB bit-width/weight bounds ("
+                + (detail == null ? "range overflow" : detail) + "); failed closed under I3.";
+        var obs = ProviderObservationReference.create(
+                PROVIDER,
+                "spring.condition.spel-numeric-range",
+                inputIdentity,
+                ContentDigest.sha256Utf8(GAP_SPEL_NUMERIC_RANGE_EXCEEDED + ":" + (targetId == null ? "" : targetId)));
+        var subject = EvidenceSubject.observation(obs.identity());
+        var req = new EvidenceRequirement(
+                EvidenceRequirement.Kind.CONFIGURATION,
+                "spring.condition.spel-numeric-range-exceeded",
+                List.of(subject),
+                EvidenceRequirement.AuthorizationClass.PASSIVE,
+                List.of(note));
+        return CapabilityGapRecord.create(
+                ConditionProcessing.GAP_CATALOG,
+                EvidenceContext.forSnapshot(snapshot),
+                PROVIDER,
+                "spring.condition-processing",
+                GAP_SPEL_NUMERIC_RANGE_EXCEEDED,
+                subject,
+                List.of(),
+                List.of(obs),
+                List.of(req),
+                List.of(),
+                List.of(new AffectedOutput(AffectedOutput.Kind.ANALYSIS_COVERAGE, "spring.condition-processing")),
+                List.of(),
+                List.of(),
+                List.of(note));
+    }
+
     private static CapabilityGapRecord compatGap(SpringBuildContext build, ContentDigest input, SpringFrameworkEvidence framework) {
         String code = framework.artifacts().isEmpty() ? "FRAMEWORK_JARS_UNRESOLVED_SOURCE_SCOPED" : "VERSION_FAMILY_COMPATIBLE_UNPINNED";
         var observation = com.evolution.analysis.evidence.ProviderObservationReference.create(PROVIDER, "spring.condition.compatibility", input, ContentDigest.sha256Utf8(code));
@@ -475,9 +707,6 @@ public final class ConditionEvidenceLowering {
     public record SpelNumericThreshold(List<WeightedPropertyTerm> terms, ComparisonOp operator, int threshold) {
         public SpelNumericThreshold {
             terms = List.copyOf(Objects.requireNonNull(terms, "terms"));
-            if (terms.isEmpty()) {
-                throw new IllegalArgumentException("SpEL numeric threshold requires at least one property term");
-            }
             Objects.requireNonNull(operator, "operator");
         }
     }
@@ -489,6 +718,16 @@ public final class ConditionEvidenceLowering {
                 throw new IllegalArgumentException(
                         "Invalid IntDomainBounds: min=" + minInclusive + " > max=" + maxInclusive);
             }
+        }
+    }
+
+    /** Fail-closed outcome for binary-weighted PB SpEL threshold lowering (I3). */
+    public record PbBinaryLoweringOutcome(
+            Optional<PbLoweringSummary> summary,
+            Optional<CapabilityGapRecord> capabilityGap) {
+        public PbBinaryLoweringOutcome {
+            Objects.requireNonNull(summary, "summary");
+            Objects.requireNonNull(capabilityGap, "capabilityGap");
         }
     }
 
@@ -505,14 +744,17 @@ public final class ConditionEvidenceLowering {
     }
 
     private static final Pattern SPEL_PROPERTY_ATOM = Pattern.compile(
-            "^(?:T\\(Integer\\)\\.parseInt\\(\\s*['\"]\\s*)?\\$\\{([^}:]+)(?::([+-]?\\d+))?\\}(?:\\s*['\"]\\s*\\))?");
+            "^(?:T\\(Integer\\)\\.parseInt\\(\\s*['\"]\\s*)?\\$\\{([^}:]+)(?::([^}]+))?\\}(?:\\s*['\"]\\s*\\))?");
+    private static final Pattern SPEL_DURATION_CALL = Pattern.compile(
+            "^T\\((?:java\\.time\\.)?Duration\\)\\.parse\\(\\s*['\"]([^'\"]+)['\"]\\s*\\)");
+    private static final Pattern SIMPLE_DURATION_LITERAL = Pattern.compile(
+            "^([+-]?\\d+)(ns|us|ms|s|m|h|d)$", Pattern.CASE_INSENSITIVE);
 
     /**
-     * Parses passive linear integer SpEL numeric thresholds — supporting both one-sided forms
-     * ({@code #{2 * ${app.tier:1} + ${app.boost:0} >= 4}}) and two-sided linear property
-     * inequalities ({@code #{${pool.max:10} >= 2 * ${pool.min:4} + 2}},
-     * {@code #{${a:5} - ${b:2} >= ${c:1}}}), normalizing algebraically into
-     * {@code sum(c_i * prop_i) op threshold}.
+     * Parses passive linear integer/duration SpEL numeric thresholds — supporting parenthesized
+     * expressions {@code (a + b) * 2}, zero coefficients {@code 0 * a}, Spring Boot {@code Duration}
+     * literals ({@code 500ms}, {@code 30s}, {@code 1d}, {@code PT30S}), and two-sided linear property
+     * inequalities ({@code #{${pool.max:10} >= 2 * ${pool.min:4} + 2}}).
      */
     public static Optional<SpelNumericThreshold> parseSpelNumericThreshold(String expression) {
         if (expression == null) {
@@ -523,15 +765,50 @@ public final class ConditionEvidenceLowering {
         if (split == null) {
             return Optional.empty();
         }
-        var coeffs = new LinkedHashMap<String, Long>();
-        var defaults = new LinkedHashMap<String, Optional<Integer>>();
-        long[] rhsConst = new long[] { 0L };
-
-        if (!parseLinearExpressionSide(split.lhs(), 1, coeffs, defaults, rhsConst)
-                || !parseLinearExpressionSide(split.rhs(), -1, coeffs, defaults, rhsConst)) {
+        var lhsParser = new LinearSpelExprParser(split.lhs());
+        LinearExpr lhs = lhsParser.parseFull();
+        if (lhs == null) {
             return Optional.empty();
         }
-        if (rhsConst[0] < Integer.MIN_VALUE || rhsConst[0] > Integer.MAX_VALUE) {
+        var rhsParser = new LinearSpelExprParser(split.rhs());
+        LinearExpr rhs = rhsParser.parseFull();
+        if (rhs == null) {
+            return Optional.empty();
+        }
+
+        var coeffs = new LinkedHashMap<String, Long>();
+        var defaults = new LinkedHashMap<String, Optional<Long>>();
+        lhs.coeffs.forEach((k, v) -> coeffs.merge(k, v, Long::sum));
+        rhs.coeffs.forEach((k, v) -> coeffs.merge(k, -v, Long::sum));
+        lhs.defaults.forEach(defaults::putIfAbsent);
+        rhs.defaults.forEach((k, v) -> {
+            if (!defaults.containsKey(k) || (defaults.get(k).isEmpty() && v.isPresent())) {
+                defaults.put(k, v);
+            }
+        });
+
+        long rhsConstLong;
+        try {
+            rhsConstLong = Math.subtractExact(rhs.constant, lhs.constant);
+        } catch (ArithmeticException overflow) {
+            return Optional.empty();
+        }
+
+        // If any Duration exceeded int ms range, normalize all duration-derived values to exact seconds
+        boolean anyDuration = lhs.containsDuration || rhs.containsDuration;
+        if (anyDuration && (rhsConstLong < Integer.MIN_VALUE || rhsConstLong > Integer.MAX_VALUE
+                || defaults.values().stream().anyMatch(d -> d.isPresent()
+                        && (d.get() < Integer.MIN_VALUE || d.get() > Integer.MAX_VALUE)))) {
+            if (rhsConstLong % 1000L == 0L && defaults.values().stream()
+                    .allMatch(d -> d.isEmpty() || d.get() % 1000L == 0L)) {
+                rhsConstLong /= 1000L;
+                for (var entry : defaults.entrySet()) {
+                    entry.setValue(entry.getValue().map(v -> v / 1000L));
+                }
+            }
+        }
+
+        if (rhsConstLong < Integer.MIN_VALUE || rhsConstLong > Integer.MAX_VALUE) {
             return Optional.empty();
         }
         var terms = new ArrayList<WeightedPropertyTerm>();
@@ -543,13 +820,266 @@ public final class ConditionEvidenceLowering {
             if (c < Integer.MIN_VALUE / 4 || c > Integer.MAX_VALUE / 4) {
                 return Optional.empty();
             }
+            Optional<Long> defLong = defaults.getOrDefault(entry.getKey(), Optional.empty());
+            if (defLong.isPresent() && (defLong.get() < Integer.MIN_VALUE || defLong.get() > Integer.MAX_VALUE)) {
+                return Optional.empty();
+            }
             terms.add(new WeightedPropertyTerm(
-                    (int) c, entry.getKey(), defaults.getOrDefault(entry.getKey(), Optional.empty())));
+                    (int) c, entry.getKey(), defLong.map(Long::intValue)));
         }
-        if (terms.isEmpty()) {
+        return Optional.of(new SpelNumericThreshold(terms, split.op(), (int) rhsConstLong));
+    }
+
+    private static final class LinearExpr {
+        final Map<String, Long> coeffs = new LinkedHashMap<>();
+        final Map<String, Optional<Long>> defaults = new LinkedHashMap<>();
+        long constant;
+        boolean containsDuration;
+
+        static LinearExpr constant(long value, boolean duration) {
+            var e = new LinearExpr();
+            e.constant = value;
+            e.containsDuration = duration;
+            return e;
+        }
+
+        LinearExpr negate() {
+            var out = new LinearExpr();
+            out.constant = Math.negateExact(constant);
+            out.containsDuration = containsDuration;
+            coeffs.forEach((k, v) -> out.coeffs.put(k, Math.negateExact(v)));
+            out.defaults.putAll(defaults);
+            return out;
+        }
+
+        LinearExpr add(LinearExpr other, int sign) {
+            var out = new LinearExpr();
+            out.constant = sign > 0 ? Math.addExact(constant, other.constant) : Math.subtractExact(constant, other.constant);
+            out.containsDuration = containsDuration || other.containsDuration;
+            coeffs.forEach((k, v) -> out.coeffs.put(k, v));
+            other.coeffs.forEach((k, v) -> {
+                long delta = sign > 0 ? v : Math.negateExact(v);
+                out.coeffs.merge(k, delta, Math::addExact);
+            });
+            out.defaults.putAll(defaults);
+            other.defaults.forEach((k, v) -> {
+                if (!out.defaults.containsKey(k) || (out.defaults.get(k).isEmpty() && v.isPresent())) {
+                    out.defaults.put(k, v);
+                }
+            });
+            return out;
+        }
+
+        LinearExpr scale(long factor) {
+            if (factor == 0L) {
+                return LinearExpr.constant(0L, containsDuration);
+            }
+            var out = new LinearExpr();
+            out.constant = Math.multiplyExact(constant, factor);
+            out.containsDuration = containsDuration;
+            coeffs.forEach((k, v) -> out.coeffs.put(k, Math.multiplyExact(v, factor)));
+            out.defaults.putAll(defaults);
+            return out;
+        }
+    }
+
+    private static final class LinearSpelExprParser {
+        private final String src;
+        private int pos;
+        private int depth;
+
+        LinearSpelExprParser(String src) {
+            this.src = src;
+        }
+
+        LinearExpr parseFull() {
+            try {
+                LinearExpr e = parseAddSub();
+                skipWs();
+                return (e != null && pos == src.length()) ? e : null;
+            } catch (ArithmeticException overflow) {
+                return null;
+            }
+        }
+
+        private void skipWs() {
+            while (pos < src.length() && Character.isWhitespace(src.charAt(pos))) {
+                pos++;
+            }
+        }
+
+        private LinearExpr parseAddSub() {
+            LinearExpr left = parseMul();
+            if (left == null) return null;
+            while (true) {
+                skipWs();
+                if (pos >= src.length()) break;
+                char c = src.charAt(pos);
+                if (c != '+' && c != '-') break;
+                pos++;
+                LinearExpr right = parseMul();
+                if (right == null) return null;
+                left = left.add(right, c == '+' ? 1 : -1);
+            }
+            return left;
+        }
+
+        private LinearExpr parseMul() {
+            LinearExpr left = parseUnary();
+            if (left == null) return null;
+            while (true) {
+                skipWs();
+                if (pos >= src.length() || src.charAt(pos) != '*') break;
+                pos++;
+                LinearExpr right = parseUnary();
+                if (right == null) return null;
+                if (left.coeffs.isEmpty()) {
+                    left = right.scale(left.constant);
+                } else if (right.coeffs.isEmpty()) {
+                    left = left.scale(right.constant);
+                } else {
+                    return null; // Non-linear var * var
+                }
+            }
+            return left;
+        }
+
+        private LinearExpr parseUnary() {
+            skipWs();
+            if (pos >= src.length()) return null;
+            char c = src.charAt(pos);
+            if (c == '+') {
+                pos++;
+                return parseUnary();
+            }
+            if (c == '-') {
+                pos++;
+                LinearExpr inner = parseUnary();
+                return inner == null ? null : inner.negate();
+            }
+            if (c == '(') {
+                if (++depth > 32) return null;
+                pos++;
+                LinearExpr inner = parseAddSub();
+                skipWs();
+                if (inner == null || pos >= src.length() || src.charAt(pos) != ')') return null;
+                pos++;
+                depth--;
+                return inner;
+            }
+            return parseAtom();
+        }
+
+        private LinearExpr parseAtom() {
+            skipWs();
+            if (pos >= src.length()) return null;
+            String rem = src.substring(pos);
+
+            Matcher propM = SPEL_PROPERTY_ATOM.matcher(rem);
+            if (propM.find()) {
+                String key = propM.group(1).trim();
+                if (key.isEmpty() || key.contains("${")) return null;
+                Optional<Long> defVal = Optional.empty();
+                boolean dur = false;
+                if (propM.group(2) != null) {
+                    String rawDef = propM.group(2).trim();
+                    Optional<Long> intDef = parsePlainLong(rawDef);
+                    if (intDef.isPresent()) {
+                        defVal = intDef;
+                    } else {
+                        Optional<Long> durDef = parseDurationMillis(rawDef);
+                        if (durDef.isEmpty()) return null;
+                        defVal = durDef;
+                        dur = true;
+                    }
+                }
+                pos += propM.end();
+                var out = new LinearExpr();
+                out.coeffs.put(key, 1L);
+                out.defaults.put(key, defVal);
+                out.containsDuration = dur;
+                return out;
+            }
+
+            Matcher durCallM = SPEL_DURATION_CALL.matcher(rem);
+            if (durCallM.find()) {
+                Optional<Long> millis = parseDurationMillis(durCallM.group(1).trim());
+                if (millis.isEmpty()) return null;
+                pos += durCallM.end();
+                return LinearExpr.constant(millis.orElseThrow(), true);
+            }
+
+            char c = src.charAt(pos);
+            if (c == '\'' || c == '"') {
+                int endQ = src.indexOf(c, pos + 1);
+                if (endQ <= pos) return null;
+                String lit = src.substring(pos + 1, endQ).trim();
+                Optional<Long> millis = parseDurationMillis(lit);
+                if (millis.isEmpty()) return null;
+                pos = endQ + 1;
+                return LinearExpr.constant(millis.orElseThrow(), true);
+            }
+
+            if (Character.isDigit(c) || c == 'P' || c == 'p') {
+                int start = pos;
+                while (pos < src.length() && (Character.isLetterOrDigit(src.charAt(pos)) || src.charAt(pos) == '.')) {
+                    pos++;
+                }
+                String tok = src.substring(start, pos);
+                Optional<Long> plain = parsePlainLong(tok);
+                if (plain.isPresent()) {
+                    return LinearExpr.constant(plain.orElseThrow(), false);
+                }
+                Optional<Long> dur = parseDurationMillis(tok);
+                if (dur.isPresent()) {
+                    return LinearExpr.constant(dur.orElseThrow(), true);
+                }
+                return null;
+            }
+            return null;
+        }
+    }
+
+    private static Optional<Long> parsePlainLong(String s) {
+        if (s == null || s.isEmpty()) return Optional.empty();
+        try {
+            return Optional.of(Long.parseLong(s));
+        } catch (NumberFormatException ignored) {
             return Optional.empty();
         }
-        return Optional.of(new SpelNumericThreshold(terms, split.op(), (int) rhsConst[0]));
+    }
+
+    private static Optional<Long> parseDurationMillis(String raw) {
+        if (raw == null || raw.isBlank()) return Optional.empty();
+        String s = raw.trim();
+        Matcher m = SIMPLE_DURATION_LITERAL.matcher(s);
+        if (m.matches()) {
+            try {
+                long amount = Long.parseLong(m.group(1));
+                String unit = m.group(2).toLowerCase(Locale.ROOT);
+                long millis = switch (unit) {
+                    case "ns" -> amount / 1_000_000L;
+                    case "us" -> amount / 1_000L;
+                    case "ms" -> amount;
+                    case "s" -> Math.multiplyExact(amount, 1_000L);
+                    case "m" -> Math.multiplyExact(amount, 60_000L);
+                    case "h" -> Math.multiplyExact(amount, 3_600_000L);
+                    case "d" -> Math.multiplyExact(amount, 86_400_000L);
+                    default -> throw new IllegalArgumentException(unit);
+                };
+                return Optional.of(millis);
+            } catch (RuntimeException ignored) {
+                return Optional.empty();
+            }
+        }
+        if (s.startsWith("P") || s.startsWith("p") || s.startsWith("-P") || s.startsWith("+P")) {
+            try {
+                return Optional.of(Duration.parse(s.toUpperCase(Locale.ROOT)).toMillis());
+            } catch (RuntimeException ignored) {
+                return Optional.empty();
+            }
+        }
+        return Optional.empty();
     }
 
     private record ComparisonSplit(String lhs, ComparisonOp op, String rhs) {}
@@ -635,108 +1165,6 @@ public final class ConditionEvidenceLowering {
                 s.substring(0, opStart).trim(),
                 op,
                 s.substring(opStart + opLen).trim());
-    }
-
-    private static boolean parseLinearExpressionSide(
-            String side,
-            int sideSign,
-            Map<String, Long> coeffsOut,
-            Map<String, Optional<Integer>> defaultsOut,
-            long[] rhsConst) {
-        if (side.isEmpty()) {
-            return false;
-        }
-        int i = 0;
-        int n = side.length();
-        int termCount = 0;
-        while (i < n) {
-            while (i < n && Character.isWhitespace(side.charAt(i))) i++;
-            if (i >= n) break;
-
-            int termSign = 1;
-            char ch = side.charAt(i);
-            if (ch == '+' || ch == '-') {
-                termSign = ch == '-' ? -1 : 1;
-                i++;
-                while (i < n && Character.isWhitespace(side.charAt(i))) i++;
-            } else if (termCount > 0) {
-                return false; // Missing operator between additive terms
-            }
-            if (i >= n) return false;
-
-            long coeff = 1L;
-            boolean hasLeadingCoeff = false;
-            if (Character.isDigit(side.charAt(i))) {
-                int numStart = i;
-                while (i < n && Character.isDigit(side.charAt(i))) i++;
-                long val;
-                try {
-                    val = Long.parseLong(side.substring(numStart, i));
-                } catch (NumberFormatException overflow) {
-                    return false;
-                }
-                int afterNum = i;
-                while (afterNum < n && Character.isWhitespace(side.charAt(afterNum))) afterNum++;
-                if (afterNum < n && side.charAt(afterNum) == '*') {
-                    if (val == 0L) return false;
-                    coeff = val;
-                    hasLeadingCoeff = true;
-                    i = afterNum + 1;
-                    while (i < n && Character.isWhitespace(side.charAt(i))) i++;
-                } else {
-                    // Pure integer constant term
-                    rhsConst[0] -= (long) sideSign * termSign * val;
-                    termCount++;
-                    continue;
-                }
-            }
-
-            if (i >= n) return false;
-            Matcher m = SPEL_PROPERTY_ATOM.matcher(side.substring(i));
-            if (!m.find()) {
-                return false;
-            }
-            String key = m.group(1).trim();
-            if (key.isEmpty() || key.contains("${")) {
-                return false;
-            }
-            Optional<Integer> defVal = Optional.empty();
-            if (m.group(2) != null) {
-                try {
-                    defVal = Optional.of(Integer.parseInt(m.group(2)));
-                } catch (NumberFormatException overflow) {
-                    return false;
-                }
-            }
-            i += m.end();
-
-            if (!hasLeadingCoeff) {
-                int afterAtom = i;
-                while (afterAtom < n && Character.isWhitespace(side.charAt(afterAtom))) afterAtom++;
-                if (afterAtom < n && side.charAt(afterAtom) == '*') {
-                    afterAtom++;
-                    while (afterAtom < n && Character.isWhitespace(side.charAt(afterAtom))) afterAtom++;
-                    int numStart = afterAtom;
-                    while (afterAtom < n && Character.isDigit(side.charAt(afterAtom))) afterAtom++;
-                    if (afterAtom == numStart) return false;
-                    try {
-                        coeff = Long.parseLong(side.substring(numStart, afterAtom));
-                    } catch (NumberFormatException overflow) {
-                        return false;
-                    }
-                    if (coeff == 0L) return false;
-                    i = afterAtom;
-                }
-            }
-
-            long netCoeff = (long) sideSign * termSign * coeff;
-            coeffsOut.merge(key, netCoeff, Long::sum);
-            if (!defaultsOut.containsKey(key) || (defaultsOut.get(key).isEmpty() && defVal.isPresent())) {
-                defaultsOut.put(key, defVal);
-            }
-            termCount++;
-        }
-        return termCount > 0;
     }
 
     /**
@@ -893,9 +1321,41 @@ public final class ConditionEvidenceLowering {
     }
 
     /**
+     * Fail-closed wrapper around {@link #lowerSpelNumericThresholdBinaryWeightedToPb} returning
+     * a typed {@link CapabilityGapRecord} ({@value #GAP_SPEL_NUMERIC_RANGE_EXCEEDED}) instead of
+     * throwing {@link ArithmeticException} when spans or weights exceed safe 30-bit PB bounds (I3).
+     */
+    public static PbBinaryLoweringOutcome tryLowerSpelNumericThresholdBinaryWeightedToPb(
+            SpelNumericThreshold spec,
+            Map<String, IntDomainBounds> propertyBounds,
+            Map<String, int[]> propertyBitLits,
+            int resultLit,
+            IncrementalCdclReasoner.Session session,
+            SnapshotIdentity snapshot,
+            ContentDigest inputIdentity,
+            String targetId) {
+        Objects.requireNonNull(spec, "spec");
+        Objects.requireNonNull(propertyBounds, "propertyBounds");
+        Objects.requireNonNull(propertyBitLits, "propertyBitLits");
+        Objects.requireNonNull(snapshot, "snapshot");
+        Objects.requireNonNull(inputIdentity, "inputIdentity");
+        try {
+            var summary = lowerSpelNumericThresholdBinaryWeightedToPb(
+                    spec, propertyBounds, propertyBitLits, resultLit, session);
+            return new PbBinaryLoweringOutcome(Optional.of(summary), Optional.empty());
+        } catch (ArithmeticException exceeded) {
+            return new PbBinaryLoweringOutcome(
+                    Optional.empty(),
+                    Optional.of(spelNumericRangeGap(snapshot, inputIdentity, targetId, exceeded.getMessage())));
+        }
+    }
+
+    /**
      * Lowers a parsed linear SpEL inequality {@code sum(c_i * prop_i) op threshold} over
      * binary-weighted radix bit vectors ({@code prop_i = min_i + sum_j 2^j * bit_{i,j}}) directly
      * into logarithmic-size Pseudo-Boolean constraints (Sundermann IEEE TSE '26 Table VIII).
+     * Supports up to 30-bit unsigned spans (including {@code 86_400_000 ms} durations) with
+     * GCD coefficient reduction.
      */
     public static PbLoweringSummary lowerSpelNumericThresholdBinaryWeightedToPb(
             SpelNumericThreshold spec,
@@ -907,16 +1367,51 @@ public final class ConditionEvidenceLowering {
         Objects.requireNonNull(propertyBounds, "propertyBounds");
         Objects.requireNonNull(propertyBitLits, "propertyBitLits");
 
+        // GCD normalization across term coefficients reduces weight bit-width cleanly
+        long gcd = 0L;
+        for (var t : spec.terms()) {
+            gcd = gcdLong(gcd, Math.abs((long) t.coefficient()));
+        }
+        int thresholdVal = spec.threshold();
+        List<WeightedPropertyTerm> normTerms = spec.terms();
+        ComparisonOp op = spec.operator();
+        if (gcd > 1L) {
+            var scaled = new ArrayList<WeightedPropertyTerm>(normTerms.size());
+            for (var t : normTerms) {
+                scaled.add(new WeightedPropertyTerm((int) (t.coefficient() / gcd), t.propertyKey(), t.defaultValue()));
+            }
+            normTerms = scaled;
+            long thrLong = thresholdVal;
+            if (op == ComparisonOp.EQ || op == ComparisonOp.NE) {
+                if (thrLong % gcd != 0L) {
+                    // Impossible equality / tautological inequality modulo gcd
+                    var constraints = new ArrayList<IncrementalCdclReasoner.PbConstraint>();
+                    emitLinearGe(new int[0], new int[0], op == ComparisonOp.EQ ? 1L : 0L,
+                            0L, 0L, resultLit, constraints);
+                    if (session != null) {
+                        for (var pb : constraints) session.addPbConstraint(pb);
+                    }
+                    int pbLits = constraints.stream().mapToInt(IncrementalCdclReasoner.PbConstraint::literalCount).sum();
+                    return new PbLoweringSummary(constraints, 0, pbLits, Math.max(1, pbLits), 0.0);
+                }
+                thresholdVal = (int) (thrLong / gcd);
+            } else if (op == ComparisonOp.GE || op == ComparisonOp.LT) {
+                thresholdVal = Math.toIntExact(Math.ceilDiv(thrLong, gcd));
+            } else {
+                thresholdVal = Math.toIntExact(Math.floorDiv(thrLong, gcd));
+            }
+        }
+
         var constraints = new ArrayList<IncrementalCdclReasoner.PbConstraint>();
         var litList = new ArrayList<Integer>();
         var weightList = new ArrayList<Integer>();
         var upperBoundEmitted = new HashSet<String>();
-        long baseOffset = 0L;
+        BigInteger baseOffset = BigInteger.ZERO;
         long minSum = 0L;
         long maxSum = 0L;
         long cartesianCells = 1L;
 
-        for (var term : spec.terms()) {
+        for (var term : normTerms) {
             IntDomainBounds bounds = propertyBounds.get(term.propertyKey());
             int[] bits = propertyBitLits.get(term.propertyKey());
             if (bounds == null || bits == null) {
@@ -924,8 +1419,8 @@ public final class ConditionEvidenceLowering {
             }
             long span = (long) bounds.maxInclusive() - bounds.minInclusive();
             int requiredBits = span == 0L ? 0 : (64 - Long.numberOfLeadingZeros(span));
-            if (requiredBits > 24) {
-                throw new ArithmeticException("Property span exceeds 24-bit PB radix limit: " + span);
+            if (requiredBits > 30) {
+                throw new ArithmeticException("Property span exceeds 30-bit PB radix limit: " + span);
             }
             if (bits.length < requiredBits) {
                 throw new IllegalArgumentException(
@@ -948,7 +1443,8 @@ public final class ConditionEvidenceLowering {
                 }
             }
 
-            baseOffset += (long) term.coefficient() * bounds.minInclusive();
+            baseOffset = baseOffset.add(
+                    BigInteger.valueOf(term.coefficient()).multiply(BigInteger.valueOf(bounds.minInclusive())));
             for (int j = 0; j < requiredBits; j++) {
                 long wLong = (long) term.coefficient() * (1L << j);
                 if (wLong < Integer.MIN_VALUE / 4 || wLong > Integer.MAX_VALUE / 4) {
@@ -964,10 +1460,17 @@ public final class ConditionEvidenceLowering {
 
         int[] lits = litList.stream().mapToInt(Integer::intValue).toArray();
         int[] weights = weightList.stream().mapToInt(Integer::intValue).toArray();
-        long adjustedThreshold = (long) spec.threshold() - baseOffset;
+        BigInteger adjustedThresholdBig = BigInteger.valueOf(thresholdVal).subtract(baseOffset);
+        long adjustedThreshold = adjustedThresholdBig.longValueExact();
+        if (adjustedThreshold < Integer.MIN_VALUE / 2 || adjustedThreshold > Integer.MAX_VALUE / 2) {
+            // Check if tautology / contradiction before rejecting as overflow
+            if (minSum < adjustedThreshold && maxSum >= adjustedThreshold) {
+                throw new ArithmeticException("Adjusted binary PB threshold out of safe int range: " + adjustedThreshold);
+            }
+        }
         int[] auxCounter = new int[] { 0 };
         emitOperatorConstraints(
-                spec.operator(), lits, weights, adjustedThreshold,
+                op, lits, weights, adjustedThreshold,
                 minSum, maxSum, resultLit, session, constraints, auxCounter);
 
         if (session != null) {
@@ -976,9 +1479,18 @@ public final class ConditionEvidenceLowering {
             }
         }
         int pbLits = constraints.stream().mapToInt(IncrementalCdclReasoner.PbConstraint::literalCount).sum();
-        int baselineLits = (int) Math.min(Integer.MAX_VALUE, cartesianCells * Math.max(2, spec.terms().size() + 1));
+        int baselineLits = (int) Math.min(Integer.MAX_VALUE, cartesianCells * Math.max(2, normTerms.size() + 1));
         double reduction = baselineLits <= 0 ? 0.0 : 1.0 - ((double) pbLits / baselineLits);
         return new PbLoweringSummary(constraints, auxCounter[0], pbLits, baselineLits, reduction);
+    }
+
+    private static long gcdLong(long a, long b) {
+        while (b != 0L) {
+            long t = a % b;
+            a = b;
+            b = t;
+        }
+        return a;
     }
 
     private static void emitOperatorConstraints(

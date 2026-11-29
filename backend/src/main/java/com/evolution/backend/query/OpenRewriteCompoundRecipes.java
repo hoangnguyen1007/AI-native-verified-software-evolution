@@ -2,12 +2,15 @@ package com.evolution.backend.query;
 
 import com.github.javaparser.JavaParser;
 import com.github.javaparser.ParserConfiguration;
+import com.github.javaparser.StaticJavaParser;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.Modifier;
 import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.*;
 import com.github.javaparser.ast.expr.*;
 import com.github.javaparser.ast.stmt.*;
+import com.github.javaparser.ast.type.ReferenceType;
+import com.github.javaparser.printer.lexicalpreservation.LexicalPreservingPrinter;
 import org.openrewrite.ExecutionContext;
 import org.openrewrite.InMemoryExecutionContext;
 import org.openrewrite.SourceFile;
@@ -205,7 +208,7 @@ public final class OpenRewriteCompoundRecipes {
         }
         Optional<CompilationUnit> cuOpt = parse(src);
         if (cuOpt.isEmpty()) return Optional.empty();
-        MethodDeclaration origin = findMethod(cuOpt.orElseThrow(), req.sourceMethodName());
+        MethodDeclaration origin = resolveMethodUnique(cuOpt.orElseThrow(), req.sourceMethodName(), "NOT_FOUND").method();
         if (origin == null || origin.getBody().isEmpty()) return Optional.empty();
 
         int tolStart = Math.max(1, req.startLine() - 2);
@@ -298,10 +301,16 @@ public final class OpenRewriteCompoundRecipes {
         Optional<CompilationUnit> cuOpt = parse(src);
         if (cuOpt.isEmpty()) return fail(req.recipe(), "SOURCE_PARSE_FAILED");
         CompilationUnit cu = cuOpt.get();
+        LexicalPreservingPrinter.setup(cu);
 
-        MethodDeclaration origin = findMethod(cu, req.sourceMethodName());
-        if (origin == null || origin.getBody().isEmpty()) {
-            return fail(req.recipe(), "ORIGIN_METHOD_NOT_FOUND");
+        MethodLookup originLookup = resolveMethodUnique(cu, req.sourceMethodName(), "ORIGIN_METHOD_NOT_FOUND");
+        if (originLookup.method() == null || originLookup.method().getBody().isEmpty()) {
+            return fail(req.recipe(), originLookup.error());
+        }
+        MethodDeclaration origin = originLookup.method();
+        ClassOrInterfaceDeclaration owner = origin.findAncestor(ClassOrInterfaceDeclaration.class).orElse(null);
+        if (owner == null) {
+            return fail(req.recipe(), "OWNER_CLASS_NOT_FOUND");
         }
         BlockStmt body = origin.getBody().get();
         List<Statement> selected = collectSelectedStatements(body, req.startLine(), req.endLine());
@@ -357,16 +366,16 @@ public final class OpenRewriteCompoundRecipes {
         }
 
         String newName = req.newMethodName().isEmpty() ? req.sourceMethodName() + "Extracted" : req.newMethodName();
-        String nl = src.contains("\r\n") ? "\r\n" : "\n";
         boolean endsWithReturn = selected.getLast() instanceof ReturnStmt;
         String returnType;
         String callStmt;
-        String extraReturn = "";
+        String escapedVarName = null;
         if (endsWithReturn) {
             returnType = origin.getTypeAsString();
             callStmt = ("void".equals(returnType) ? "" : "return ") + newName + "(" + String.join(", ", callArgs) + ");";
         } else if (escapedVars.size() == 1) {
             String esc = escapedVars.iterator().next();
+            escapedVarName = esc;
             boolean isReassignedOuter = reassignedEscapes.contains(esc);
             returnType = isReassignedOuter
                     ? declaredBefore.getOrDefault(esc, "Object")
@@ -376,53 +385,30 @@ public final class OpenRewriteCompoundRecipes {
             }
             callStmt = (isReassignedOuter ? (esc + " = ") : (returnType + " " + esc + " = "))
                     + newName + "(" + String.join(", ", callArgs) + ");";
-            extraReturn = "        return " + esc + ";" + nl;
         } else {
             returnType = "void";
             callStmt = newName + "(" + String.join(", ", callArgs) + ");";
         }
 
-        String[] lines = src.split("\\R", -1);
-        int firstLine = selected.getFirst().getBegin().map(p -> p.line).orElse(req.startLine());
-        int lastLine = selected.getLast().getEnd().map(p -> p.line).orElse(req.endLine());
-        int methodEndLine = origin.getEnd().map(p -> p.line).orElse(lines.length);
-        if (firstLine < 1 || lastLine > lines.length || firstLine > lastLine) {
-            return fail(req.recipe(), "INVALID_STATEMENT_BOUNDS");
+        MethodDeclaration extracted = buildExtractedMethodAst(
+                newName,
+                origin.isStatic() ? List.of(Modifier.Keyword.PRIVATE, Modifier.Keyword.STATIC) : List.of(Modifier.Keyword.PRIVATE),
+                returnType,
+                paramDecls,
+                origin.getThrownExceptions(),
+                selected,
+                escapedVarName,
+                null);
+
+        replaceStatementsInBlock(body, selected, StaticJavaParser.parseStatement(callStmt));
+        int originIdx = owner.getMembers().indexOf(origin);
+        if (originIdx >= 0) {
+            owner.getMembers().add(originIdx + 1, extracted);
+        } else {
+            owner.addMember(extracted);
         }
 
-        String indent = leadingWhitespace(lines[firstLine - 1]);
-        var extractedBody = new StringBuilder();
-        for (int i = firstLine; i <= lastLine; i++) {
-            extractedBody.append(lines[i - 1]).append(nl);
-        }
-        String modifiers = origin.isStatic() ? "private static " : "private ";
-        String extractedMethodText = nl
-                + "    " + modifiers + returnType + " " + newName + "(" + String.join(", ", paramDecls) + ") {" + nl
-                + extractedBody
-                + extraReturn
-                + "    }" + nl;
-
-        var out = new StringBuilder();
-        boolean appendedExtracted = false;
-        for (int i = 1; i <= lines.length; i++) {
-            if (i == firstLine) {
-                out.append(indent).append(callStmt).append(nl);
-            } else if (i > firstLine && i <= lastLine) {
-                if (i == methodEndLine && !appendedExtracted) {
-                    out.append(extractedMethodText);
-                    appendedExtracted = true;
-                }
-                continue;
-            } else {
-                out.append(lines[i - 1]);
-                if (i < lines.length) out.append(nl);
-            }
-            if (i == methodEndLine && !appendedExtracted) {
-                out.append(extractedMethodText);
-                appendedExtracted = true;
-            }
-        }
-        String after = out.toString();
+        String after = printAstPreserving(cu);
         return new CompoundOutcome(true, req.recipe(),
                 List.of(new JavaRepairRecipes.FileChange(req.sourcePath(), src, after, false)),
                 true, "EXTRACTED:" + newName);
@@ -431,17 +417,25 @@ public final class OpenRewriteCompoundRecipes {
     // ─── 2. MOVE_INSTANCE_METHOD ───
 
     private static CompoundOutcome applyMoveInstanceMethod(CompoundRequest req, Map<String, String> files) {
-        return moveMethodInternal(req, files, req.sourceMethodName(), false);
+        return moveMethodInternal(req, files, stripMethodSignature(req.sourceMethodName()), false);
     }
 
     // ─── 4. MOVE_AND_RENAME_METHOD ───
 
     private static CompoundOutcome applyMoveAndRenameMethod(CompoundRequest req, Map<String, String> files) {
-        String newName = req.newMethodName().isEmpty() ? req.sourceMethodName() + "Moved" : req.newMethodName();
-        if (newName.equals(req.sourceMethodName())) {
+        String sourceSimple = stripMethodSignature(req.sourceMethodName());
+        String newName = req.newMethodName().isEmpty() ? sourceSimple + "Moved" : stripMethodSignature(req.newMethodName());
+        if (newName.equals(sourceSimple)) {
             return fail(req.recipe(), "RENAME_MUST_DIFFER_FROM_SOURCE");
         }
         return moveMethodInternal(req, files, newName, true);
+    }
+
+    private static String stripMethodSignature(String raw) {
+        if (raw == null) return "";
+        String s = raw.strip();
+        int paren = s.indexOf('(');
+        return paren > 0 ? s.substring(0, paren).strip() : s;
     }
 
     private static CompoundOutcome moveMethodInternal(
@@ -459,75 +453,48 @@ public final class OpenRewriteCompoundRecipes {
         CompilationUnit srcCu = srcCuOpt.get();
         CompilationUnit tgtCu = tgtCuOpt.get();
 
-        MethodDeclaration moving = findMethod(srcCu, req.sourceMethodName());
-        if (moving == null || moving.getBody().isEmpty()) {
-            return fail(req.recipe(), "METHOD_NOT_FOUND:" + req.sourceMethodName());
+        MethodLookup movingLookup = resolveMethodUnique(srcCu, req.sourceMethodName(), "METHOD_NOT_FOUND:" + req.sourceMethodName());
+        if (movingLookup.method() == null || movingLookup.method().getBody().isEmpty()) {
+            return fail(req.recipe(), movingLookup.error());
         }
+        MethodDeclaration moving = movingLookup.method();
         ClassOrInterfaceDeclaration tgtClass = tgtCu.findFirst(ClassOrInterfaceDeclaration.class).orElse(null);
         if (tgtClass == null) return fail(req.recipe(), "TARGET_CLASS_NOT_FOUND");
 
-        String nl = srcText.contains("\r\n") ? "\r\n" : "\n";
         String collabField = resolveCollaboratorFieldName(srcCu, tgtClass.getNameAsString(), req.collaboratorFieldName());
 
-        // Preserve OO instance semantics (remove private -> public, NEVER blindly force static!)
+        // Preserve OO instance semantics, annotations, and throws clauses (NEVER blindly force static!)
         MethodDeclaration movedCopy = moving.clone();
         movedCopy.setName(targetMethodName);
         movedCopy.setPrivate(false);
         movedCopy.setPublic(true);
-        // Rewrite `this.<collabField>.x` or `<collabField>.x` inside moved body to direct `this.x`
+        // Rewrite `this.<collabField>.x` or `<collabField>.x` inside moved body via AST (never string replace)
         if (!collabField.isEmpty()) {
-            movedCopy.getBody().ifPresent(b -> {
-                for (MethodCallExpr mc : b.findAll(MethodCallExpr.class)) {
-                    if (mc.getScope().isPresent() && matchesCollaboratorScope(mc.getScope().get(), collabField)) {
-                        mc.removeScope();
-                    }
-                }
-                for (FieldAccessExpr fa : b.findAll(FieldAccessExpr.class)) {
-                    if (matchesCollaboratorScope(fa.getScope(), collabField)) {
-                        fa.setScope(new ThisExpr());
-                    }
-                }
-            });
+            movedCopy.getBody().ifPresent(b -> rewriteCollaboratorRefsInNode(b, collabField));
         }
 
-        // Insert moved method into target class before closing brace
-        String tgtAfter = insertMemberBeforeClassClose(tgtText, movedCopy.toString(), nl);
+        // Insert moved method cleanly into target class AST (freshly parsed node has zero stale LPP tokens)
+        LexicalPreservingPrinter.setup(tgtCu);
+        tgtClass.addMember(StaticJavaParser.parseMethodDeclaration(movedCopy.toString()));
+        String tgtAfter = printAstPreserving(tgtCu);
 
-        // Update source class: either replace body with delegation to collaborator or remove method
-        String[] srcLines = srcText.split("\\R", -1);
-        int startLine = moving.getBegin().map(p -> p.line).orElse(-1);
-        int endLine = moving.getEnd().map(p -> p.line).orElse(-1);
-        if (startLine < 1 || endLine > srcLines.length) {
-            return fail(req.recipe(), "INVALID_METHOD_LINES");
-        }
-
+        // Update source class AST after cloning movedCopy: either replace body with forwarding delegation or remove method
+        LexicalPreservingPrinter.setup(srcCu);
         String argPass = String.join(", ", moving.getParameters().stream().map(Parameter::getNameAsString).toList());
         String retPrefix = "void".equals(moving.getTypeAsString()) ? "" : "return ";
         String receiverPrefix = collabField.isEmpty() ? "" : (collabField + ".");
-        MethodDeclaration delegHeader = moving.clone();
-        if (updateCallers) {
-            // Keep source forwarding delegate coherent with renamed external callers (compilable!)
-            delegHeader.setName(targetMethodName);
-        }
-        String delegation = "    " + delegHeader.getDeclarationAsString(true, true, true) + " {" + nl
-                + "        " + retPrefix + receiverPrefix + targetMethodName + "(" + argPass + ");" + nl
-                + "    }";
-
-        var srcOut = new StringBuilder();
-        for (int i = 1; i <= srcLines.length; i++) {
-            if (i == startLine) {
-                if (!collabField.isEmpty()) {
-                    srcOut.append(delegation);
-                    if (endLine < srcLines.length) srcOut.append(nl);
-                }
-            } else if (i > startLine && i <= endLine) {
-                continue;
-            } else {
-                srcOut.append(srcLines[i - 1]);
-                if (i < srcLines.length) srcOut.append(nl);
+        if (!collabField.isEmpty()) {
+            if (updateCallers) {
+                moving.setName(targetMethodName);
             }
+            BlockStmt delegBody = new BlockStmt();
+            delegBody.addStatement(StaticJavaParser.parseStatement(
+                    retPrefix + receiverPrefix + targetMethodName + "(" + argPass + ");"));
+            moving.setBody(delegBody);
+        } else {
+            moving.remove();
         }
-        String srcAfter = srcOut.toString();
+        String srcAfter = printAstPreserving(srcCu);
 
         var changes = new ArrayList<JavaRepairRecipes.FileChange>();
         changes.add(new JavaRepairRecipes.FileChange(req.sourcePath(), srcText, srcAfter, false));
@@ -546,7 +513,8 @@ public final class OpenRewriteCompoundRecipes {
                 if (p.equals(req.sourcePath()) || p.equals(req.targetPath()) || !p.endsWith(".java")) continue;
                 String orig = e.getValue();
                 String replaced = rewriteCallSitesWithOpenRewriteLst(
-                        orig, req.sourceMethodName(), targetMethodName, expectedArity, allowedReceiverTypes);
+                        orig, stripMethodSignature(req.sourceMethodName()), targetMethodName,
+                        expectedArity, allowedReceiverTypes);
                 if (!replaced.equals(orig)) {
                     changes.add(new JavaRepairRecipes.FileChange(p, orig, replaced, false));
                 }
@@ -569,12 +537,16 @@ public final class OpenRewriteCompoundRecipes {
         if (srcCuOpt.isEmpty() || tgtCuOpt.isEmpty()) return fail(req.recipe(), "PARSE_FAILED");
         CompilationUnit srcCu = srcCuOpt.get();
         CompilationUnit tgtCu = tgtCuOpt.get();
+        LexicalPreservingPrinter.setup(srcCu);
+        LexicalPreservingPrinter.setup(tgtCu);
 
-        MethodDeclaration origin = findMethod(srcCu, req.sourceMethodName());
+        MethodLookup originLookup = resolveMethodUnique(srcCu, req.sourceMethodName(), "ORIGIN_OR_TARGET_NOT_FOUND");
         ClassOrInterfaceDeclaration tgtClass = tgtCu.findFirst(ClassOrInterfaceDeclaration.class).orElse(null);
-        if (origin == null || origin.getBody().isEmpty() || tgtClass == null) {
-            return fail(req.recipe(), "ORIGIN_OR_TARGET_NOT_FOUND");
+        if (originLookup.method() == null || originLookup.method().getBody().isEmpty() || tgtClass == null) {
+            return fail(req.recipe(), originLookup.method() == null && originLookup.error().startsWith("AMBIGUOUS_")
+                    ? originLookup.error() : "ORIGIN_OR_TARGET_NOT_FOUND");
         }
+        MethodDeclaration origin = originLookup.method();
         String collabField = resolveCollaboratorFieldName(srcCu, tgtClass.getNameAsString(), req.collaboratorFieldName());
         if (collabField.isEmpty()) {
             return fail(req.recipe(), "COLLABORATOR_FIELD_NOT_FOUND:" + tgtClass.getNameAsString());
@@ -620,17 +592,17 @@ public final class OpenRewriteCompoundRecipes {
         }
 
         String movedName = req.newMethodName().isEmpty() ? req.sourceMethodName() + "Helper" : req.newMethodName();
-        String nl = srcText.contains("\r\n") ? "\r\n" : "\n";
         boolean endsWithReturn = selected.getLast() instanceof ReturnStmt;
         String returnType;
         String callStmt;
-        String extraReturn = "";
+        String escapedVarName = null;
         if (endsWithReturn) {
             returnType = origin.getTypeAsString();
             callStmt = ("void".equals(returnType) ? "" : "return ") + collabField + "." + movedName
                     + "(" + String.join(", ", callArgs) + ");";
         } else if (escapedVars.size() == 1) {
             String esc = escapedVars.iterator().next();
+            escapedVarName = esc;
             boolean isReassignedOuter = reassignedEscapes.contains(esc);
             returnType = isReassignedOuter
                     ? declaredBefore.getOrDefault(esc, "Object")
@@ -640,43 +612,26 @@ public final class OpenRewriteCompoundRecipes {
             }
             callStmt = (isReassignedOuter ? (esc + " = ") : (returnType + " " + esc + " = "))
                     + collabField + "." + movedName + "(" + String.join(", ", callArgs) + ");";
-            extraReturn = "        return " + esc + ";" + nl;
         } else {
             returnType = "void";
             callStmt = collabField + "." + movedName + "(" + String.join(", ", callArgs) + ");";
         }
 
-        String[] srcLines = srcText.split("\\R", -1);
-        int firstLine = selected.getFirst().getBegin().map(p -> p.line).orElse(req.startLine());
-        int lastLine = selected.getLast().getEnd().map(p -> p.line).orElse(req.endLine());
-        String indent = leadingWhitespace(srcLines[firstLine - 1]);
+        MethodDeclaration newMethod = buildExtractedMethodAst(
+                movedName,
+                List.of(Modifier.Keyword.PUBLIC),
+                returnType,
+                paramDecls,
+                origin.getThrownExceptions(),
+                selected,
+                escapedVarName,
+                collabField);
 
-        // Re-scope collaborator calls inside the extracted block to `this` inside target class
-        var extractedBody = new StringBuilder();
-        for (int i = firstLine; i <= lastLine; i++) {
-            String line = srcLines[i - 1]
-                    .replace("this." + collabField + ".", "this.")
-                    .replace(collabField + ".", "this.");
-            extractedBody.append(line).append(nl);
-        }
-        String newMethod = "    public " + returnType + " " + movedName + "(" + String.join(", ", paramDecls) + ") {" + nl
-                + extractedBody
-                + extraReturn
-                + "    }";
+        replaceStatementsInBlock(origin.getBody().get(), selected, StaticJavaParser.parseStatement(callStmt));
+        tgtClass.addMember(newMethod);
 
-        var srcOut = new StringBuilder();
-        for (int i = 1; i <= srcLines.length; i++) {
-            if (i == firstLine) {
-                srcOut.append(indent).append(callStmt).append(nl);
-            } else if (i > firstLine && i <= lastLine) {
-                continue;
-            } else {
-                srcOut.append(srcLines[i - 1]);
-                if (i < srcLines.length) srcOut.append(nl);
-            }
-        }
-        String srcAfter = srcOut.toString();
-        String tgtAfter = insertMemberBeforeClassClose(tgtText, newMethod, nl);
+        String srcAfter = printAstPreserving(srcCu);
+        String tgtAfter = printAstPreserving(tgtCu);
 
         return new CompoundOutcome(true, req.recipe(),
                 List.of(
@@ -744,20 +699,33 @@ public final class OpenRewriteCompoundRecipes {
         }
         newCls.append("}").append(nl);
 
-        // Update original God Class: replace moved fields with delegate field and delegate moved methods
-        CompilationUnit afterCu = cu.clone();
-        ClassOrInterfaceDeclaration afterOwner = afterCu.findFirst(ClassOrInterfaceDeclaration.class).orElseThrow();
-        for (FieldDeclaration fd : new ArrayList<>(afterOwner.getFields())) {
+        // Update original God Class using LexicalPreservingPrinter and wire constructor DI when Spring/ctor-injected
+        LexicalPreservingPrinter.setup(cu);
+        boolean springOrCtorInjected = hasSpringOrCtorInjection(owner, req.clusterFields());
+        for (FieldDeclaration fd : new ArrayList<>(owner.getFields())) {
             if (fd.getVariables().stream().anyMatch(v -> req.clusterFields().contains(v.getNameAsString()))) {
                 fd.remove();
             }
         }
-        afterOwner.addFieldWithInitializer(newClassName, delegateField,
-                new ObjectCreationExpr(null, new com.github.javaparser.ast.type.ClassOrInterfaceType(null, newClassName),
-                        new com.github.javaparser.ast.NodeList<>()),
-                Modifier.Keyword.PRIVATE, Modifier.Keyword.FINAL);
+        if (springOrCtorInjected) {
+            owner.addField(newClassName, delegateField, Modifier.Keyword.PRIVATE, Modifier.Keyword.FINAL);
+            ConstructorDeclaration ctor = owner.getConstructors().stream().findFirst().orElse(null);
+            if (ctor == null) {
+                ctor = owner.addConstructor(Modifier.Keyword.PUBLIC);
+            }
+            boolean hasParam = ctor.getParameters().stream().anyMatch(p -> p.getNameAsString().equals(delegateField));
+            if (!hasParam) {
+                ctor.addParameter(newClassName, delegateField);
+                ctor.getBody().addStatement("this." + delegateField + " = " + delegateField + ";");
+            }
+        } else {
+            owner.addFieldWithInitializer(newClassName, delegateField,
+                    new ObjectCreationExpr(null, new com.github.javaparser.ast.type.ClassOrInterfaceType(null, newClassName),
+                            new com.github.javaparser.ast.NodeList<>()),
+                    Modifier.Keyword.PRIVATE, Modifier.Keyword.FINAL);
+        }
 
-        for (MethodDeclaration md : afterOwner.getMethods()) {
+        for (MethodDeclaration md : owner.getMethods()) {
             if (req.clusterMethods().contains(md.getNameAsString())) {
                 String args = String.join(", ", md.getParameters().stream().map(Parameter::getNameAsString).toList());
                 String ret = "void".equals(md.getTypeAsString()) ? "" : "return ";
@@ -769,7 +737,7 @@ public final class OpenRewriteCompoundRecipes {
 
         return new CompoundOutcome(true, req.recipe(),
                 List.of(
-                        new JavaRepairRecipes.FileChange(req.sourcePath(), srcText, afterCu.toString(), false),
+                        new JavaRepairRecipes.FileChange(req.sourcePath(), srcText, printAstPreserving(cu), false),
                         new JavaRepairRecipes.FileChange(newClassPath, "", newCls.toString(), true)),
                 true, "EXTRACTED_CLASS:" + newClassName);
     }
@@ -828,21 +796,17 @@ public final class OpenRewriteCompoundRecipes {
         // replaces type references to targetSimple with ifaceName without corrupting comments, strings, or `new Target()`!
         String callerAfter = rewriteSccCallerWithOpenRewriteLst(callerText, targetFqn, targetSimple, ifaceName);
 
-        // Update target class: import callerPkg.ifaceName (if cross-package) and add `implements ifaceName`
-        // strictly on the actual class declaration (never corrupting Javadoc mentioning `class Target`)
+        // Update target class via JavaParser AST + OpenRewrite LST: import callerPkg.ifaceName (if cross-package)
+        // and add `implements ifaceName` strictly on the actual class declaration
         String targetAfter = targetText;
-        if (!callerPkg.isEmpty() && !callerPkg.equals(targetPkg) && !targetAfter.contains("import " + ifaceFqn + ";")) {
-            int pkgEndLine = targetCu.getPackageDeclaration().flatMap(Node::getEnd).map(p -> p.line).orElse(1);
-            String[] tLines = targetAfter.split("\\R", -1);
-            var tb = new StringBuilder();
-            for (int i = 1; i <= tLines.length; i++) {
-                tb.append(tLines[i - 1]);
-                if (i < tLines.length) tb.append(nl);
-                if (i == pkgEndLine) {
-                    tb.append(nl).append("import ").append(ifaceFqn).append(";").append(nl);
-                }
+        if (!callerPkg.isEmpty() && !callerPkg.equals(targetPkg)) {
+            boolean alreadyImported = targetCu.getImports().stream()
+                    .anyMatch(imp -> ifaceFqn.equals(imp.getNameAsString()));
+            if (!alreadyImported) {
+                LexicalPreservingPrinter.setup(targetCu);
+                targetCu.addImport(ifaceFqn);
+                targetAfter = printAstPreserving(targetCu);
             }
-            targetAfter = tb.toString();
         }
         targetAfter = addImplementsToClassWithOpenRewriteLst(targetAfter, targetSimple, ifaceName);
 
@@ -879,22 +843,138 @@ public final class OpenRewriteCompoundRecipes {
         return new CompoundOutcome(false, recipe, List.of(), false, reason);
     }
 
+    private record MethodLookup(MethodDeclaration method, String error) {}
+
+    private static MethodLookup resolveMethodUnique(
+            CompilationUnit cu, String methodName, String notFoundReason) {
+        if (methodName == null || methodName.isBlank()) {
+            return new MethodLookup(null, notFoundReason);
+        }
+        String target = methodName.strip();
+        boolean signatureLookup = target.contains("(");
+        var matches = new ArrayList<MethodDeclaration>();
+        for (MethodDeclaration md : cu.findAll(MethodDeclaration.class)) {
+            if (signatureLookup) {
+                if (md.getSignature().asString().equals(target)) {
+                    matches.add(md);
+                }
+            } else if (md.getNameAsString().equals(target)) {
+                matches.add(md);
+            }
+        }
+        if (matches.isEmpty()) {
+            return new MethodLookup(null, notFoundReason);
+        }
+        if (matches.size() > 1) {
+            return new MethodLookup(null, "AMBIGUOUS_OVERLOADED_METHOD:" + target);
+        }
+        return new MethodLookup(matches.getFirst(), "");
+    }
+
+    private static MethodDeclaration buildExtractedMethodAst(
+            String methodName,
+            List<Modifier.Keyword> modifiers,
+            String returnType,
+            List<String> paramDecls,
+            com.github.javaparser.ast.NodeList<ReferenceType> thrownExceptions,
+            List<Statement> selected,
+            String escapedVarName,
+            String collabFieldToUnscope) {
+        var md = new MethodDeclaration();
+        for (Modifier.Keyword kw : modifiers) {
+            md.addModifier(kw);
+        }
+        md.setType(StaticJavaParser.parseType(returnType));
+        md.setName(methodName);
+        for (String p : paramDecls) {
+            md.addParameter(StaticJavaParser.parseParameter(p));
+        }
+        if (thrownExceptions != null) {
+            for (ReferenceType ex : thrownExceptions) {
+                md.addThrownException(ex.clone());
+            }
+        }
+        BlockStmt body = new BlockStmt();
+        for (Statement s : selected) {
+            Statement copy = s.clone();
+            if (collabFieldToUnscope != null && !collabFieldToUnscope.isEmpty()) {
+                rewriteCollaboratorRefsInNode(copy, collabFieldToUnscope);
+            }
+            body.addStatement(copy);
+        }
+        if (escapedVarName != null && !escapedVarName.isEmpty()) {
+            body.addStatement(new ReturnStmt(new NameExpr(escapedVarName)));
+        }
+        md.setBody(body);
+        return md;
+    }
+
+    private static void replaceStatementsInBlock(
+            BlockStmt block, List<Statement> selected, Statement replacement) {
+        var stmts = block.getStatements();
+        int firstIdx = stmts.indexOf(selected.getFirst());
+        if (firstIdx < 0) return;
+        stmts.set(firstIdx, replacement);
+        for (int i = selected.size() - 1; i >= 1; i--) {
+            stmts.remove(selected.get(i));
+        }
+    }
+
+    private static void rewriteCollaboratorRefsInNode(Node root, String collabField) {
+        for (MethodCallExpr mc : root.findAll(MethodCallExpr.class)) {
+            if (mc.getScope().isPresent() && matchesCollaboratorScope(mc.getScope().get(), collabField)) {
+                mc.removeScope();
+            }
+        }
+        for (FieldAccessExpr fa : root.findAll(FieldAccessExpr.class)) {
+            if (matchesCollaboratorScope(fa.getScope(), collabField)) {
+                fa.setScope(new ThisExpr());
+            }
+        }
+    }
+
+    private static boolean hasSpringOrCtorInjection(ClassOrInterfaceDeclaration owner, Set<String> clusterFields) {
+        for (var ann : owner.getAnnotations()) {
+            String n = ann.getNameAsString();
+            if (n.endsWith("Service") || n.endsWith("Component") || n.endsWith("Repository")
+                    || n.endsWith("Controller") || n.endsWith("RestController") || n.endsWith("Named")) {
+                return true;
+            }
+        }
+        for (FieldDeclaration fd : owner.getFields()) {
+            boolean inCluster = fd.getVariables().stream().anyMatch(v -> clusterFields.contains(v.getNameAsString()));
+            if (inCluster) {
+                for (var ann : fd.getAnnotations()) {
+                    if (ann.getNameAsString().endsWith("Autowired") || ann.getNameAsString().endsWith("Inject")) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for (ConstructorDeclaration cd : owner.getConstructors()) {
+            for (Parameter p : cd.getParameters()) {
+                if (clusterFields.contains(p.getNameAsString())) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String printAstPreserving(CompilationUnit cu) {
+        try {
+            return LexicalPreservingPrinter.print(cu);
+        } catch (RuntimeException ex) {
+            return cu.toString();
+        }
+    }
+
     private static Optional<CompilationUnit> parse(String src) {
         ParserConfiguration cfg = new ParserConfiguration()
                 .setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21)
                 .setAttributeComments(true);
         var res = new JavaParser(cfg).parse(src);
         return res.isSuccessful() ? res.getResult() : Optional.empty();
-    }
-
-    private static MethodDeclaration findMethod(CompilationUnit cu, String methodName) {
-        if (methodName == null || methodName.isBlank()) return null;
-        for (MethodDeclaration md : cu.findAll(MethodDeclaration.class)) {
-            if (md.getNameAsString().equals(methodName) || md.getSignature().asString().equals(methodName)) {
-                return md;
-            }
-        }
-        return null;
     }
 
     private static List<Statement> collectSelectedStatements(BlockStmt body, int startLine, int endLine) {
@@ -1236,18 +1316,6 @@ public final class OpenRewriteCompoundRecipes {
             return fa.getNameAsString().equals(fieldName);
         }
         return false;
-    }
-
-    private static String insertMemberBeforeClassClose(String classSource, String memberCode, String nl) {
-        int lastBrace = classSource.lastIndexOf('}');
-        if (lastBrace < 0) return classSource + nl + memberCode + nl;
-        return classSource.substring(0, lastBrace) + nl + memberCode + nl + classSource.substring(lastBrace);
-    }
-
-    private static String leadingWhitespace(String line) {
-        int i = 0;
-        while (i < line.length() && (line.charAt(i) == ' ' || line.charAt(i) == '\t')) i++;
-        return line.substring(0, i);
     }
 
     private static String siblingPath(String path, String fileName) {

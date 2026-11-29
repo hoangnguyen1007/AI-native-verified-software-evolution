@@ -124,17 +124,25 @@ public final class SourceToSpringPlan {
         }
 
         /**
-         * Optional passive XML and bytecode starter inputs wired end-to-end into {@link SourceToSpringPlan}.
+         * Optional passive XML, bytecode starter, and config-data inputs wired end-to-end into {@link SourceToSpringPlan}.
          */
         public record SupplementalInputs(
                         SpringXmlBeanExtractor.Result xmlBeans,
-                        Optional<BytecodeAutoConfigScanner.ScanResult> bytecodeScan) {
+                        Optional<BytecodeAutoConfigScanner.ScanResult> bytecodeScan,
+                        Optional<ConfigDataIngestion.Result> configData) {
                 private static final SupplementalInputs EMPTY = new SupplementalInputs(
-                                SpringXmlBeanExtractor.Result.empty(), Optional.empty());
+                                SpringXmlBeanExtractor.Result.empty(), Optional.empty(), Optional.empty());
+
+                public SupplementalInputs(
+                                SpringXmlBeanExtractor.Result xmlBeans,
+                                Optional<BytecodeAutoConfigScanner.ScanResult> bytecodeScan) {
+                        this(xmlBeans, bytecodeScan, Optional.empty());
+                }
 
                 public SupplementalInputs {
                         xmlBeans = xmlBeans == null ? SpringXmlBeanExtractor.Result.empty() : xmlBeans;
                         bytecodeScan = bytecodeScan == null ? Optional.empty() : bytecodeScan;
+                        configData = configData == null ? Optional.empty() : configData;
                 }
 
                 public static SupplementalInputs empty() {
@@ -142,17 +150,28 @@ public final class SourceToSpringPlan {
                 }
 
                 public static SupplementalInputs ofXml(SpringXmlBeanExtractor.Result xmlBeans) {
-                        return new SupplementalInputs(xmlBeans, Optional.empty());
+                        return new SupplementalInputs(xmlBeans, Optional.empty(), Optional.empty());
                 }
 
                 public static SupplementalInputs ofBytecode(BytecodeAutoConfigScanner.ScanResult scan) {
-                        return new SupplementalInputs(SpringXmlBeanExtractor.Result.empty(), Optional.ofNullable(scan));
+                        return new SupplementalInputs(SpringXmlBeanExtractor.Result.empty(), Optional.ofNullable(scan), Optional.empty());
+                }
+
+                public static SupplementalInputs ofConfig(ConfigDataIngestion.Result configData) {
+                        return new SupplementalInputs(SpringXmlBeanExtractor.Result.empty(), Optional.empty(), Optional.ofNullable(configData));
                 }
 
                 public static SupplementalInputs of(
                                 SpringXmlBeanExtractor.Result xmlBeans,
                                 BytecodeAutoConfigScanner.ScanResult scan) {
-                        return new SupplementalInputs(xmlBeans, Optional.ofNullable(scan));
+                        return new SupplementalInputs(xmlBeans, Optional.ofNullable(scan), Optional.empty());
+                }
+
+                public static SupplementalInputs of(
+                                SpringXmlBeanExtractor.Result xmlBeans,
+                                BytecodeAutoConfigScanner.ScanResult scan,
+                                ConfigDataIngestion.Result configData) {
+                        return new SupplementalInputs(xmlBeans, Optional.ofNullable(scan), Optional.ofNullable(configData));
                 }
         }
 
@@ -1018,7 +1037,8 @@ public final class SourceToSpringPlan {
                 var aopMetadata = SpringAopMetadataExtractor.extract(source, bytecodeScan);
                 gaps.addAll(aopMetadata.gaps());
 
-                var proxyTraps = SpringProxyTrapDetector.detect(source, aopMetadata, xmlBeanClasses);
+                var proxyTraps = SpringProxyTrapDetector.detect(
+                                source, aopMetadata, xmlBeanClasses, supplemental.configData().orElse(null));
 
                 return new Result(input, inventory, lowering, binding, List.copyOf(gaps),
                                 List.copyOf(methodSelections.values()),

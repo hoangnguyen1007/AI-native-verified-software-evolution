@@ -39,6 +39,23 @@ public final class SlicedDdnnfCompiler {
     public static final int MAX_DDNNF_NODES = 100_000;
     public static final int DEFAULT_MAX_SLICE_VARS = 64;
     public static final String GAP_DDNNF_COUNT_BOUNDED = "DDNNF_COUNT_BOUNDED";
+    public static final String GAP_DDNNF_PROJECTION_UNORDERED = "DDNNF_PROJECTION_UNORDERED";
+
+    /**
+     * Exception raised when projected {@code #∃Y. Φ(E, Y)} evaluation is requested on a d-DNNF
+     * that violates the {@code E}-before-{@code Y} decision ordering and cannot be recompiled.
+     */
+    public static final class UnorderedProjectionException extends IllegalStateException {
+        private final String reasonCode = GAP_DDNNF_PROJECTION_UNORDERED;
+
+        public UnorderedProjectionException(String message) {
+            super(message);
+        }
+
+        public String reasonCode() {
+            return reasonCode;
+        }
+    }
 
     private static final int EXPOSURE_RATIO_SCALE = 12;
 
@@ -70,10 +87,10 @@ public final class SlicedDdnnfCompiler {
     public static final class PBComponentKey {
         private final int[] sortedUnassignedVars;
         private final int[] constraintIds;
-        private final int[] remainingRhs;
+        private final long[] remainingRhs;
         private final int hash;
 
-        PBComponentKey(int[] sortedUnassignedVars, int[] constraintIds, int[] remainingRhs) {
+        PBComponentKey(int[] sortedUnassignedVars, int[] constraintIds, long[] remainingRhs) {
             this.sortedUnassignedVars = sortedUnassignedVars;
             this.constraintIds = constraintIds;
             this.remainingRhs = remainingRhs;
@@ -91,7 +108,7 @@ public final class SlicedDdnnfCompiler {
             return Arrays.copyOf(constraintIds, constraintIds.length);
         }
 
-        public int[] remainingRhs() {
+        public long[] remainingRhs() {
             return Arrays.copyOf(remainingRhs, remainingRhs.length);
         }
 
@@ -190,6 +207,10 @@ public final class SlicedDdnnfCompiler {
                 return false;
             }
             return projectedDecisionVars == null || projectedDecisionVars[varId];
+        }
+
+        public boolean hasExplicitProjection() {
+            return projectedDecisionVars != null;
         }
 
         public Set<String> projectedVariableNames() {
@@ -440,6 +461,8 @@ public final class SlicedDdnnfCompiler {
         private final int[] nodeDataC;     // OR: lowChild
         private final int[][] nodeChildren; // AND: children; FREE_VARS: vars
         private final boolean[] defaultProjectedMask;
+        private final SliceProblem sourceProblem;
+        private final Limits compileLimits;
         private final BigInteger[] modelCounts;
 
         CompiledDdnnf(
@@ -454,7 +477,7 @@ public final class SlicedDdnnfCompiler {
                 int[] nodeDataC,
                 int[][] nodeChildren) {
             this(numVars, variableIds, variableNames, rootNodeId, nodeCount,
-                    nodeKind, nodeDataA, nodeDataB, nodeDataC, nodeChildren, null);
+                    nodeKind, nodeDataA, nodeDataB, nodeDataC, nodeChildren, null, null, null);
         }
 
         CompiledDdnnf(
@@ -469,6 +492,24 @@ public final class SlicedDdnnfCompiler {
                 int[] nodeDataC,
                 int[][] nodeChildren,
                 boolean[] defaultProjectedMask) {
+            this(numVars, variableIds, variableNames, rootNodeId, nodeCount,
+                    nodeKind, nodeDataA, nodeDataB, nodeDataC, nodeChildren, defaultProjectedMask, null, null);
+        }
+
+        CompiledDdnnf(
+                int numVars,
+                Map<String, Integer> variableIds,
+                String[] variableNames,
+                int rootNodeId,
+                int nodeCount,
+                byte[] nodeKind,
+                int[] nodeDataA,
+                int[] nodeDataB,
+                int[] nodeDataC,
+                int[][] nodeChildren,
+                boolean[] defaultProjectedMask,
+                SliceProblem sourceProblem,
+                Limits compileLimits) {
             this.numVars = numVars;
             this.variableIds = Collections.unmodifiableMap(new TreeMap<>(variableIds));
             this.variableNames = Arrays.copyOf(variableNames, numVars + 1);
@@ -481,6 +522,8 @@ public final class SlicedDdnnfCompiler {
             this.nodeChildren = Arrays.copyOf(nodeChildren, nodeCount);
             this.defaultProjectedMask = defaultProjectedMask == null
                     ? null : Arrays.copyOf(defaultProjectedMask, numVars + 1);
+            this.sourceProblem = sourceProblem;
+            this.compileLimits = compileLimits;
             this.modelCounts = computeCounts(null);
         }
 
@@ -528,12 +571,130 @@ public final class SlicedDdnnfCompiler {
         }
 
         /**
+         * Verifies in {@code O(|G|)} bottom-up DAG order that no unprojected {@code KIND_OR} node
+         * ({@code Y}) sits above any projected variable ({@code E}) for the supplied exogenous set.
+         */
+        public boolean isOrderedForProjection(Set<String> exogenousVarNames) {
+            Objects.requireNonNull(exogenousVarNames, "exogenousVarNames");
+            return isOrderedForProjection(buildProjectedMask(exogenousVarNames));
+        }
+
+        /**
+         * Asserts that this compiled d-DNNF satisfies {@code E}-before-{@code Y} projection
+         * ordering for {@code exogenousVarNames}, throwing {@link UnorderedProjectionException}
+         * ({@link #GAP_DDNNF_PROJECTION_UNORDERED}) if violated.
+         */
+        public void assertOrderedProjection(Set<String> exogenousVarNames) {
+            Objects.requireNonNull(exogenousVarNames, "exogenousVarNames");
+            if (!isOrderedForProjection(exogenousVarNames)) {
+                throw new UnorderedProjectionException(
+                        "Compiled d-DNNF violates E-before-Y decision ordering for exogenous variables "
+                                + exogenousVarNames);
+            }
+        }
+
+        private boolean isOrderedForProjection(boolean[] projectedMask) {
+            boolean[] containsProjected = new boolean[nodeCount];
+            for (int id = 0; id < nodeCount; id++) {
+                switch (nodeKind[id]) {
+                    case KIND_FALSE, KIND_TRUE -> containsProjected[id] = false;
+                    case KIND_LITERAL -> {
+                        int v = Math.abs(nodeDataA[id]);
+                        containsProjected[id] = v >= 1 && v <= numVars && projectedMask[v];
+                    }
+                    case KIND_FREE_VARS -> {
+                        boolean hasProj = false;
+                        for (int v : nodeChildren[id]) {
+                            if (v >= 1 && v <= numVars && projectedMask[v]) {
+                                hasProj = true;
+                                break;
+                            }
+                        }
+                        containsProjected[id] = hasProj;
+                    }
+                    case KIND_AND -> {
+                        boolean hasProj = false;
+                        for (int child : nodeChildren[id]) {
+                            if (containsProjected[child]) {
+                                hasProj = true;
+                                break;
+                            }
+                        }
+                        containsProjected[id] = hasProj;
+                    }
+                    case KIND_OR -> {
+                        int var = nodeDataA[id];
+                        int high = nodeDataB[id];
+                        int low = nodeDataC[id];
+                        if (!projectedMask[var] && (containsProjected[high] || containsProjected[low])) {
+                            return false;
+                        }
+                        containsProjected[id] = projectedMask[var]
+                                || containsProjected[high]
+                                || containsProjected[low];
+                    }
+                    default -> throw new IllegalStateException("Unknown d-DNNF node kind: " + nodeKind[id]);
+                }
+            }
+            return true;
+        }
+
+        private CompiledDdnnf resolveOrderedForProjection(
+                Set<String> exogenousVarNames,
+                boolean[] projectedMask) {
+            if (isOrderedForProjection(projectedMask)) {
+                return this;
+            }
+            if (sourceProblem != null) {
+                Set<String> exoNames = exogenousVarNames;
+                if (exoNames == null) {
+                    var names = new TreeSet<String>();
+                    for (int v = 1; v <= numVars; v++) {
+                        if (projectedMask[v] && variableNames[v] != null) {
+                            names.add(variableNames[v]);
+                        }
+                    }
+                    exoNames = names;
+                }
+                Limits limits = compileLimits != null ? compileLimits : Limits.defaults();
+                CompileResult recompiled = SlicedDdnnfCompiler.compile(
+                        sourceProblem.withExogenousVariables(exoNames), limits);
+                if (recompiled.ddnnf().isPresent()) {
+                    CompiledDdnnf candidate = recompiled.ddnnf().orElseThrow();
+                    boolean[] candMask = candidate.buildProjectedMask(exoNames);
+                    if (candidate.isOrderedForProjection(candMask)) {
+                        return candidate;
+                    }
+                }
+            }
+            throw new UnorderedProjectionException(
+                    "Compiled d-DNNF violates E-before-Y decision ordering (" + GAP_DDNNF_PROJECTION_UNORDERED + ")");
+        }
+
+        private boolean hasStrictDefaultProjection() {
+            if (sourceProblem != null && sourceProblem.hasExplicitProjection()) {
+                return true;
+            }
+            if (defaultProjectedMask == null) {
+                return false;
+            }
+            for (int v = 1; v <= numVars; v++) {
+                if (variableNames[v] != null && !defaultProjectedMask[v]) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
          * Linear-time {@code O(|G|)} projected model count {@code #∃Y. Φ(E, Y)} over the slice's
          * compiled exogenous projection mask (falling back to all named variables when unconstrained).
          */
         public BigInteger countProjectedModels() {
             boolean[] mask = buildProjectedMask(null);
-            return computeProjectedCounts(null, mask)[rootNodeId];
+            CompiledDdnnf ordered = resolveOrderedForProjection(null, mask);
+            boolean[] orderedMask = ordered == this ? mask : ordered.buildProjectedMask(null);
+            return ordered.computeProjectedCounts(null, orderedMask)[ordered.rootNodeId];
         }
 
         /**
@@ -543,7 +704,9 @@ public final class SlicedDdnnfCompiler {
         public BigInteger countProjectedModels(Set<String> exogenousVarNames) {
             Objects.requireNonNull(exogenousVarNames, "exogenousVarNames");
             boolean[] mask = buildProjectedMask(exogenousVarNames);
-            return computeProjectedCounts(null, mask)[rootNodeId];
+            CompiledDdnnf ordered = resolveOrderedForProjection(exogenousVarNames, mask);
+            boolean[] orderedMask = ordered == this ? mask : ordered.buildProjectedMask(exogenousVarNames);
+            return ordered.computeProjectedCounts(null, orderedMask)[ordered.rootNodeId];
         }
 
         /**
@@ -553,14 +716,16 @@ public final class SlicedDdnnfCompiler {
         public BigInteger countProjectedModelsUnder(Set<String> exogenousVarNames, int... assumptionLits) {
             Objects.requireNonNull(exogenousVarNames, "exogenousVarNames");
             boolean[] mask = buildProjectedMask(exogenousVarNames);
+            CompiledDdnnf ordered = resolveOrderedForProjection(exogenousVarNames, mask);
+            boolean[] orderedMask = ordered == this ? mask : ordered.buildProjectedMask(exogenousVarNames);
             if (assumptionLits == null || assumptionLits.length == 0) {
-                return computeProjectedCounts(null, mask)[rootNodeId];
+                return ordered.computeProjectedCounts(null, orderedMask)[ordered.rootNodeId];
             }
-            byte[] assumed = parseAssumptions(assumptionLits);
+            byte[] assumed = ordered.parseAssumptions(assumptionLits);
             if (assumed == null) {
                 return BigInteger.ZERO;
             }
-            return computeProjectedCounts(assumed, mask)[rootNodeId];
+            return ordered.computeProjectedCounts(assumed, orderedMask)[ordered.rootNodeId];
         }
 
         /**
@@ -569,11 +734,17 @@ public final class SlicedDdnnfCompiler {
          */
         public Optional<BigDecimal> projectedExposureRatio(Set<String> exogenousVarNames, int phiLit) {
             Objects.requireNonNull(exogenousVarNames, "exogenousVarNames");
-            BigInteger total = countProjectedModels(exogenousVarNames);
+            boolean[] mask = buildProjectedMask(exogenousVarNames);
+            CompiledDdnnf ordered = resolveOrderedForProjection(exogenousVarNames, mask);
+            boolean[] orderedMask = ordered == this ? mask : ordered.buildProjectedMask(exogenousVarNames);
+            BigInteger total = ordered.computeProjectedCounts(null, orderedMask)[ordered.rootNodeId];
             if (total.signum() == 0) {
                 return Optional.empty();
             }
-            BigInteger yes = countProjectedModelsUnder(exogenousVarNames, phiLit);
+            byte[] assumed = ordered.parseAssumptions(new int[] { phiLit });
+            BigInteger yes = assumed == null
+                    ? BigInteger.ZERO
+                    : ordered.computeProjectedCounts(assumed, orderedMask)[ordered.rootNodeId];
             return Optional.of(computeExposureRatio(yes, total));
         }
 
@@ -687,8 +858,51 @@ public final class SlicedDdnnfCompiler {
 
         /**
          * Seeded deterministic uniform random sampler conditioned on {@code assumptionLits}.
+         * When compiled with explicit exogenous projection, samples {@code E}-worlds uniformly
+         * according to projected counts {@code #∃Y. Φ(E, Y)} without endogenous inflation.
          */
         public List<Map<String, Boolean>> sampleUniformUnder(int count, long seed, int... assumptionLits) {
+            if (hasStrictDefaultProjection()) {
+                boolean[] mask = buildProjectedMask(null);
+                CompiledDdnnf ordered = resolveOrderedForProjection(null, mask);
+                boolean[] orderedMask = ordered == this ? mask : ordered.buildProjectedMask(null);
+                return ordered.sampleWithProjectionMask(orderedMask, count, seed, assumptionLits);
+            }
+            return sampleWithProjectionMask(null, count, seed, assumptionLits);
+        }
+
+        /**
+         * Seeded deterministic uniform random sampler projected over {@code exogenousVarNames}
+         * so each valid exogenous configuration has equal probability regardless of endogenous
+         * completion multiplicity.
+         */
+        public List<Map<String, Boolean>> sampleProjectedUniform(
+                Set<String> exogenousVarNames,
+                int count,
+                long seed) {
+            return sampleProjectedUniformUnder(exogenousVarNames, count, seed);
+        }
+
+        /**
+         * Seeded deterministic projected uniform random sampler conditioned on {@code assumptionLits}.
+         */
+        public List<Map<String, Boolean>> sampleProjectedUniformUnder(
+                Set<String> exogenousVarNames,
+                int count,
+                long seed,
+                int... assumptionLits) {
+            Objects.requireNonNull(exogenousVarNames, "exogenousVarNames");
+            boolean[] mask = buildProjectedMask(exogenousVarNames);
+            CompiledDdnnf ordered = resolveOrderedForProjection(exogenousVarNames, mask);
+            boolean[] orderedMask = ordered == this ? mask : ordered.buildProjectedMask(exogenousVarNames);
+            return ordered.sampleWithProjectionMask(orderedMask, count, seed, assumptionLits);
+        }
+
+        private List<Map<String, Boolean>> sampleWithProjectionMask(
+                boolean[] projectedMask,
+                int count,
+                long seed,
+                int... assumptionLits) {
             if (count < 0) {
                 throw new IllegalArgumentException("Negative sample count: " + count);
             }
@@ -700,7 +914,9 @@ public final class SlicedDdnnfCompiler {
             if (assumptionLits != null && assumptionLits.length > 0 && assumed == null) {
                 return List.of();
             }
-            BigInteger[] activeCounts = assumed == null ? modelCounts : computeCounts(assumed);
+            BigInteger[] activeCounts = projectedMask != null
+                    ? computeProjectedCounts(assumed, projectedMask)
+                    : (assumed == null ? modelCounts : computeCounts(assumed));
             if (activeCounts[rootNodeId].signum() == 0) {
                 return List.of();
             }
@@ -753,6 +969,10 @@ public final class SlicedDdnnfCompiler {
                                     chooseHigh = false;
                                 } else if (cl.signum() == 0) {
                                     chooseHigh = true;
+                                } else if (projectedMask != null && !projectedMask[var]) {
+                                    // Eliminated endogenous Y: both branches represent satisfiable completions;
+                                    // do not bias E-world probability by Y multiplicity.
+                                    chooseHigh = rng.nextBoolean();
                                 } else {
                                     BigInteger r = nextBigIntegerBelow(ch.add(cl), rng);
                                     chooseHigh = r.compareTo(ch) < 0;
@@ -781,6 +1001,12 @@ public final class SlicedDdnnfCompiler {
          * literal {@code phiLit}. Returns {@link Optional#empty()} if {@code phiLit} is not {@code MAY}.
          */
         public Optional<SymmetricWitnessPair> sampleSymmetricMayWitnessPair(int phiLit, long seed) {
+            if (hasStrictDefaultProjection()) {
+                boolean[] mask = buildProjectedMask(null);
+                CompiledDdnnf ordered = resolveOrderedForProjection(null, mask);
+                boolean[] orderedMask = ordered == this ? mask : ordered.buildProjectedMask(null);
+                return ordered.sampleProjectedSymmetricPairInternal(orderedMask, phiLit, seed);
+            }
             BigInteger total = countModels();
             if (total.signum() == 0) {
                 return Optional.empty();
@@ -790,8 +1016,54 @@ public final class SlicedDdnnfCompiler {
             if (yesCount.signum() == 0 || noCount.signum() == 0) {
                 return Optional.empty();
             }
-            var pos = sampleUniformUnder(1, seed ^ 0x9E3779B97F4A7C15L, phiLit);
-            var neg = sampleUniformUnder(1, seed ^ 0xBF58476D1CE4E5B9L, -phiLit);
+            var pos = sampleWithProjectionMask(null, 1, seed ^ 0x9E3779B97F4A7C15L, phiLit);
+            var neg = sampleWithProjectionMask(null, 1, seed ^ 0xBF58476D1CE4E5B9L, -phiLit);
+            if (pos.isEmpty() || neg.isEmpty()) {
+                return Optional.empty();
+            }
+            return Optional.of(new SymmetricWitnessPair(
+                    pos.getFirst(),
+                    neg.getFirst(),
+                    yesCount,
+                    noCount,
+                    total,
+                    computeExposureRatio(yesCount, total)));
+        }
+
+        /**
+         * Samples a deterministic symmetric {@code (witness+, witness-)} pair for a {@code MAY}
+         * literal {@code phiLit} using projected counts {@code #∃Y. Φ(E, Y)} over {@code exogenousVarNames}.
+         */
+        public Optional<SymmetricWitnessPair> sampleProjectedSymmetricMayWitnessPair(
+                Set<String> exogenousVarNames,
+                int phiLit,
+                long seed) {
+            Objects.requireNonNull(exogenousVarNames, "exogenousVarNames");
+            boolean[] mask = buildProjectedMask(exogenousVarNames);
+            CompiledDdnnf ordered = resolveOrderedForProjection(exogenousVarNames, mask);
+            boolean[] orderedMask = ordered == this ? mask : ordered.buildProjectedMask(exogenousVarNames);
+            return ordered.sampleProjectedSymmetricPairInternal(orderedMask, phiLit, seed);
+        }
+
+        private Optional<SymmetricWitnessPair> sampleProjectedSymmetricPairInternal(
+                boolean[] orderedMask,
+                int phiLit,
+                long seed) {
+            BigInteger total = computeProjectedCounts(null, orderedMask)[rootNodeId];
+            if (total.signum() == 0) {
+                return Optional.empty();
+            }
+            byte[] yesAssumed = parseAssumptions(new int[] { phiLit });
+            byte[] noAssumed = parseAssumptions(new int[] { -phiLit });
+            BigInteger yesCount = yesAssumed == null
+                    ? BigInteger.ZERO : computeProjectedCounts(yesAssumed, orderedMask)[rootNodeId];
+            BigInteger noCount = noAssumed == null
+                    ? BigInteger.ZERO : computeProjectedCounts(noAssumed, orderedMask)[rootNodeId];
+            if (yesCount.signum() == 0 || noCount.signum() == 0) {
+                return Optional.empty();
+            }
+            var pos = sampleWithProjectionMask(orderedMask, 1, seed ^ 0x9E3779B97F4A7C15L, phiLit);
+            var neg = sampleWithProjectionMask(orderedMask, 1, seed ^ 0xBF58476D1CE4E5B9L, -phiLit);
             if (pos.isEmpty() || neg.isEmpty()) {
                 return Optional.empty();
             }
@@ -957,6 +1229,45 @@ public final class SlicedDdnnfCompiler {
                 List.of(note));
     }
 
+    /** Builds a typed {@link CapabilityGapRecord} for {@code DDNNF_PROJECTION_UNORDERED} fallback (I3). */
+    public static CapabilityGapRecord unorderedProjectionGap(
+            SnapshotIdentity snapshot,
+            ContentDigest inputIdentity,
+            String targetId,
+            String detail) {
+        Objects.requireNonNull(snapshot, "snapshot");
+        Objects.requireNonNull(inputIdentity, "inputIdentity");
+        String note = "Projected d-DNNF counting aborted fail-closed due to E-before-Y ordering violation"
+                + (detail == null || detail.isBlank() ? "." : ": " + detail);
+        var obs = ProviderObservationReference.create(
+                PROVIDER,
+                "spring.ddnnf.projection-unordered",
+                inputIdentity,
+                ContentDigest.sha256Utf8(GAP_DDNNF_PROJECTION_UNORDERED + ":" + (targetId == null ? "" : targetId)));
+        var subject = EvidenceSubject.observation(obs.identity());
+        var req = new EvidenceRequirement(
+                EvidenceRequirement.Kind.CONFIGURATION,
+                "spring.ddnnf.ddnnf-projection-unordered",
+                List.of(subject),
+                EvidenceRequirement.AuthorizationClass.PASSIVE,
+                List.of(note));
+        return CapabilityGapRecord.create(
+                UniversalSpringEvidence.CATALOG,
+                EvidenceContext.forSnapshot(snapshot),
+                PROVIDER,
+                "spring.sliced-ddnnf",
+                GAP_DDNNF_PROJECTION_UNORDERED,
+                subject,
+                List.of(),
+                List.of(obs),
+                List.of(req),
+                List.of(),
+                List.of(new AffectedOutput(AffectedOutput.Kind.ANALYSIS_COVERAGE, "spring.sliced-ddnnf")),
+                List.of(),
+                List.of(),
+                List.of(note));
+    }
+
     /** Compiles a closed COI slice into a smooth d-DNNF DAG using default limits ({@code 100_000} nodes). */
     public static CompileResult compile(SliceProblem problem) {
         return compile(problem, Limits.defaults());
@@ -966,7 +1277,13 @@ public final class SlicedDdnnfCompiler {
     public static CompileResult compile(SliceProblem problem, Limits limits) {
         Objects.requireNonNull(problem, "problem");
         Objects.requireNonNull(limits, "limits");
-        return new CompilerSession(problem, limits).run();
+        long t0 = System.nanoTime();
+        try {
+            return new CompilerSession(problem, limits).run();
+        } catch (ArithmeticException overflow) {
+            return new CompileResult(Optional.empty(), true, Optional.of(GAP_DDNNF_COUNT_BOUNDED),
+                    0, 0, System.nanoTime() - t0);
+        }
     }
 
     private static final class NodeLimitExceeded extends RuntimeException {}
@@ -980,14 +1297,16 @@ public final class SlicedDdnnfCompiler {
         private final int numCons;
         private final int[][] conLits;
         private final int[][] conWeights;
-        private final int[] remainingRhs;
-        private final int[] maxRemainingWeight;
+        private final long[] remainingRhs;
+        private final long[] maxRemainingWeight;
+        private final int[] headUnassigned;
         private final boolean topLevelUnsat;
 
-        // Var -> incident constraints adjacency (with literal & weight stored inline)
+        // Var -> incident constraints adjacency (with literal, weight, and position in conLits[c] stored inline)
         private final int[][] varConIds;
         private final int[][] varConLits;
         private final int[][] varConWeights;
+        private final int[][] varConPos;
 
         // Mutable search state with trail undo
         private final byte[] values;
@@ -1054,16 +1373,17 @@ public final class SlicedDdnnfCompiler {
             this.numCons = unsat ? 0 : normList.size();
             this.conLits = new int[numCons][];
             this.conWeights = new int[numCons][];
-            this.remainingRhs = new int[numCons];
-            this.maxRemainingWeight = new int[numCons];
+            this.remainingRhs = new long[numCons];
+            this.maxRemainingWeight = new long[numCons];
+            this.headUnassigned = new int[numCons];
 
             int[] varDeg = new int[numVars + 1];
             for (int c = 0; c < numCons; c++) {
                 NormalizedPb n = normList.get(c);
                 conLits[c] = n.lits;
                 conWeights[c] = n.weights;
-                remainingRhs[c] = Math.toIntExact(n.rhs);
-                maxRemainingWeight[c] = Math.toIntExact(n.maxSum);
+                remainingRhs[c] = n.rhs;
+                maxRemainingWeight[c] = n.maxSum;
                 for (int lit : n.lits) {
                     varDeg[Math.abs(lit)]++;
                 }
@@ -1072,11 +1392,13 @@ public final class SlicedDdnnfCompiler {
             this.varConIds = new int[numVars + 1][];
             this.varConLits = new int[numVars + 1][];
             this.varConWeights = new int[numVars + 1][];
+            this.varConPos = new int[numVars + 1][];
             int[] fillPos = new int[numVars + 1];
             for (int v = 1; v <= numVars; v++) {
                 varConIds[v] = new int[varDeg[v]];
                 varConLits[v] = new int[varDeg[v]];
                 varConWeights[v] = new int[varDeg[v]];
+                varConPos[v] = new int[varDeg[v]];
             }
             for (int c = 0; c < numCons; c++) {
                 int[] ls = conLits[c];
@@ -1087,6 +1409,7 @@ public final class SlicedDdnnfCompiler {
                     varConIds[v][pos] = c;
                     varConLits[v][pos] = ls[i];
                     varConWeights[v][pos] = ws[i];
+                    varConPos[v][pos] = i;
                 }
             }
 
@@ -1111,7 +1434,7 @@ public final class SlicedDdnnfCompiler {
                 var compiled = new CompiledDdnnf(
                         numVars, problem.variableIds(), extractVarNames(),
                         0, nodeCount, nodeKind, nodeDataA, nodeDataB, nodeDataC, nodeChildren,
-                        extractProjectedMask());
+                        extractProjectedMask(), problem, limits);
                 return new CompileResult(Optional.of(compiled), false, Optional.empty(),
                         nodeCount, 0, System.nanoTime() - t0);
             }
@@ -1128,7 +1451,7 @@ public final class SlicedDdnnfCompiler {
                 var compiled = new CompiledDdnnf(
                         numVars, problem.variableIds(), extractVarNames(),
                         rootId, nodeCount, nodeKind, nodeDataA, nodeDataB, nodeDataC, nodeChildren,
-                        extractProjectedMask());
+                        extractProjectedMask(), problem, limits);
                 return new CompileResult(Optional.of(compiled), false, Optional.empty(),
                         nodeCount, cacheHits, System.nanoTime() - t0);
             } catch (NodeLimitExceeded bounded) {
@@ -1180,7 +1503,9 @@ public final class SlicedDdnnfCompiler {
                             clearQueue(qHead, bcpTail);
                             return 0; // FALSE
                         }
-                        if (maxRemainingWeight[c] - conWeights[c][0] < remainingRhs[c]) {
+                        int head = headUnassigned[c];
+                        long maxUnassignedW = head < conWeights[c].length ? conWeights[c][head] : 0L;
+                        if (maxRemainingWeight[c] - remainingRhs[c] < maxUnassignedW) {
                             enqueueBcp(c);
                         }
                     }
@@ -1197,10 +1522,10 @@ public final class SlicedDdnnfCompiler {
                         clearQueue(qHead, bcpTail);
                         return 0; // FALSE
                     }
-                    int margin = maxRemainingWeight[c] - remainingRhs[c];
+                    long margin = maxRemainingWeight[c] - remainingRhs[c];
                     int[] ls = conLits[c];
                     int[] ws = conWeights[c];
-                    for (int j = 0; j < ls.length && ws[j] > margin; j++) {
+                    for (int j = headUnassigned[c]; j < ls.length && ws[j] > margin; j++) {
                         int lit = ls[j];
                         if (values[Math.abs(lit)] == 0) {
                             if (!assignLit(lit)) {
@@ -1341,7 +1666,7 @@ public final class SlicedDdnnfCompiler {
                     int compNode;
                     boolean useCache = cv.length >= 3;
                     if (useCache) {
-                        int[] remRhsSnapshot = new int[cc.length];
+                        long[] remRhsSnapshot = new long[cc.length];
                         for (int i = 0; i < cc.length; i++) {
                             remRhsSnapshot[i] = remainingRhs[cc[i]];
                         }
@@ -1397,10 +1722,20 @@ public final class SlicedDdnnfCompiler {
             int[] cIds = varConIds[v];
             int[] cLits = varConLits[v];
             int[] cWs = varConWeights[v];
+            int[] cPos = varConPos[v];
             boolean ok = true;
             for (int i = 0; i < cIds.length; i++) {
                 int c = cIds[i];
                 int w = cWs[i];
+                int pos = cPos[i];
+                if (pos == headUnassigned[c]) {
+                    int h = pos + 1;
+                    int[] ls = conLits[c];
+                    while (h < ls.length && values[Math.abs(ls[h])] != 0) {
+                        h++;
+                    }
+                    headUnassigned[c] = h;
+                }
                 maxRemainingWeight[c] -= w;
                 if (cLits[i] == lit) {
                     remainingRhs[c] -= w;
@@ -1408,8 +1743,12 @@ public final class SlicedDdnnfCompiler {
                 if (remainingRhs[c] > 0) {
                     if (remainingRhs[c] > maxRemainingWeight[c]) {
                         ok = false;
-                    } else if (maxRemainingWeight[c] - conWeights[c][0] < remainingRhs[c]) {
-                        enqueueBcp(c);
+                    } else {
+                        int head = headUnassigned[c];
+                        long maxUnassignedW = head < conWeights[c].length ? conWeights[c][head] : 0L;
+                        if (maxRemainingWeight[c] - remainingRhs[c] < maxUnassignedW) {
+                            enqueueBcp(c);
+                        }
                     }
                 }
             }
@@ -1434,12 +1773,17 @@ public final class SlicedDdnnfCompiler {
                 int[] cIds = varConIds[v];
                 int[] cLits = varConLits[v];
                 int[] cWs = varConWeights[v];
+                int[] cPos = varConPos[v];
                 for (int i = 0; i < cIds.length; i++) {
                     int c = cIds[i];
                     int w = cWs[i];
                     maxRemainingWeight[c] += w;
                     if (cLits[i] == lit) {
                         remainingRhs[c] += w;
+                    }
+                    int pos = cPos[i];
+                    if (pos < headUnassigned[c]) {
+                        headUnassigned[c] = pos;
                     }
                 }
             }
@@ -1508,9 +1852,6 @@ public final class SlicedDdnnfCompiler {
             for (int v : compVars) {
                 if (hasProjectedCandidate && !problem.isProjectedDecisionVar(v)) {
                     continue;
-                }
-                if (top0 == 0) {
-                    top0 = v;
                 }
                 int sv = varScoreStamp[v] == epoch ? varScoreBuf[v] : 0;
                 int dv = varScoreStamp[v] == epoch ? varDegBuf[v] : 0;

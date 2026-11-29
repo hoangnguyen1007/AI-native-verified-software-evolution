@@ -47,6 +47,7 @@ public final class FailCloseResilienceAnalyzer {
 
     public static final String MECHANISM_CATEGORY = "polyglot.fail-close-resilience";
     public static final String GAP_REASON_HANDLER_OPAQUE = "FAIL_CLOSE_HANDLER_OPAQUE";
+    public static final String GAP_REASON_MISSING_CALLER_ERROR_SUMMARY = "MISSING_CALLER_ERROR_SUMMARY";
     public static final String GAP_REASON_UNKNOWN_ASYNC = "UNKNOWN_ASYNC_HANDLER";
     public static final String GAP_REASON_TIER_METADATA_MISSING = "FAIL_CLOSE_TIER_METADATA_MISSING";
 
@@ -55,6 +56,12 @@ public final class FailCloseResilienceAnalyzer {
     public static final int DEFAULT_MAX_PATHS_PER_OUTBOUND = 256;
     public static final int DEFAULT_TRANSITIVE_MAX_HOPS = 8;
     public static final int MAX_RETRY_MULTIPLIER_CAP = 1_000_000;
+
+    /** Epistemic certainty of an inter-service transitive fail-close cascade chain. */
+    public enum CascadeCertainty {
+        GUARANTEED_FAIL_CLOSE,
+        MIXED_PATHS_POSSIBLE
+    }
 
     /** Multi-hop inter-service fail-close cascade chain composed from per-service counterfactual pairs. */
     public record TransitiveCascadeChain(
@@ -67,7 +74,8 @@ public final class FailCloseResilienceAnalyzer {
             ResilienceVerdict chainVerdict,
             int hopCount,
             int cumulativeRetryMultiplier,
-            boolean retryAmplificationStorm
+            boolean retryAmplificationStorm,
+            CascadeCertainty certainty
     ) implements Comparable<TransitiveCascadeChain> {
         public TransitiveCascadeChain {
             entryInboundId = Objects.requireNonNull(entryInboundId, "entryInboundId").strip();
@@ -77,6 +85,31 @@ public final class FailCloseResilienceAnalyzer {
             serviceChain = List.copyOf(Objects.requireNonNull(serviceChain, "serviceChain"));
             hopPairKeys = List.copyOf(Objects.requireNonNull(hopPairKeys, "hopPairKeys"));
             chainVerdict = Objects.requireNonNull(chainVerdict, "chainVerdict");
+            certainty = certainty == null
+                    ? (chainVerdict == ResilienceVerdict.FAIL_CLOSE
+                            ? CascadeCertainty.GUARANTEED_FAIL_CLOSE
+                            : CascadeCertainty.MIXED_PATHS_POSSIBLE)
+                    : certainty;
+        }
+
+        public TransitiveCascadeChain(
+                String entryInboundId,
+                String entryService,
+                String terminalOutboundId,
+                String terminalService,
+                List<String> serviceChain,
+                List<String> hopPairKeys,
+                ResilienceVerdict chainVerdict,
+                int hopCount,
+                int cumulativeRetryMultiplier,
+                boolean retryAmplificationStorm
+        ) {
+            this(entryInboundId, entryService, terminalOutboundId, terminalService,
+                    serviceChain, hopPairKeys, chainVerdict, hopCount, cumulativeRetryMultiplier,
+                    retryAmplificationStorm,
+                    chainVerdict == ResilienceVerdict.FAIL_CLOSE
+                            ? CascadeCertainty.GUARANTEED_FAIL_CLOSE
+                            : CascadeCertainty.MIXED_PATHS_POSSIBLE);
         }
 
         @Override
@@ -87,11 +120,13 @@ public final class FailCloseResilienceAnalyzer {
             if (c != 0) return c;
             c = entryService.compareTo(other.entryService);
             if (c != 0) return c;
-            return String.join("->", hopPairKeys).compareTo(String.join("->", other.hopPairKeys));
+            c = String.join("->", hopPairKeys).compareTo(String.join("->", other.hopPairKeys));
+            return c != 0 ? c : certainty.compareTo(other.certainty);
         }
 
         public Map<String, Object> toView() {
             var m = new TreeMap<String, Object>();
+            m.put("certainty", certainty.name());
             m.put("chainVerdict", chainVerdict.name());
             m.put("cumulativeRetryMultiplier", cumulativeRetryMultiplier);
             m.put("entryInboundId", entryInboundId);
@@ -854,9 +889,28 @@ public final class FailCloseResilienceAnalyzer {
             ResilienceReport singleHopReport,
             Map<String, Integer> retryAttemptsByPairOrService,
             int maxHops) {
+        return analyzeTransitiveBlastRadius(singleHopReport, null, retryAttemptsByPairOrService, maxHops);
+    }
+
+    /**
+     * Endpoint-precise transitive blast radius analysis. When {@code callGraph != null}, inter-hop
+     * composition {@code (prevOutbound -> nextInbound)} requires verified endpoint linkage (exact ID,
+     * graph edge reachability, or matching explicit endpoint path); explicit endpoint mismatches
+     * (e.g. {@code :/health} vs {@code :/checkout}) are always rejected and unverified service-name-only
+     * joins without {@code callGraph} downgrade chain certainty to {@link CascadeCertainty#MIXED_PATHS_POSSIBLE}.
+     */
+    public static TransitiveBlastRadiusReport analyzeTransitiveBlastRadius(
+            ResilienceReport singleHopReport,
+            CallGraph callGraph,
+            Map<String, Integer> retryAttemptsByPairOrService,
+            int maxHops) {
         Objects.requireNonNull(singleHopReport, "singleHopReport");
         int boundedMaxHops = Math.max(1, Math.min(32, maxHops <= 0 ? DEFAULT_TRANSITIVE_MAX_HOPS : maxHops));
         var retryMap = retryAttemptsByPairOrService == null ? Map.<String, Integer>of() : retryAttemptsByPairOrService;
+
+        var forwardReach = callGraph == null
+                ? Map.<String, Set<String>>of()
+                : buildForwardReachability(callGraph);
 
         var hopsByFromService = new TreeMap<String, List<FailCloseHop>>();
         var allHops = new ArrayList<FailCloseHop>();
@@ -891,13 +945,16 @@ public final class FailCloseResilienceAnalyzer {
             visitedSvcs.add(start.fromService());
             visitedSvcs.add(start.toService());
 
+            CascadeCertainty startCertainty = start.summary().aggregateVerdict() == ResilienceVerdict.FAIL_CLOSE
+                    ? CascadeCertainty.GUARANTEED_FAIL_CLOSE
+                    : CascadeCertainty.MIXED_PATHS_POSSIBLE;
             int initRetryHops = start.retries() > 1 ? 1 : 0;
             dfsTransitiveCascade(
                     start.summary().inboundId(),
                     start.fromService(),
-                    start.summary().outboundId(),
-                    start.toService(),
+                    start,
                     start.summary().aggregateVerdict(),
+                    startCertainty,
                     svcPath,
                     hopKeys,
                     visitedSvcs,
@@ -905,6 +962,8 @@ public final class FailCloseResilienceAnalyzer {
                     initRetryHops,
                     boundedMaxHops,
                     hopsByFromService,
+                    callGraph,
+                    forwardReach,
                     allChains);
         }
 
@@ -966,9 +1025,9 @@ public final class FailCloseResilienceAnalyzer {
     private static void dfsTransitiveCascade(
             String entryInboundId,
             String entryService,
-            String currentOutboundId,
-            String currentService,
+            FailCloseHop currentHop,
             ResilienceVerdict currentVerdict,
+            CascadeCertainty currentCertainty,
             List<String> svcPath,
             List<String> hopKeys,
             Set<String> visitedSvcs,
@@ -976,7 +1035,11 @@ public final class FailCloseResilienceAnalyzer {
             int retryHopCount,
             int maxHops,
             Map<String, List<FailCloseHop>> hopsByFromService,
+            CallGraph callGraph,
+            Map<String, Set<String>> forwardReach,
             List<TransitiveCascadeChain> out) {
+        String currentOutboundId = currentHop.summary().outboundId();
+        String currentService = currentHop.toService();
         // Record every reachable downstream target along the fail-close cascade
         int hopCount = hopKeys.size();
         boolean storm = hopCount >= 2 && retryHopCount >= 2 && cumulativeRetry >= 4;
@@ -990,7 +1053,8 @@ public final class FailCloseResilienceAnalyzer {
                 currentVerdict,
                 hopCount,
                 cumulativeRetry,
-                storm));
+                storm,
+                currentCertainty));
 
         if (hopCount >= maxHops) {
             return;
@@ -1000,15 +1064,25 @@ public final class FailCloseResilienceAnalyzer {
             return;
         }
         for (var next : nextHops) {
-            if (!visitedSvcs.add(next.toService())) {
+            if (visitedSvcs.contains(next.toService())) {
                 continue;
             }
+            Optional<Boolean> joinVerified = verifyHopJoin(currentHop, next, callGraph, forwardReach);
+            if (joinVerified.isEmpty()) {
+                continue;
+            }
+            visitedSvcs.add(next.toService());
             svcPath.add(next.toService());
             hopKeys.add(next.pairKey());
             ResilienceVerdict nextVerdict = (currentVerdict == ResilienceVerdict.MIXED_PATHS
                     || next.summary().aggregateVerdict() == ResilienceVerdict.MIXED_PATHS)
                     ? ResilienceVerdict.MIXED_PATHS
                     : ResilienceVerdict.FAIL_CLOSE;
+            CascadeCertainty nextCertainty = (currentCertainty == CascadeCertainty.GUARANTEED_FAIL_CLOSE
+                    && nextVerdict == ResilienceVerdict.FAIL_CLOSE
+                    && joinVerified.get())
+                    ? CascadeCertainty.GUARANTEED_FAIL_CLOSE
+                    : CascadeCertainty.MIXED_PATHS_POSSIBLE;
             long prod = (long) cumulativeRetry * next.retries();
             int nextCumulativeRetry = (int) Math.min(MAX_RETRY_MULTIPLIER_CAP, prod);
             int nextRetryHopCount = retryHopCount + (next.retries() > 1 ? 1 : 0);
@@ -1016,9 +1090,9 @@ public final class FailCloseResilienceAnalyzer {
             dfsTransitiveCascade(
                     entryInboundId,
                     entryService,
-                    next.summary().outboundId(),
-                    next.toService(),
+                    next,
                     nextVerdict,
+                    nextCertainty,
                     svcPath,
                     hopKeys,
                     visitedSvcs,
@@ -1026,12 +1100,113 @@ public final class FailCloseResilienceAnalyzer {
                     nextRetryHopCount,
                     maxHops,
                     hopsByFromService,
+                    callGraph,
+                    forwardReach,
                     out);
 
             hopKeys.removeLast();
             svcPath.removeLast();
             visitedSvcs.remove(next.toService());
         }
+    }
+
+    /**
+     * Evaluates whether {@code prev.outboundId -> next.inboundId} can join on the intermediate service:
+     * returns empty when excluded (explicit endpoint mismatch or missing endpoint link under a provided CallGraph);
+     * otherwise returns {@code Optional.of(true)} when endpoint-verified and {@code Optional.of(false)} when
+     * joined via service-name fallback with {@code callGraph == null}.
+     */
+    private static Optional<Boolean> verifyHopJoin(
+            FailCloseHop prev,
+            FailCloseHop next,
+            CallGraph callGraph,
+            Map<String, Set<String>> forwardReach) {
+        String prevOutId = prev.summary().outboundId();
+        String nextInId = next.summary().inboundId();
+        String prevEndpoint = extractExplicitEndpointPath(prevOutId, callGraph);
+        String nextEndpoint = extractExplicitEndpointPath(nextInId, callGraph);
+        if (!prevEndpoint.isEmpty() && !nextEndpoint.isEmpty() && !prevEndpoint.equals(nextEndpoint)) {
+            return Optional.empty();
+        }
+        boolean exactId = prevOutId.equals(nextInId);
+        boolean sameEndpoint = !prevEndpoint.isEmpty() && prevEndpoint.equals(nextEndpoint);
+        boolean graphLinked = callGraph != null
+                && forwardReach.getOrDefault(prevOutId, Set.of()).contains(nextInId);
+        if (callGraph != null) {
+            if (exactId || graphLinked || sameEndpoint) {
+                return Optional.of(Boolean.TRUE);
+            }
+            return Optional.empty();
+        }
+        if (exactId || sameEndpoint) {
+            return Optional.of(Boolean.TRUE);
+        }
+        return Optional.of(Boolean.FALSE);
+    }
+
+    private static Map<String, Set<String>> buildForwardReachability(CallGraph callGraph) {
+        var adj = new HashMap<String, List<String>>();
+        for (CallEdge edge : callGraph.edges()) {
+            adj.computeIfAbsent(edge.sourceId(), ignored -> new ArrayList<>()).add(edge.targetId());
+        }
+        var reach = new HashMap<String, Set<String>>();
+        for (String start : adj.keySet()) {
+            var seen = new HashSet<String>();
+            var queue = new ArrayDeque<String>();
+            for (String n : adj.getOrDefault(start, List.of())) {
+                if (seen.add(n)) queue.add(n);
+            }
+            while (!queue.isEmpty()) {
+                String cur = queue.poll();
+                for (String nxt : adj.getOrDefault(cur, List.of())) {
+                    if (seen.add(nxt)) queue.add(nxt);
+                }
+            }
+            reach.put(start, seen);
+        }
+        return reach;
+    }
+
+    private static String extractExplicitEndpointPath(String nodeId, CallGraph callGraph) {
+        String fromId = parseRouteSuffix(nodeId);
+        if (!fromId.isEmpty()) {
+            return fromId;
+        }
+        if (callGraph != null) {
+            CallNode node = callGraph.nodes().get(nodeId);
+            if (node != null) {
+                String fromLabel = parseRouteSuffix(node.label());
+                if (!fromLabel.isEmpty()) {
+                    return fromLabel;
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String parseRouteSuffix(String raw) {
+        if (raw == null || raw.isBlank()) return "";
+        String s = raw.strip();
+        int colonSlash = s.lastIndexOf(":/");
+        if (colonSlash >= 0) {
+            return normalizeRoute(s.substring(colonSlash + 1));
+        }
+        if (s.startsWith("/")) {
+            return normalizeRoute(s);
+        }
+        int sp = s.indexOf(' ');
+        if (sp > 0 && sp + 1 < s.length() && s.charAt(sp + 1) == '/') {
+            return normalizeRoute(s.substring(sp + 1));
+        }
+        return "";
+    }
+
+    private static String normalizeRoute(String route) {
+        String r = route.strip();
+        while (r.endsWith("/") && r.length() > 1) {
+            r = r.substring(0, r.length() - 1);
+        }
+        return r.toLowerCase(Locale.ROOT);
     }
 
     private record StepDedupKey(String nodeId, long pathXor, String stateKey) {}
@@ -1105,6 +1280,14 @@ public final class FailCloseResilienceAnalyzer {
                 Optional.empty());
     }
 
+    private static boolean isTransparentSummaryNode(CallNode node) {
+        String upperKind = node.kind().toUpperCase(Locale.ROOT);
+        if (TRANSPARENT_CONTAINER_KINDS.contains(upperKind)) {
+            return true;
+        }
+        return node.inboundEndpoint() && upperKind.isBlank();
+    }
+
     private static ErrorState composeBackwardStep(
             ErrorState downstream,
             CallNode caller,
@@ -1116,8 +1299,18 @@ public final class FailCloseResilienceAnalyzer {
 
         Optional<MethodErrorSummary> callerSummaryOpt = lookup.findForCall(caller, callee);
         if (callerSummaryOpt.isEmpty()) {
-            // Transparent routing/container node or pass-through method without catching summary.
-            return downstream;
+            if (isTransparentSummaryNode(caller)) {
+                // Transparent routing/container node delegates without holding its own catching summary.
+                return downstream;
+            }
+            // Fail-closed: non-transparent caller without a matched error summary becomes UNKNOWN_OPAQUE.
+            return new ErrorState(
+                    PropagationDisposition.UNKNOWN_OPAQUE,
+                    false,
+                    downstream.exceptions(),
+                    downstream.transformations(),
+                    true,
+                    Optional.of(GAP_REASON_MISSING_CALLER_ERROR_SUMMARY));
         }
         MethodErrorSummary callerSummary = callerSummaryOpt.get();
 
@@ -1331,11 +1524,19 @@ public final class FailCloseResilienceAnalyzer {
 
             ErrorState nextState = composeBackwardStep(state, callerNode, current, lookup);
             if (nextState.opaque() && !state.opaque()) {
-                gaps.add(createOpaqueGap(
+                String rawReason = nextState.opaqueReason().orElse(GAP_REASON_HANDLER_OPAQUE);
+                String reasonCode = GAP_REASON_MISSING_CALLER_ERROR_SUMMARY.equals(rawReason)
+                        ? GAP_REASON_MISSING_CALLER_ERROR_SUMMARY
+                        : GAP_REASON_HANDLER_OPAQUE;
+                gaps.add(createGap(
                         evidenceContext,
                         graphDigest,
+                        reasonCode,
                         callerNode.nodeId() + "->" + current.nodeId(),
-                        nextState.opaqueReason().orElse(GAP_REASON_HANDLER_OPAQUE)));
+                        rawReason + ":" + firstNonEmpty(callerNode.label(), callerNode.nodeId())
+                                + "->" + firstNonEmpty(current.label(), current.nodeId()),
+                        AffectedOutput.Kind.ANALYSIS_COVERAGE,
+                        MECHANISM_CATEGORY));
             }
 
             activePath.addFirst(callerId);
@@ -1422,7 +1623,9 @@ public final class FailCloseResilienceAnalyzer {
 
         PathKey key = new PathKey(inbound.nodeId(), outbound.nodeId(), pathDigest);
         Optional<String> gapReason = state.opaque()
-                ? Optional.of(GAP_REASON_HANDLER_OPAQUE)
+                ? (state.opaqueReason().filter(GAP_REASON_MISSING_CALLER_ERROR_SUMMARY::equals).isPresent()
+                        ? state.opaqueReason()
+                        : Optional.of(GAP_REASON_HANDLER_OPAQUE))
                 : Optional.empty();
 
         PathVerdict pv = new PathVerdict(
@@ -1697,26 +1900,26 @@ public final class FailCloseResilienceAnalyzer {
             if (candidates.isEmpty()) {
                 return Optional.empty();
             }
-            if (candidates.size() == 1) {
-                return Optional.of(candidates.getFirst());
-            }
             // Deterministic candidate order (I2) before prioritized specificity matching
             candidates.sort(Comparator.comparing(MethodErrorSummary::callsiteId)
                     .thenComparing(MethodErrorSummary::targetCall));
             String tgtLabel = target.label().toLowerCase(Locale.ROOT);
             String tgtSvc = target.serviceName().toLowerCase(Locale.ROOT);
+            String tgtId = target.nodeId().toLowerCase(Locale.ROOT);
             String tgtSimple = simpleSymbol(target.label()).toLowerCase(Locale.ROOT);
 
-            // Pass 1: exact target call or service-name match (prevents e.g. primary.Fetch colliding with fallback.Fetch)
+            // Pass 1: exact target call, service-name, or node-ID match
             for (MethodErrorSummary s : candidates) {
-                String tc = s.targetCall().toLowerCase(Locale.ROOT);
-                if (!tc.isEmpty() && (tc.equals(tgtLabel) || (!tgtSvc.isEmpty() && tc.equals(tgtSvc)))) {
+                String tc = s.targetCall().toLowerCase(Locale.ROOT).strip();
+                if (!tc.isEmpty() && (tc.equals(tgtLabel)
+                        || (!tgtSvc.isEmpty() && tc.equals(tgtSvc))
+                        || (!tgtId.isEmpty() && tc.equals(tgtId)))) {
                     return Optional.of(s);
                 }
             }
             // Pass 2: qualified substring or service-name match
             for (MethodErrorSummary s : candidates) {
-                String tc = s.targetCall().toLowerCase(Locale.ROOT);
+                String tc = s.targetCall().toLowerCase(Locale.ROOT).strip();
                 if (!tc.isEmpty() && (tc.contains(tgtLabel) || tgtLabel.contains(tc)
                         || (!tgtSvc.isEmpty() && tc.contains(tgtSvc)))) {
                     return Optional.of(s);
@@ -1725,14 +1928,81 @@ public final class FailCloseResilienceAnalyzer {
             // Pass 3: simple method/symbol match
             if (!tgtSimple.isEmpty()) {
                 for (MethodErrorSummary s : candidates) {
-                    String tc = s.targetCall().toLowerCase(Locale.ROOT);
+                    String tc = s.targetCall().toLowerCase(Locale.ROOT).strip();
                     if (!tc.isEmpty() && tc.contains(tgtSimple)) {
                         return Optional.of(s);
                     }
                 }
             }
-            // Pass 4: deterministic fallback sorted by callsiteId
-            return Optional.of(candidates.getFirst());
+            // Pass 4: normalized camelCase/kebab/dot service token match (e.g. extClient.call -> ext-api/external)
+            Set<String> targetTokens = meaningfulTokens(target.label(), target.serviceName());
+            if (!targetTokens.isEmpty()) {
+                for (MethodErrorSummary s : candidates) {
+                    if (!s.targetCall().isBlank()) {
+                        Set<String> tcTokens = meaningfulTokens(s.targetCall());
+                        if (tokensShareServiceStem(tcTokens, targetTokens)) {
+                            return Optional.of(s);
+                        }
+                    }
+                }
+            }
+            // Pass 5: explicit wildcard summary (blank targetCall)
+            for (MethodErrorSummary s : candidates) {
+                if (s.targetCall().isBlank()) {
+                    return Optional.of(s);
+                }
+            }
+            return Optional.empty();
+        }
+
+        private static final Set<String> GENERIC_CALL_TOKENS = Set.of(
+                "api", "svc", "service", "client", "endpoint", "call", "invoke", "request", "fetch", "rpc", "http", "grpc"
+        );
+
+        private static Set<String> meaningfulTokens(String... inputs) {
+            var tokens = new LinkedHashSet<String>();
+            for (String raw : inputs) {
+                if (raw == null || raw.isBlank()) continue;
+                StringBuilder cur = new StringBuilder();
+                for (int i = 0; i < raw.length(); i++) {
+                    char ch = raw.charAt(i);
+                    if (!Character.isLetterOrDigit(ch)) {
+                        flushToken(cur, tokens);
+                        continue;
+                    }
+                    if (!cur.isEmpty() && Character.isUpperCase(ch)
+                            && Character.isLowerCase(cur.charAt(cur.length() - 1))) {
+                        flushToken(cur, tokens);
+                    }
+                    cur.append(Character.toLowerCase(ch));
+                }
+                flushToken(cur, tokens);
+            }
+            return tokens;
+        }
+
+        private static void flushToken(StringBuilder cur, Set<String> out) {
+            if (cur.length() >= 3) {
+                String tok = cur.toString();
+                if (!GENERIC_CALL_TOKENS.contains(tok)) {
+                    out.add(tok);
+                }
+            }
+            cur.setLength(0);
+        }
+
+        private static boolean tokensShareServiceStem(Set<String> left, Set<String> right) {
+            for (String a : left) {
+                for (String b : right) {
+                    if (a.equals(b)) {
+                        return true;
+                    }
+                    if (a.length() >= 3 && b.length() >= 3 && (b.startsWith(a) || a.startsWith(b))) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private void collect(List<MethodErrorSummary> out, String key) {

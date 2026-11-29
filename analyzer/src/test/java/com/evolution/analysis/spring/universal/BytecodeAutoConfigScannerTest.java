@@ -653,4 +653,140 @@ class BytecodeAutoConfigScannerTest {
         cw.visitEnd();
         return cw.toByteArray();
     }
+
+    @Test
+    void extractsGenericWrapperSignaturesAutoSupertypesAndAnnotationTargetsIntoCoi(@TempDir Path temp) throws Exception {
+        Path jar = temp.resolve("generic-coi-starter-1.0.0.jar");
+        try (var zos = new ZipOutputStream(Files.newOutputStream(jar))) {
+            putEntry(zos, "META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports",
+                    (String.join("\n",
+                            "com.acme.coi.UserDsConfig",
+                            "com.acme.coi.ConsumerConfig",
+                            "com.acme.coi.AnnotationWatcherConfig") + "\n").getBytes(StandardCharsets.UTF_8));
+            putEntry(zos, "com/acme/coi/MyMarker.class", buildMarkerAnnotationClass());
+            putEntry(zos, "com/acme/coi/CustomDataSource.class", buildCustomDataSourceClass());
+            putEntry(zos, "com/acme/coi/UserDsConfig.class", buildUnorderedDsProducerConfig());
+            putEntry(zos, "com/acme/coi/ConsumerConfig.class", buildGenericWrapperConsumerConfig());
+            putEntry(zos, "com/acme/coi/AnnotationWatcherConfig.class", buildAnnotationWatcherConfig());
+        }
+
+        var dep = binaryInput("com.acme:generic-coi-starter:1.0.0", jar);
+        var scan = BytecodeAutoConfigScanner.scan(
+                List.of(dep), FrameworkGeneration.MetadataPolicy.IMPORTS, BytecodeAutoConfigScanner.Limits.defaults());
+
+        assertTrue(scan.supertypesByType()
+                        .getOrDefault("com.acme.coi.CustomDataSource", Set.of())
+                        .contains("javax.sql.DataSource"),
+                () -> "Expected CustomDataSource -> javax.sql.DataSource supertype, got " + scan.supertypesByType());
+        assertTrue(scan.annotationsByType()
+                        .getOrDefault("com.acme.coi.CustomDataSource", Set.of())
+                        .contains("com.acme.coi.MyMarker"),
+                () -> "Expected MyMarker annotation on CustomDataSource, got " + scan.annotationsByType());
+
+        var consumerCfg = scan.configurations().stream()
+                .filter(c -> c.classFqn().equals("com.acme.coi.ConsumerConfig"))
+                .findFirst().orElseThrow();
+        var consumerBean = consumerCfg.beans().getFirst();
+        assertEquals(6, consumerBean.genericParameterTypeFqns().size());
+        for (String elem : consumerBean.genericParameterTypeFqns()) {
+            assertEquals("javax.sql.DataSource", elem);
+        }
+
+        // 3-arg sliceStarterGraph & computeDetailedSlices with Map.of() MUST pull unordered UserDsConfig#dataSource!
+        var slices = com.evolution.analysis.spring.condition.ConeOfInfluenceSlicer.computeDetailedSlices(
+                scan, BytecodeAutoConfigScanner.UserSpringSummary.empty(), Map.of());
+        String producerBeanId = "bean:com.acme.coi.UserDsConfig#dataSource()Lcom/acme/coi/CustomDataSource;";
+
+        var consumerSlice = slices.stream()
+                .filter(s -> s.targetId().equals(com.evolution.analysis.spring.condition.ConeOfInfluenceSlicer.beanNodeId(consumerBean)))
+                .findFirst().orElseThrow();
+        assertTrue(consumerSlice.beanNodeIds().contains(producerBeanId),
+                () -> "Unordered generic provider/collection consumer must pull CustomDataSource producer: " + consumerSlice);
+        assertTrue(consumerSlice.configFqns().contains("com.acme.coi.UserDsConfig"));
+
+        var watcherCfg = scan.configurations().stream()
+                .filter(c -> c.classFqn().equals("com.acme.coi.AnnotationWatcherConfig"))
+                .findFirst().orElseThrow();
+        var watcherBean = watcherCfg.beans().getFirst();
+        var watcherSlice = slices.stream()
+                .filter(s -> s.targetId().equals(com.evolution.analysis.spring.condition.ConeOfInfluenceSlicer.beanNodeId(watcherBean)))
+                .findFirst().orElseThrow();
+        assertTrue(watcherSlice.beanNodeIds().contains(producerBeanId),
+                () -> "@ConditionalOnBean(annotation=MyMarker) must pull producer carrying MyMarker: " + watcherSlice);
+    }
+
+    private static byte[] buildMarkerAnnotationClass() {
+        var cw = new ClassWriter(0);
+        cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT | Opcodes.ACC_ANNOTATION,
+                "com/acme/coi/MyMarker", null, "java/lang/Object",
+                new String[] { "java/lang/annotation/Annotation" });
+        var ret = cw.visitAnnotation("Ljava/lang/annotation/Retention;", true);
+        ret.visitEnum("value", "Ljava/lang/annotation/RetentionPolicy;", "RUNTIME");
+        ret.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildCustomDataSourceClass() {
+        var cw = new ClassWriter(0);
+        cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "com/acme/coi/CustomDataSource",
+                null, "java/lang/Object", new String[] { "javax/sql/DataSource" });
+        cw.visitAnnotation("Lcom/acme/coi/MyMarker;", true).visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildUnorderedDsProducerConfig() {
+        var cw = new ClassWriter(0);
+        cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "com/acme/coi/UserDsConfig",
+                null, "java/lang/Object", null);
+        cw.visitAnnotation("Lorg/springframework/context/annotation/Configuration;", true).visitEnd();
+        var mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "dataSource",
+                "()Lcom/acme/coi/CustomDataSource;", null, null);
+        mv.visitAnnotation("Lorg/springframework/context/annotation/Bean;", true).visitEnd();
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildGenericWrapperConsumerConfig() {
+        var cw = new ClassWriter(0);
+        cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "com/acme/coi/ConsumerConfig",
+                null, "java/lang/Object", null);
+        cw.visitAnnotation("Lorg/springframework/boot/autoconfigure/AutoConfiguration;", true).visitEnd();
+        String erasedDesc = "(Lorg/springframework/beans/factory/ObjectProvider;"
+                + "Ljava/util/List;"
+                + "Ljava/util/Map;"
+                + "Ljava/util/Optional;"
+                + "Ljava/util/stream/Stream;"
+                + "Lorg/springframework/beans/factory/ObjectFactory;)Ljava/lang/Object;";
+        String genericSig = "(Lorg/springframework/beans/factory/ObjectProvider<Ljavax/sql/DataSource;>;"
+                + "Ljava/util/List<Ljavax/sql/DataSource;>;"
+                + "Ljava/util/Map<Ljava/lang/String;Ljavax/sql/DataSource;>;"
+                + "Ljava/util/Optional<Ljavax/sql/DataSource;>;"
+                + "Ljava/util/stream/Stream<Ljavax/sql/DataSource;>;"
+                + "Lorg/springframework/beans/factory/ObjectFactory<+Ljavax/sql/DataSource;>;)Ljava/lang/Object;";
+        var mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "consumer", erasedDesc, genericSig, null);
+        mv.visitAnnotation("Lorg/springframework/context/annotation/Bean;", true).visitEnd();
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    private static byte[] buildAnnotationWatcherConfig() {
+        var cw = new ClassWriter(0);
+        cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "com/acme/coi/AnnotationWatcherConfig",
+                null, "java/lang/Object", null);
+        cw.visitAnnotation("Lorg/springframework/boot/autoconfigure/AutoConfiguration;", true).visitEnd();
+        var onBean = cw.visitAnnotation("Lorg/springframework/boot/autoconfigure/condition/ConditionalOnBean;", true);
+        var annArr = onBean.visitArray("annotation");
+        annArr.visit(null, Type.getObjectType("com/acme/coi/MyMarker"));
+        annArr.visitEnd();
+        onBean.visitEnd();
+        var mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "watcher", "()Ljava/lang/Object;", null, null);
+        mv.visitAnnotation("Lorg/springframework/context/annotation/Bean;", true).visitEnd();
+        mv.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
 }
