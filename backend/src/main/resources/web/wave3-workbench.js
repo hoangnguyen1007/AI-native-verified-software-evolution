@@ -259,7 +259,8 @@
       }
       const ts = job.submittedAt ? new Date(job.submittedAt).toISOString().replace('T', ' ').slice(0, 16) : 'snapshot';
       const rev = job.revision != null ? `r${job.revision}` : '';
-      const scoreVal = job.result?.score != null ? ` · Score ${Number(job.result.score).toFixed(1)}` : '';
+      const rawScore = job.result?.scoreV2 ?? job.result?.score ?? job.result?.architectureScore;
+      const scoreVal = rawScore != null ? ` · Score ${Number(rawScore).toFixed(1)}` : '';
       groupsMap.get(repoLabel).items.push({
         jobId: job.id,
         setupId,
@@ -278,9 +279,9 @@
       .sort((a, b) => String(a.submittedAt || '').localeCompare(String(b.submittedAt || '')))
       .slice(-16);
     return valid.map((j, idx) => {
-      const scoreRaw = j.result?.score ?? j.result?.architectureScore ?? j.score;
-      const score = typeof scoreRaw === 'number' && Number.isFinite(scoreRaw) ? scoreRaw : null;
-      const sccs = Number(j.result?.tangleCount ?? j.result?.sccCount ?? 0);
+      const scoreRaw = j.result?.scoreV2 ?? j.result?.score ?? j.result?.architectureScore ?? j.score;
+      const score = scoreRaw != null && Number.isFinite(Number(scoreRaw)) ? Number(scoreRaw) : null;
+      const sccs = Number(j.result?.sccCount ?? j.result?.tangleCount ?? 0);
       const gaps = Number(j.result?.gapCount ?? j.result?.graphGapCount ?? 0);
       const ts = j.submittedAt ? String(j.submittedAt).slice(5, 16).replace('T', ' ') : `#${idx + 1}`;
       return {
@@ -902,17 +903,29 @@
           passBtn.type = 'button';
           passBtn.addEventListener('click', async () => {
             passBtn.disabled = true;
-            await apiJson(apiFn, `/graphs/${graphPath(env.graph)}/tacit-memory`,
-              { action: 'verify', unitId: u.unitId, resolved: true }, env.signal, 'POST');
-            await refreshList();
+            try {
+              await apiJson(apiFn, `/graphs/${graphPath(env.graph)}/tacit-memory`,
+                { action: 'verify', unitId: u.unitId, resolved: true }, env.signal, 'POST');
+              await refreshList();
+            } catch (err) {
+              statusLine.textContent = 'Verify failed: ' + (err?.message || 'request error');
+            } finally {
+              passBtn.disabled = false;
+            }
           });
           const delBtn = el('button', 'button subtle', 'Delete');
           delBtn.type = 'button';
           delBtn.addEventListener('click', async () => {
             delBtn.disabled = true;
-            await apiJson(apiFn, `/graphs/${graphPath(env.graph)}/tacit-memory/${encodeURIComponent(u.unitId)}`,
-              undefined, env.signal, 'DELETE');
-            await refreshList();
+            try {
+              await apiJson(apiFn, `/graphs/${graphPath(env.graph)}/tacit-memory/${encodeURIComponent(u.unitId)}`,
+                undefined, env.signal, 'DELETE');
+              await refreshList();
+            } catch (err) {
+              statusLine.textContent = 'Delete failed: ' + (err?.message || 'request error');
+            } finally {
+              delBtn.disabled = false;
+            }
           });
           row.append(
             append(el('div', 'evo-w3-head'),

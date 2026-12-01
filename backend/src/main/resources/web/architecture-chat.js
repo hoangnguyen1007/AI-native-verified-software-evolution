@@ -1005,15 +1005,42 @@
       const references = make('div','architecture-chat-links');
       const seenPaths = new Set();
       const citedIds = [...new Set(citations)];
+      const citeItems = [];
       for (const id of citedIds) {
         const citeInfo = resolveCitationInfo(result, id);
-        if (!citeInfo.path || seenPaths.has(citeInfo.path) || seenPaths.size >= 6) continue;
-        seenPaths.add(citeInfo.path);
-        const baseName = citeInfo.path.split(/[\\/]/).pop() || citeInfo.path;
-        const locLabel = baseName + (citeInfo.startLine ? ':' + citeInfo.startLine : '');
-        const fileBtn = button(locLabel, () => openSourceForCitation(citeInfo, citeInfo.row?.data), 'architecture-chat-cite-pill-btn');
-        fileBtn.title = citeInfo.path + (citeInfo.startLine ? ':' + citeInfo.startLine : '');
-        references.append(fileBtn);
+        if (!citeInfo.path && !citeInfo.nodeIds.length) continue;
+        const dedupKey = citeInfo.path ? `${citeInfo.path}:${citeInfo.startLine || ''}` : citeInfo.nodeIds[0];
+        if (seenPaths.has(dedupKey) || citeItems.length >= 12) continue;
+        seenPaths.add(dedupKey);
+        citeItems.push(citeInfo);
+      }
+      if (citeItems.length) {
+        const drawer = make('div', 'architecture-chat-citations-drawer');
+        drawer.hidden = true;
+        const toggleBtn = button(`View citations (${citeItems.length})`, () => {
+          const open = drawer.hidden;
+          drawer.hidden = !open;
+          toggleBtn.setAttribute('aria-expanded', String(open));
+          toggleBtn.textContent = open ? `Hide citations (${citeItems.length})` : `View citations (${citeItems.length})`;
+        }, 'architecture-chat-cite-pill-btn');
+        toggleBtn.setAttribute('aria-expanded', 'false');
+        for (const citeInfo of citeItems) {
+          const row = make('div', 'architecture-chat-citation-row');
+          if (citeInfo.path) {
+            const baseName = citeInfo.path.split(/[\\/]/).pop() || citeInfo.path;
+            const locLabel = baseName + (citeInfo.startLine ? ':' + citeInfo.startLine : '');
+            const fileBtn = button(locLabel, () => openSourceForCitation(citeInfo, citeInfo.row?.data), 'architecture-chat-cite-pill-btn');
+            fileBtn.title = citeInfo.path + (citeInfo.startLine ? ':' + citeInfo.startLine : '');
+            row.append(fileBtn);
+          } else {
+            row.append(make('span', 'small mono', citeInfo.label || citeInfo.id));
+          }
+          if (typeof scope.openOnDependencyMap === 'function' && (citeInfo.nodeIds.length || citeInfo.path)) {
+            row.append(button('Show on Dependency Map', () => scope.openOnDependencyMap(citeInfo), 'text-button small'));
+          }
+          drawer.append(row);
+        }
+        references.append(toggleBtn, drawer);
       }
       if (!scope.preliminary && result.status !== 'OUT_OF_SCOPE' && (scope.finding || citedIds.length > 0)) {
         if (scope.openRepair) references.append(button('Open repair workflow', () => scope.openRepair()));
@@ -1356,6 +1383,12 @@
           });
         }
         return inspect('Source evidence', 'SOURCE EVIDENCE', row || {});
+      },
+      openOnDependencyMap: citeInfo => {
+        const seed = citeInfo?.nodeIds?.[0] || citeInfo?.path || citeInfo?.label;
+        if (!seed) return;
+        state.graphFocus = { seed, scope: 'TYPE', context: env.context };
+        return loadTab('graph');
       }
     });
   }

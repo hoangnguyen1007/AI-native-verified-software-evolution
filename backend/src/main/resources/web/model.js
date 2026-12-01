@@ -1270,6 +1270,55 @@
     return `${Math.floor(days / 365)}y ago`;
   };
 
+  const formatPlainSpringCondition = predicate => {
+    const raw = String(predicate ?? '').trim();
+    if (!raw) return 'Unconditional — active in all configurations.';
+    const formatAtom = atom => {
+      let part = atom.trim();
+      while (part.startsWith('(') && part.endsWith(')')) {
+        part = part.slice(1, -1).trim();
+      }
+      if (!part) return '';
+      const negated = part.startsWith('!');
+      const body = negated ? part.slice(1).trim() : part;
+      let m = body.match(/^property\(([^)]+)\)\s*=\s*(.+)$/i);
+      if (m) {
+        return `\`${m[1].trim()}\`=${m[2].trim()}`;
+      }
+      m = body.match(/^property\(([^)]+)\)$/i);
+      if (m) {
+        return negated ? `property \`${m[1].trim()}\` is not set` : `property \`${m[1].trim()}\` is set`;
+      }
+      m = body.match(/^profile\(([^)]+)\)$/i);
+      if (m) {
+        return negated ? `profile "${m[1].trim()}" is inactive` : `profile "${m[1].trim()}" is enabled`;
+      }
+      m = body.match(/^missingBean\(([^)]+)\)$/i);
+      if (m) {
+        return `no bean of type ${m[1].trim().split('.').pop()} is already registered`;
+      }
+      m = body.match(/^bean\(([^)]+)\)$/i);
+      if (m) {
+        return `bean ${m[1].trim().split('.').pop()} is present`;
+      }
+      m = body.match(/^class\(([^)]+)\)$/i);
+      if (m) {
+        return negated ? `class ${m[1].trim().split('.').pop()} is absent` : `class ${m[1].trim().split('.').pop()} is on the classpath`;
+      }
+      m = body.match(/^resource\(([^)]+)\)$/i);
+      if (m) {
+        return `resource ${m[1].trim()} exists`;
+      }
+      return body;
+    };
+    const clauses = raw.split(/\s*&&\s*/).map(group => {
+      const orParts = group.split(/\s*\|\|\s*/).map(formatAtom).filter(Boolean);
+      return orParts.length > 1 ? `(${orParts.join(' or ')})` : (orParts[0] || '');
+    }).filter(Boolean);
+    if (!clauses.length) return raw;
+    return 'Active when ' + clauses.join(' and ');
+  };
+
   const sanitizeAvatarMonogram = (login, name) => {
     const src = String(name || login || 'GH').trim();
     const parts = src.split(/[\s._-]+/).filter(Boolean);
@@ -1277,7 +1326,7 @@
     return src.replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || 'GH';
   };
 
-  const model = {terminal, label, pageInfo, request, assessment, reviewSummary, summaryCards, scoreEvidence, apiError, realizationRequest, compareEdges, completePage, shortDigest, humanReason, summarizeGaps, policyTemplates, parseCitations, classifySseToolEvent, buildImpactQuery, rankApplicableRecipes, classifyGapObligation, formatContextOption, selectDefaultContext, findPreferredSpringContext, shouldAutoExpandRunLog, jobProgress, formatHealthRange, confidenceBadge, v2DimensionTone, v2OverallTone, subMetricPosition, isPreliminaryTier, truthTierInfo, formatEtaDuration, formatThroughput, summarizeIncremental, buildCompareHash, parseToolHash, parseRepositoryInput, parseUnifiedDiffFiles, summarizePatch, formatScoreV2Delta, repairTrustMeta, behavioralVerdictMeta, springPreservationMeta, evaluateConfirmationGate, metricPlainHelp, explainMetric, gapRemediationActions, pipelineStageSummary, isSafeHttpUrl, buildGitHubPermalink, matchCodeownersForPath, formatQualityGateBadge, formatRateLimit, formatRelativeTime, sanitizeAvatarMonogram};
+  const model = {terminal, label, pageInfo, request, assessment, reviewSummary, summaryCards, scoreEvidence, apiError, realizationRequest, compareEdges, completePage, shortDigest, humanReason, summarizeGaps, policyTemplates, parseCitations, classifySseToolEvent, buildImpactQuery, rankApplicableRecipes, classifyGapObligation, formatContextOption, selectDefaultContext, findPreferredSpringContext, shouldAutoExpandRunLog, jobProgress, formatHealthRange, confidenceBadge, v2DimensionTone, v2OverallTone, subMetricPosition, isPreliminaryTier, truthTierInfo, formatEtaDuration, formatThroughput, summarizeIncremental, buildCompareHash, parseToolHash, parseRepositoryInput, parseUnifiedDiffFiles, summarizePatch, formatScoreV2Delta, repairTrustMeta, behavioralVerdictMeta, springPreservationMeta, evaluateConfirmationGate, metricPlainHelp, explainMetric, gapRemediationActions, pipelineStageSummary, isSafeHttpUrl, buildGitHubPermalink, matchCodeownersForPath, formatQualityGateBadge, formatRateLimit, formatRelativeTime, formatPlainSpringCondition, sanitizeAvatarMonogram};
   if (typeof module !== 'undefined') module.exports = model;
   else root.EvoModel = model;
 })(globalThis);

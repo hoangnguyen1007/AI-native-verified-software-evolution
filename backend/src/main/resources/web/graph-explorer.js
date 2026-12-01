@@ -201,11 +201,83 @@
     };
   }
 
+  function formatGraphPath(id) {
+    return encodeURIComponent(String(id || '')).replaceAll('%3A', ':');
+  }
+
+  function applySpatialRepulsion(nodes, repulseK, maxStepDist = 680) {
+    const count = Array.isArray(nodes) ? nodes.length : 0;
+    if (count < 2) return;
+    const applyPair = (a, b, maxD2) => {
+      let dx = a.x - b.x;
+      let dy = a.y - b.y;
+      let dist2 = dx * dx + dy * dy;
+      if (dist2 > maxD2) return;
+      if (dist2 < 1) { dx = 0.7; dy = 0.7; dist2 = 1; }
+      const dist = Math.sqrt(dist2);
+      const minSep = (a.radius || 8) + (b.radius || 8) + 20;
+      let force = repulseK / dist2;
+      if (dist < minSep) {
+        force += (minSep - dist) * 0.65;
+      }
+      const ux = dx / dist;
+      const uy = dy / dist;
+      a.fx = (a.fx || 0) + ux * force;
+      a.fy = (a.fy || 0) + uy * force;
+      b.fx = (b.fx || 0) - ux * force;
+      b.fy = (b.fy || 0) - uy * force;
+    };
+    if (count <= 60) {
+      const maxD2 = Number.isFinite(maxStepDist) ? maxStepDist * maxStepDist : Infinity;
+      for (let i = 0; i < count; i++) {
+        for (let j = i + 1; j < count; j++) {
+          applyPair(nodes[i], nodes[j], maxD2);
+        }
+      }
+      return;
+    }
+    const cellSize = 220;
+    const effectiveMaxDist = Number.isFinite(maxStepDist) ? maxStepDist : 680;
+    const maxD2 = effectiveMaxDist * effectiveMaxDist;
+    const buckets = new Map();
+    for (let i = 0; i < count; i++) {
+      const n = nodes[i];
+      const cx = Math.floor(n.x / cellSize);
+      const cy = Math.floor(n.y / cellSize);
+      const key = cx + ',' + cy;
+      let list = buckets.get(key);
+      if (!list) {
+        list = [];
+        buckets.set(key, list);
+      }
+      list.push(i);
+    }
+    const cellRange = Math.max(1, Math.min(3, Math.ceil(effectiveMaxDist / cellSize)));
+    for (let i = 0; i < count; i++) {
+      const a = nodes[i];
+      const cx = Math.floor(a.x / cellSize);
+      const cy = Math.floor(a.y / cellSize);
+      for (let ox = -cellRange; ox <= cellRange; ox++) {
+        for (let oy = -cellRange; oy <= cellRange; oy++) {
+          const list = buckets.get((cx + ox) + ',' + (cy + oy));
+          if (!list) continue;
+          for (let k = 0; k < list.length; k++) {
+            const j = list[k];
+            if (j <= i) continue;
+            applyPair(a, nodes[j], maxD2);
+          }
+        }
+      }
+    }
+  }
+
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
       TABLEAU_10,
       escapeHtml,
       shortLabel,
+      formatGraphPath,
+      applySpatialRepulsion,
       buildExplorerModel,
       seedFermatPositions,
       convexHull,
@@ -229,11 +301,29 @@
     return 'dark';
   }
 
+  let palette = {
+    bg: '#0f0f1a',
+    nodeLabel: '#ffffff',
+    edgeDefault: 'rgba(130, 145, 175, 0.32)',
+    edgeHighlight: '#6fa3d8'
+  };
+
+  function refreshPalette() {
+    const cs = getComputedStyle(document.documentElement);
+    palette = {
+      bg: cs.getPropertyValue('--bg').trim() || '#0f0f1a',
+      nodeLabel: cs.getPropertyValue('--node-label').trim() || '#ffffff',
+      edgeDefault: cs.getPropertyValue('--edge-default').trim() || 'rgba(130, 145, 175, 0.32)',
+      edgeHighlight: cs.getPropertyValue('--edge-highlight').trim() || '#6fa3d8'
+    };
+  }
+
   function applyTheme(pref) {
     const resolved = pref === 'light'
       ? 'light'
       : (pref === 'system' && themeMQ && themeMQ.matches ? 'light' : 'dark');
     document.documentElement.setAttribute('data-theme', resolved);
+    refreshPalette();
     document.querySelectorAll('[data-theme-choice]').forEach(btn => {
       btn.setAttribute('aria-pressed', String(btn.dataset.themeChoice === pref));
     });
@@ -391,31 +481,9 @@
       a.fy = -a.y * gravityK;
     }
 
-    // Repulsion (with distance cutoff on large graphs so 60fps stays smooth)
-    const maxStepDist = count > 450 ? 680 : Infinity;
-    for (let i = 0; i < count; i++) {
-      const a = nodes[i];
-      for (let j = i + 1; j < count; j++) {
-        const b = nodes[j];
-        let dx = a.x - b.x;
-        let dy = a.y - b.y;
-        let dist2 = dx * dx + dy * dy;
-        if (dist2 > maxStepDist * maxStepDist) continue;
-        if (dist2 < 1) { dx = 0.7; dy = 0.7; dist2 = 1; }
-        const dist = Math.sqrt(dist2);
-        const minSep = a.radius + b.radius + 20;
-        let force = repulseK / dist2;
-        if (dist < minSep) {
-          force += (minSep - dist) * 0.65;
-        }
-        const ux = dx / dist;
-        const uy = dy / dist;
-        a.fx += ux * force;
-        a.fy += uy * force;
-        b.fx -= ux * force;
-        b.fy -= uy * force;
-      }
-    }
+    // Repulsion via uniform spatial hash grid (O(N) average on large graphs)
+    const maxStepDist = count > 450 ? 680 : 960;
+    applySpatialRepulsion(nodes, repulseK, maxStepDist);
 
     // Spring attraction along visible edges (stronger intra-community)
     for (const e of model.edges) {
@@ -475,10 +543,10 @@
   function draw() {
     rafId = null;
     const { w, h, dpr } = resizeCanvas();
-    const bg = themeVar('--bg', '#0f0f1a');
-    const nodeLabelColor = themeVar('--node-label', '#ffffff');
-    const defaultEdgeColor = themeVar('--edge-default', 'rgba(130, 145, 175, 0.32)');
-    const highlightEdgeColor = themeVar('--edge-highlight', '#6fa3d8');
+    const bg = palette.bg;
+    const nodeLabelColor = palette.nodeLabel;
+    const defaultEdgeColor = palette.edgeDefault;
+    const highlightEdgeColor = palette.edgeHighlight;
 
     if (animTarget) {
       const t = Math.min(1, (performance.now() - animTarget.startTime) / 280);
@@ -619,13 +687,17 @@
       ctx.strokeStyle = isSelected ? n.color : (n.inCycle ? '#ef4444' : n.color);
       ctx.stroke();
 
-      // Label rendering (always render for selected/hovered/neighbor or high-degree nodes when zoomed out)
+      // Label rendering (always render for selected/hovered/neighbor or high-degree nodes when zoomed out; no shadowBlur)
       const renderLabel = isSelected || isHovered || isNeighbor || showLabels || n.degree >= 6;
       if (renderLabel) {
         const textY = n.y + n.radius + 4;
+        if (isSelected || isHovered || cam.scale >= 0.6) {
+          ctx.lineWidth = 3 / Math.max(0.5, Math.min(1.5, cam.scale));
+          ctx.lineJoin = 'round';
+          ctx.strokeStyle = bg;
+          ctx.strokeText(n.label, n.x, textY);
+        }
         ctx.fillStyle = nodeLabelColor;
-        ctx.shadowColor = bg;
-        ctx.shadowBlur = 4;
         ctx.fillText(n.label, n.x, textY);
       }
       ctx.restore();
@@ -755,15 +827,41 @@
     flyToNode(nodeId, 1.45);
   }
 
+  let cachedCsrfToken = '';
+  async function explorerHeaders() {
+    let csrf = cachedCsrfToken;
+    if (!csrf) {
+      try {
+        csrf = window.opener?.EvoGitHubAuth?.getCsrfToken?.() || '';
+      } catch (_) {}
+    }
+    if (!csrf) {
+      try {
+        const res = await fetch('/api/v1/auth/me', { credentials: 'same-origin' });
+        if (res.ok) {
+          const meJson = await res.json();
+          csrf = meJson?.data?.csrfToken || '';
+        }
+      } catch (_) {}
+    }
+    if (csrf) cachedCsrfToken = csrf;
+    return {
+      'Content-Type': 'application/json',
+      ...(csrf ? { 'X-Evo-CSRF': csrf } : {})
+    };
+  }
+
   async function openSourceModal(sourcePath) {
     if (!graphId || !sourcePath || !sourceModal) return;
     sourceModalTitle.textContent = sourcePath;
     sourceModalBody.textContent = 'Loading captured source…';
     sourceModal.showModal();
     try {
-      const res = await fetch('/api/v1/graphs/' + encodeURIComponent(graphId) + '/queries/source', {
+      const headers = await explorerHeaders();
+      const res = await fetch('/api/v1/graphs/' + formatGraphPath(graphId) + '/captured-source', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        headers,
         body: JSON.stringify({ path: sourcePath, startLine: 1, endLine: 260 })
       });
       const json = await res.json();
@@ -771,11 +869,15 @@
         sourceModalBody.textContent = json.error?.message || 'Source is not available in this graph snapshot.';
         return;
       }
-      const lines = json.data?.lines || [];
-      if (lines.length) {
-        sourceModalBody.textContent = lines.map(l => `${String(l.line).padStart(4, ' ')}  ${l.text}`).join('\n');
+      if (json.data?.numberedSource) {
+        sourceModalBody.textContent = json.data.numberedSource;
       } else {
-        sourceModalBody.textContent = json.data?.content || 'No source lines returned.';
+        const lines = json.data?.lines || [];
+        if (lines.length) {
+          sourceModalBody.textContent = lines.map(l => `${String(l.line).padStart(4, ' ')}  ${l.text}`).join('\n');
+        } else {
+          sourceModalBody.textContent = json.data?.content || 'No source lines returned.';
+        }
       }
     } catch (err) {
       sourceModalBody.textContent = err?.message || 'Could not load source file.';
@@ -922,16 +1024,42 @@
     physicsBtn.setAttribute('aria-pressed', String(physicsEnabled));
   }
 
-  // Canvas Pointer Events (Pan, Drag Node, Zoom, Click, Double-Click, Hover Tooltip)
-  canvas.addEventListener('mousedown', e => {
-    if (e.button !== 0) return;
+  // Canvas Pointer Events (Pan, Drag Node, Pinch-Zoom, Click, Double-Click, Hover Tooltip)
+  const activePointers = new Map();
+  let pinchStartDist = 0;
+
+  function pinchDistance() {
+    const pts = [...activePointers.values()];
+    if (pts.length < 2) return 0;
+    return Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+  }
+
+  function pinchCenter() {
+    const pts = [...activePointers.values()];
+    if (pts.length < 2) return null;
+    return { x: (pts[0].x + pts[1].x) / 2, y: (pts[0].y + pts[1].y) / 2 };
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    canvas.setPointerCapture?.(e.pointerId);
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    animTarget = null;
+
+    if (activePointers.size === 2) {
+      draggedNodeId = null;
+      isPanning = false;
+      pointerMoved = true;
+      pinchStartDist = pinchDistance();
+      return;
+    }
+
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
     lastClientX = e.clientX;
     lastClientY = e.clientY;
     pointerMoved = false;
-    animTarget = null;
     const hit = findNodeAt(sx, sy);
     if (hit) {
       draggedNodeId = hit.id;
@@ -941,7 +1069,28 @@
     canvas.classList.add('is-dragging');
   });
 
-  window.addEventListener('mousemove', e => {
+  window.addEventListener('pointermove', e => {
+    if (activePointers.has(e.pointerId)) {
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    }
+    if (activePointers.size >= 2) {
+      const nextDist = pinchDistance();
+      const center = pinchCenter();
+      if (pinchStartDist > 10 && nextDist > 10 && center) {
+        const rect = canvas.getBoundingClientRect();
+        const sx = center.x - rect.left;
+        const sy = center.y - rect.top;
+        const before = screenToWorld(sx, sy);
+        cam.scale = Math.min(8, Math.max(0.08, cam.scale * (nextDist / pinchStartDist)));
+        const after = screenToWorld(sx, sy);
+        cam.x += before.x - after.x;
+        cam.y += before.y - after.y;
+        pinchStartDist = nextDist;
+        scheduleDraw();
+      }
+      return;
+    }
+
     const rect = canvas.getBoundingClientRect();
     const sx = e.clientX - rect.left;
     const sy = e.clientY - rect.top;
@@ -977,7 +1126,7 @@
       return;
     }
 
-    if (e.target !== canvas) {
+    if (e.target !== canvas || e.pointerType === 'touch') {
       if (hoveredNodeId !== null) {
         hoveredNodeId = null;
         canvas.classList.remove('is-hovering');
@@ -1004,13 +1153,17 @@
     }
   });
 
-  window.addEventListener('mouseup', e => {
+  function finishPointer(e, cancelled = false) {
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) {
+      pinchStartDist = 0;
+    }
     const wasDraggingNode = draggedNodeId;
     const wasPanning = isPanning;
     draggedNodeId = null;
     isPanning = false;
     canvas.classList.remove('is-dragging');
-    if (!wasDraggingNode && !wasPanning) return;
+    if (cancelled || (!wasDraggingNode && !wasPanning)) return;
     if (!pointerMoved && e.target === canvas) {
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
@@ -1027,7 +1180,10 @@
       }
       clearSelection();
     }
-  });
+  }
+
+  window.addEventListener('pointerup', e => finishPointer(e, false));
+  window.addEventListener('pointercancel', e => finishPointer(e, true));
 
   canvas.addEventListener('dblclick', e => {
     const rect = canvas.getBoundingClientRect();
@@ -1161,9 +1317,11 @@
     }
     if (queryGraphId && queryContextId) {
       try {
-        const res = await fetch('/api/v1/graphs/' + encodeURIComponent(queryGraphId) + '/visual-graph', {
+        const headers = await explorerHeaders();
+        const res = await fetch('/api/v1/graphs/' + formatGraphPath(queryGraphId) + '/visual-graph', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          headers,
           body: JSON.stringify({ context: queryContextId, level: 'AUTO', cycleMode: 'SCC' })
         });
         const json = await res.json();

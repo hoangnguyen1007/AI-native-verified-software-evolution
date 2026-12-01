@@ -328,7 +328,7 @@
       }
       if (refStatus) {
         refStatus.textContent = e.code === 'GITHUB_AUTH_REQUIRED'
-          ? 'Private repository or auth needed — add a RAM-only session PAT above to browse branches & PRs.'
+          ? 'Private repository or auth needed — click Sign in in the top bar (GitHub OAuth or Personal Access Token) to browse branches & PRs.'
           : (e.message || 'Could not list remote refs; connecting will use the default branch.');
       }
     }
@@ -608,6 +608,9 @@
       let checks = null;
       if (target.pullNumber) {
         checks = await api(`/github/connections/${encodeURIComponent(setupId)}/pulls/${target.pullNumber}/checks`, undefined, signal, 'GET', 10000).catch(() => null);
+      }
+      if (comparison?.communityOverlap && !window.EvoCommunityAdvisory?.renderPrCommunityOverlapCard) {
+        await window.EvoApp?.ensureGraphAssets?.().catch(() => {});
       }
       return { comparison, checks, target, setupId };
     }, [], [], undefined, (body, payload) => {

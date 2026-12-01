@@ -1044,3 +1044,34 @@ test('Run-analysis and connect input error messages stay contextual and env-free
   assert.equal(hugeExp.validWorldsExact, '1152921504606846976');
   assert.match(hugeExp.label, /1152921504606846976/);
 });
+
+test('Wave A: plain Spring condition formatter and scoreV2/sccCount trend extraction', () => {
+  assert.equal(model.formatPlainSpringCondition(''), 'Unconditional — active in all configurations.');
+  assert.equal(
+    model.formatPlainSpringCondition('property(routing.fallback.enabled)=true && profile(prod)'),
+    'Active when `routing.fallback.enabled`=true and profile "prod" is enabled'
+  );
+  assert.equal(
+    model.formatPlainSpringCondition('missingBean(com.acme.PaymentGateway)'),
+    'Active when no bean of type PaymentGateway is already registered'
+  );
+
+  const Wave3 = require('../../main/resources/web/wave3-workbench.js');
+  const jobs = [{
+    id: 'job-v2',
+    setup: 's1',
+    submittedAt: '2026-12-01T10:00:00Z',
+    result: {
+      graph: 'sha256:1111111111111111',
+      scoreV2: 88.5,
+      sccCount: 2,
+      gapCount: 3
+    }
+  }];
+  const groups = Wave3.buildSnapshotGroups(jobs, [{ id: 's1', repository: 'acme/demo' }]);
+  assert.match(groups[0].items[0].label, /Score 88\.5/);
+  const pts = Wave3.extractTrendPoints(jobs);
+  assert.equal(pts[0].score, 88.5);
+  assert.equal(pts[0].sccs, 2);
+  assert.equal(pts[0].gaps, 3);
+});

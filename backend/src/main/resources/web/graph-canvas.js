@@ -177,7 +177,7 @@
       M, state, $, api, safe, btn, card, empty, selectControl, field,
       relationshipKinds, defaultDependencyContext, labelContext, labelContextOptions,
       inspect, inspectEntity, loadTab, download, downloadBlob,
-      setRefreshGraphTheme
+      setRefreshGraphTheme, openCapturedSourceModal
     } = host;
 
     const node = card('Dependency map');
@@ -715,13 +715,38 @@
           return loadTab('architecture-chat');
         }
       });
-      const traceNode = btn('Vertical Trace', () => {
+      const traceNode = btn('Call Flow Trace', () => {
         const item = byId.get(selected.value);
         if (!item) return;
-        window.EvoBus?.emit('evo:trace-open', {
-          seedId: item.id,
-          seedKind: item.kind,
+        const targetLabel = fullLabel(item);
+        return inspect(targetLabel, 'CALL FLOW TRACE', signal => api('/graphs/' + env.graph + '/queries/vertical-trace', {
+          context: selectedContext || env.context || '',
+          seed: item.id,
+          ...(item.kind ? { seedKind: item.kind } : {}),
+          maxDepth: 4,
+          maxHops: 40,
           includeAdvisory: true
+        }, signal), [], [], undefined, (body, data) => {
+          const hops = Array.isArray(data?.hops) ? data.hops : [];
+          const summary = el('p', 'small muted',
+            hops.length
+              ? `${hops.length} trace hop${hops.length === 1 ? '' : 's'} across ${(data.layers || []).join(' → ') || 'captured layers'}${data.truncated ? ' (showing first ' + hops.length + ')' : ''}.`
+              : 'No cross-layer call hops were traced from this node in the selected scope.');
+          body.append(summary);
+          if (!hops.length) return;
+          const list = el('div', 'graph-node-list');
+          for (const hop of hops) {
+            const loc = hop.sourcePath ? `${hop.sourcePath}${hop.startLine ? ':' + hop.startLine : ''}` : (hop.layer || '');
+            const rowBtn = btn(`${hop.layer || 'LAYER'} · ${hop.label || hop.nodeId}${loc ? ' (' + loc + ')' : ''}`, () => {
+              if (hop.sourcePath && typeof openCapturedSourceModal === 'function') {
+                openCapturedSourceModal(env.graph, hop.sourcePath, hop.startLine);
+              } else if (hop.nodeId && byId.has(hop.nodeId)) {
+                selectNode(hop.nodeId, { pulse: true });
+              }
+            }, 'graph-node-link');
+            list.append(rowBtn);
+          }
+          body.append(list);
         });
       });
       spotlight.disabled = inspectButton.disabled = blastButton.disabled = askAiNode.disabled = traceNode.disabled = true;
@@ -922,6 +947,8 @@
       layerPills.append(exportPngBtn, exportSvgBtn);
 
       const hoverBar = el('div', 'evo-graph-hover-bar', 'Hover any node to preview trust tier and degree.');
+      const engineBadge = el('span', 'badge small graph-engine-badge', '');
+      engineBadge.setAttribute('aria-live', 'polite');
       const dialog = el('dialog', 'map-fullscreen');
       dialog.setAttribute('aria-label', 'Expanded dependency map');
       const openGraphExplorerNewTab = () => {
@@ -996,7 +1023,7 @@
         el('div', 'graph-stage'),
         filterChips,
         layerPills,
-        append(el('div', 'graph-stage-controls'), filter, zoom),
+        append(el('div', 'graph-stage-controls'), filter, engineBadge, zoom),
         canvas,
         hoverBar,
         append(el('div', 'map-legend'),
@@ -1145,7 +1172,9 @@
           }
         });
         activeWebgl = webgl;
-        engineBadge.textContent = webgl.getRendererKind() === 'webgl2' ? 'Renderer: WebGL2 GPU' : 'Renderer: Canvas 2D';
+        if (engineBadge) {
+          engineBadge.textContent = webgl.getRendererKind() === 'webgl2' ? 'Renderer: WebGL2 GPU' : 'Renderer: Canvas 2D';
+        }
         webgl.setData({
           nodes: visible.map(item => ({
             ...item,
@@ -1249,6 +1278,7 @@
             container: canvas, elements: initialElements, layout: layoutConfig(layout.value),
             minZoom: .06, maxZoom: 3, wheelSensitivity: .17, style: graphStyle()
           });
+          if (engineBadge) engineBadge.textContent = 'Renderer: Cytoscape';
         } catch (error) {
           stage.replaceChildren(empty('Could not draw the map', error.message), nodeList(), btn('Retry graph', () => load()));
           rail.replaceChildren(details);

@@ -41,6 +41,9 @@ public final class ArchitectureHttpServer implements AutoCloseable {
     private final int maxChatSseClients;
     private final long sseHeartbeatMillis;
     private final AtomicBoolean closed = new AtomicBoolean();
+    private final ConcurrentHashMap<String, CachedStatic> staticCache = new ConcurrentHashMap<>();
+
+    private record CachedStatic(byte[] raw, byte[] gzip, String etag, String mimeType, boolean compressible) {}
 
     public static int maxSseClientsFromEnvironment() {
         return maxSseClientsFromEnvironment(System::getenv, System::getProperty);
@@ -1063,13 +1066,22 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                     : ArchitectureQueryApi.allowedMethods(rawPath);
             headers.set("Allow", allow);
         }
-        byte[] bytes=response.body();
-        long respLen = (exchange.getRequestMethod().equals("HEAD")
-                || (bytes.length == 0 && (response.status() == 202 || response.status() == 204
-                        || (response.status() >= 300 && response.status() < 400))))
-                ? -1 : bytes.length;
+        byte[] bytes = response.body();
+        boolean isHead = "HEAD".equals(exchange.getRequestMethod());
+        boolean noBodyStatus = response.status() == 202 || response.status() == 204
+                || (response.status() >= 300 && response.status() < 400);
+        headers.set("Vary", "Accept-Encoding");
+        byte[] payload = bytes;
+        if (!isHead && !noBodyStatus && bytes.length >= 512 && acceptsGzip(exchange)) {
+            byte[] gz = gzipCompress(bytes);
+            if (gz.length < bytes.length) {
+                payload = gz;
+                headers.set("Content-Encoding", "gzip");
+            }
+        }
+        long respLen = (isHead || (payload.length == 0 && noBodyStatus)) ? -1 : payload.length;
         exchange.sendResponseHeaders(response.status(), respLen);
-        if (respLen > 0) exchange.getResponseBody().write(bytes);
+        if (respLen > 0) exchange.getResponseBody().write(payload);
     }
     private void serveStatic(HttpExchange exchange, String rawPath) throws IOException {
         if (!Set.of("GET","HEAD").contains(exchange.getRequestMethod())) {
@@ -1084,20 +1096,31 @@ public final class ArchitectureHttpServer implements AutoCloseable {
             return;
         }
         String path = rawPath.equals("/") ? "/index.html" : rawPath;
-        byte[] bytes;
-        try (var in = ArchitectureHttpServer.class.getResourceAsStream("/web" + path)) {
-            if (in == null) {
-                exchange.sendResponseHeaders(404, -1);
-                return;
+        CachedStatic cached = staticCache.get(path);
+        if (cached == null) {
+            byte[] bytes;
+            try (var in = ArchitectureHttpServer.class.getResourceAsStream("/web" + path)) {
+                if (in == null) {
+                    exchange.sendResponseHeaders(404, -1);
+                    return;
+                }
+                bytes = in.readAllBytes();
             }
-            bytes = in.readAllBytes();
+            String mime = mimeType(path);
+            boolean compressible = isCompressibleMime(mime);
+            byte[] gz = compressible ? gzipCompress(bytes) : null;
+            if (gz != null && gz.length >= bytes.length) {
+                gz = null;
+            }
+            String etag = "\"" + ContentDigest.sha256(bytes).value().replace("sha256:", "") + "\"";
+            cached = new CachedStatic(bytes, gz, etag, mime, compressible);
+            staticCache.putIfAbsent(path, cached);
         }
         var headers = exchange.getResponseHeaders();
-        headers.set("Content-Type", mimeType(path));
-        headers.set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
-        headers.set("CDN-Cache-Control", "no-store");
-        headers.set("Cloudflare-CDN-Cache-Control", "no-store");
-        headers.set("Pragma", "no-cache");
+        headers.set("Content-Type", cached.mimeType());
+        headers.set("Cache-Control", "public, max-age=300, must-revalidate");
+        headers.set("ETag", cached.etag());
+        headers.set("Vary", "Accept-Encoding");
         headers.set("X-Content-Type-Options", "nosniff");
         boolean allowGitHubAvatars = api.auth() != null
                 && (api.auth().isMultiUserMode()
@@ -1111,10 +1134,82 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                         + imgSrc
                         + "; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
-        exchange.sendResponseHeaders(200, exchange.getRequestMethod().equals("HEAD") ? -1 : bytes.length);
-        if (!exchange.getRequestMethod().equals("HEAD")) {
-            exchange.getResponseBody().write(bytes);
+        if (ifNoneMatchMatches(exchange.getRequestHeaders().get("If-None-Match"), cached.etag())) {
+            exchange.sendResponseHeaders(304, -1);
+            return;
         }
+        boolean sendGzip = cached.compressible() && cached.gzip() != null && acceptsGzip(exchange);
+        byte[] payload = sendGzip ? cached.gzip() : cached.raw();
+        if (sendGzip) {
+            headers.set("Content-Encoding", "gzip");
+        }
+        boolean isHead = "HEAD".equals(exchange.getRequestMethod());
+        exchange.sendResponseHeaders(200, isHead ? -1 : payload.length);
+        if (!isHead) {
+            exchange.getResponseBody().write(payload);
+        }
+    }
+
+    private static boolean isCompressibleMime(String mimeType) {
+        return mimeType.startsWith("text/")
+                || mimeType.startsWith("application/javascript")
+                || mimeType.startsWith("application/json")
+                || "image/svg+xml".equals(mimeType);
+    }
+
+    private static boolean acceptsGzip(HttpExchange exchange) {
+        var values = exchange.getRequestHeaders().get("Accept-Encoding");
+        if (values == null || values.isEmpty()) return false;
+        boolean matchedGzip = false;
+        for (String header : values) {
+            if (header == null) continue;
+            for (String token : header.toLowerCase(Locale.ROOT).split(",")) {
+                String[] parts = token.trim().split(";");
+                if (parts.length == 0) continue;
+                String encoding = parts[0].trim();
+                if (!"gzip".equals(encoding) && !"*".equals(encoding)) continue;
+                boolean zeroQ = false;
+                for (int i = 1; i < parts.length; i++) {
+                    String p = parts[i].trim();
+                    if (p.startsWith("q=")) {
+                        try {
+                            if (new java.math.BigDecimal(p.substring(2).trim()).signum() <= 0) {
+                                zeroQ = true;
+                            }
+                        } catch (NumberFormatException ignored) {}
+                    }
+                }
+                if ("gzip".equals(encoding)) {
+                    if (zeroQ) return false;
+                    matchedGzip = true;
+                } else if (!zeroQ) {
+                    matchedGzip = true;
+                }
+            }
+        }
+        return matchedGzip;
+    }
+
+    private static boolean ifNoneMatchMatches(List<String> ifNoneMatchHeaders, String etag) {
+        if (ifNoneMatchHeaders == null || ifNoneMatchHeaders.isEmpty() || etag == null) return false;
+        for (String header : ifNoneMatchHeaders) {
+            if (header == null) continue;
+            for (String candidate : header.split(",")) {
+                String trimmed = candidate.trim();
+                if ("*".equals(trimmed)) return true;
+                if (trimmed.startsWith("W/")) trimmed = trimmed.substring(2).trim();
+                if (etag.equals(trimmed)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static byte[] gzipCompress(byte[] raw) throws IOException {
+        var baos = new java.io.ByteArrayOutputStream(Math.max(128, raw.length / 2));
+        try (var gz = new java.util.zip.GZIPOutputStream(baos)) {
+            gz.write(raw);
+        }
+        return baos.toByteArray();
     }
     private static String mimeType(String path) {
         if (path.endsWith(".html")) return "text/html; charset=utf-8";
@@ -1135,49 +1230,27 @@ public final class ArchitectureHttpServer implements AutoCloseable {
         return parts.length == 7 && "graphs".equals(parts[3]) && "scip".equals(parts[5]) && "ingest".equals(parts[6]);
     }
 
-    private boolean isAllowedMcpOrigin(HttpExchange exchange) {
-        String host = singleValidHost(exchange.getRequestHeaders().get("Host"));
-        if (host == null) return false;
-        String hostLower = host.toLowerCase(Locale.ROOT);
-        int port = server.getAddress().getPort();
-        var allowedHosts = new HashSet<String>(Set.of(
-                "127.0.0.1:" + port,
-                "localhost:" + port,
-                "[::1]:" + port));
-        boolean wildcardBind = bindHost.equals("0.0.0.0") || bindHost.equals("::") || bindHost.equals("[::]");
-        if (!wildcardBind && !bindHost.equals("127.0.0.1") && !bindHost.equalsIgnoreCase("localhost")) {
-            String formattedBind = (bindHost.contains(":") && !bindHost.startsWith("[") ? "[" + bindHost + "]" : bindHost)
-                    .toLowerCase(Locale.ROOT);
-            allowedHosts.add(formattedBind + ":" + port);
-        }
-        boolean hostAllowed = allowedHosts.contains(hostLower) || wildcardBind;
-        if (!hostAllowed) return false;
-        var origins = exchange.getRequestHeaders().get("Origin");
-        if (origins == null || origins.isEmpty()) return true;
-        if (origins.size() != 1) return false;
-        String origin = origins.getFirst().strip().toLowerCase(Locale.ROOT);
-        var matcher = LOOPBACK_HTTP_ORIGIN.matcher(origin);
-        if (!matcher.matches()) return false;
-        String portText = matcher.group(1);
-        if (portText != null) {
-            try {
-                int originPort = Integer.parseInt(portText);
-                if (originPort < 1 || originPort > 65535) return false;
-            } catch (NumberFormatException invalid) {
-                return false;
-            }
-        }
-        return true;
+    private record OriginResolution(
+            String hostLower,
+            boolean hostAllowed,
+            boolean wildcardBind,
+            String trustedFwdProto,
+            Set<String> allowedOrigins) {
     }
 
-    private boolean isAllowedOrigin(HttpExchange exchange, boolean exemptCrossOrigin) {
+    private OriginResolution resolveOriginCheck(HttpExchange exchange, boolean includeLoopbackIpv6) {
         String host = singleValidHost(exchange.getRequestHeaders().get("Host"));
-        if (host == null) return false;
+        if (host == null) {
+            return new OriginResolution("", false, false, null, Set.of());
+        }
         String hostLower = host.toLowerCase(Locale.ROOT);
         int port = server.getAddress().getPort();
         var allowedHosts = new HashSet<String>(Set.of(
                 "127.0.0.1:" + port,
                 "localhost:" + port));
+        if (includeLoopbackIpv6) {
+            allowedHosts.add("[::1]:" + port);
+        }
         var allowedOrigins = new HashSet<String>(Set.of(
                 "http://127.0.0.1:" + port,
                 "http://localhost:" + port));
@@ -1224,7 +1297,7 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                 String canonicalFwdHost = canonicalFwdOrigin.substring(proto.length() + 3);
                 boolean matchesConfigured = allowedHosts.contains(fwdHostLower) || allowedHosts.contains(canonicalFwdHost);
                 if (publicOrigin.isPresent() && !matchesConfigured) {
-                    return false;
+                    return new OriginResolution(hostLower, false, wildcardBind, trustedFwdProto, Set.of());
                 }
                 allowedHosts.add(fwdHostLower);
                 allowedHosts.add(canonicalFwdHost);
@@ -1243,17 +1316,49 @@ public final class ArchitectureHttpServer implements AutoCloseable {
             }
         }
         boolean hostAllowed = allowedHosts.contains(hostLower) || proxyHostAllowed || (wildcardBind && publicOrigin.isEmpty());
-        if (!hostAllowed) return false;
+        return new OriginResolution(hostLower, hostAllowed, wildcardBind, trustedFwdProto, Set.copyOf(allowedOrigins));
+    }
+
+    private boolean isAllowedMcpOrigin(HttpExchange exchange) {
+        var resolved = resolveOriginCheck(exchange, true);
+        if (!resolved.hostAllowed()) return false;
+        var origins = exchange.getRequestHeaders().get("Origin");
+        if (origins == null || origins.isEmpty()) return true;
+        if (origins.size() != 1) return false;
+        String origin = origins.getFirst().strip().toLowerCase(Locale.ROOT);
+        var matcher = LOOPBACK_HTTP_ORIGIN.matcher(origin);
+        if (matcher.matches()) {
+            String portText = matcher.group(1);
+            if (portText == null) return true;
+            try {
+                int originPort = Integer.parseInt(portText);
+                return originPort >= 1 && originPort <= 65535;
+            } catch (NumberFormatException invalid) {
+                return false;
+            }
+        }
+        if (origin.equals(formatOrigin("http", resolved.hostLower()))) return true;
+        if (trustProxyHeaders && resolved.trustedFwdProto() != null
+                && origin.equals(formatOrigin(resolved.trustedFwdProto(), resolved.hostLower()))) {
+            return true;
+        }
+        return resolved.allowedOrigins().contains(origin);
+    }
+
+    private boolean isAllowedOrigin(HttpExchange exchange, boolean exemptCrossOrigin) {
+        var resolved = resolveOriginCheck(exchange, false);
+        if (!resolved.hostAllowed()) return false;
         if (exemptCrossOrigin) return true;
         var origins = exchange.getRequestHeaders().get("Origin");
         if (origins == null) return true;
         if (origins.size() != 1) return false;
         String origin = origins.getFirst().strip().toLowerCase(Locale.ROOT);
-        if (origin.equals(formatOrigin("http", hostLower))) return true;
-        if (trustProxyHeaders && trustedFwdProto != null && origin.equals(formatOrigin(trustedFwdProto, hostLower))) {
+        if (origin.equals(formatOrigin("http", resolved.hostLower()))) return true;
+        if (trustProxyHeaders && resolved.trustedFwdProto() != null
+                && origin.equals(formatOrigin(resolved.trustedFwdProto(), resolved.hostLower()))) {
             return true;
         }
-        return allowedOrigins.contains(origin);
+        return resolved.allowedOrigins().contains(origin);
     }
     static boolean acceptable(String accept) {
         if (accept==null) return true;

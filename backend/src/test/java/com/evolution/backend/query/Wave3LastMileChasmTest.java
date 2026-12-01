@@ -674,6 +674,44 @@ final class Wave3LastMileChasmTest {
         assertEquals("true", assign.get("routing.fallback.enabled"));
     }
 
+    @Test
+    void wave3QueryHelpersEmitI3TruncationMetadataWhenPassiveScanExceeds128Files() {
+        var repo = new RepositoryIdentity("repository:" + id("trunc-repo"));
+        var snap = SnapshotIdentity.from(repo, ContentDigest.sha256Utf8("trunc-snap"));
+        var rootCtx = snap.value();
+        var evidence = new ArrayList<GraphEvidence>();
+        var nodes = new ArrayList<KnowledgeGraph.Node>();
+        var snapEv = GraphEvidence.capture("repository.snapshot", Map.of("snapshot", snap));
+        evidence.add(snapEv);
+        for (int i = 0; i < 130; i++) {
+            String path = "src/main/java/com/acme/Svc" + i + ".java";
+            String src = "package com.acme;\nimport org.springframework.stereotype.Service;\n@Service\npublic class Svc" + i + " {}\n";
+            var ev = GraphEvidence.capture("source.bytes", Map.of(
+                    "document", Map.of(
+                            "path", path,
+                            "digest", ContentDigest.sha256Utf8(src).value()),
+                    "bytesBase64", Base64.getEncoder().encodeToString(src.getBytes(StandardCharsets.UTF_8))));
+            evidence.add(ev);
+            nodes.add(new KnowledgeGraph.Node(id("doc-" + i), rootCtx, "SOURCE_DOCUMENT", List.of(ev.identity())));
+        }
+        var graph = new KnowledgeGraph(
+                snap,
+                List.of(new KnowledgeGraph.Context(rootCtx, snap, Optional.empty(), snapEv.identity())),
+                nodes,
+                List.of(),
+                evidence);
+
+        var trapsView = Wave3QueryHelpers.buildSpringProxyTrapsView(graph, null, null, 200);
+        assertEquals(Boolean.TRUE, trapsView.get("truncated"));
+        assertEquals(Boolean.TRUE, trapsView.get("scanTruncated"));
+        assertEquals(128, trapsView.get("scannedFiles"));
+        assertEquals(130, trapsView.get("totalCandidateFiles"));
+        @SuppressWarnings("unchecked")
+        var gaps = (List<Map<String, Object>>) trapsView.get("capabilityGaps");
+        assertEquals(1, gaps.size());
+        assertEquals("PASSIVE_SOURCE_SCAN_LIMIT", gaps.getFirst().get("reasonCode"));
+    }
+
     private static void addDependsEdge(QueryFixture fx, String from, String to) {
         fx.addEdge(from, to);
     }

@@ -58,3 +58,33 @@ test('filterSearchMatches ranks prefix matches before substring matches', () => 
   const matches = explorer.filterSearchMatches(nodes, 'order');
   assert.deepEqual(matches.map(m => m.id), ['2', '1']);
 });
+
+test('formatGraphPath preserves sha256 colons while encoding slashes and spaces', () => {
+  assert.equal(explorer.formatGraphPath('sha256:abcdef0123456789'), 'sha256:abcdef0123456789');
+  assert.equal(explorer.formatGraphPath('sha256:abc def/ghi'), 'sha256:abc%20def%2Fghi');
+});
+
+test('applySpatialRepulsion separates 400 clustered nodes cleanly without NaN', () => {
+  const nodes = [];
+  for (let i = 0; i < 400; i++) {
+    nodes.push({
+      id: 'n' + i,
+      x: (i % 20) * 15,
+      y: Math.floor(i / 20) * 15,
+      radius: 8,
+      fx: 0,
+      fy: 0
+    });
+  }
+  explorer.applySpatialRepulsion(nodes, 3200, 680);
+  let nonZero = 0;
+  for (const n of nodes) {
+    assert.ok(Number.isFinite(n.fx) && Number.isFinite(n.fy));
+    if (n.fx !== 0 || n.fy !== 0) nonZero++;
+  }
+  assert.equal(nonZero, 400);
+  const sumFx = nodes.reduce((s, n) => s + n.fx, 0);
+  const sumFy = nodes.reduce((s, n) => s + n.fy, 0);
+  assert.ok(Math.abs(sumFx) < 1e-6);
+  assert.ok(Math.abs(sumFy) < 1e-6);
+});

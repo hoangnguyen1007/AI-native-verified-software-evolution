@@ -9,17 +9,8 @@
 <link rel="stylesheet" href="/lucian-components.css">
 <link rel="stylesheet" href="/github-auth.css">
 <link rel="stylesheet" href="/github-hub.css">
-<link rel="stylesheet" href="/github-enterprise.css">
-<link rel="stylesheet" href="/repair-studio.css">
-<link rel="stylesheet" href="/community-advisory.css">
-<link rel="stylesheet" href="/code-search.css">
-<link rel="stylesheet" href="/graph-canvas.css">
-<link rel="stylesheet" href="/dsm-matrix.css">
-<link rel="stylesheet" href="/vertical-trace.css">
-<link rel="stylesheet" href="/mcp-scip-hub.css">
 <link rel="stylesheet" href="/workbench-craft.css">
-<link rel="stylesheet" href="/wave3-workbench.css">
-<script defer src="/model.js"></script><script defer src="/evo-bus.js"></script><script defer src="/trust-badges.js"></script><script defer src="/lucian-components.js"></script><script defer src="/github-auth.js"></script><script defer src="/github-enterprise.js"></script><script defer src="/sandbox-setup.js"></script><script defer src="/repair-studio.js"></script><script defer src="/github-hub.js"></script><script defer src="/mcp-scip-hub.js"></script><script defer src="/community-advisory.js"></script><script defer src="/code-search.js"></script><script defer src="/webgl-graph-engine.js"></script><script defer src="/graph-canvas.js?v=20261201b"></script><script defer src="/dsm-matrix.js"></script><script defer src="/vertical-trace.js"></script><script defer src="/wave3-workbench.js"></script><script defer src="/app.js?v=20261201b"></script><script defer src="/ux.js"></script><script defer src="/sidebar-ux.js"></script>
+<script defer src="/model.js"></script><script defer src="/evo-bus.js"></script><script defer src="/trust-badges.js"></script><script defer src="/lucian-components.js"></script><script defer src="/github-auth.js"></script><script defer src="/github-hub.js"></script><script defer src="/app.js?v=20261201b"></script><script defer src="/ux.js"></script><script defer src="/sidebar-ux.js"></script>
 </head>
 <body class="workbench-page">
 <a class="skip-link" href="#main">Skip to content</a>
@@ -96,21 +87,40 @@
       <div class="heading-copy">
         <h1 id="repository-title" tabindex="-1">Explore your architecture</h1>
         <p id="repository-description" hidden></p>
-        <p id="result-status" role="status"></p>
+        <div class="heading-status-row">
+          <p id="result-status" role="status"></p>
+          <div id="result-limits-pill-host" class="result-limits-pill-host" hidden></div>
+        </div>
       </div>
       <div class="heading-actions" id="run-controls" hidden>
         <button id="analyze" class="button primary" disabled>Run analysis</button>
         <details class="workbench-menu" id="run-options">
           <summary>Options</summary>
           <div class="workbench-menu-items">
-            <label class="control-field" id="analysis-mode-field" hidden>
-              <span>Analysis depth</span>
-              <select id="analysis-mode" aria-describedby="analysis-mode-note">
-                <option value="FAST_ARCHITECTURE" selected>Quick analysis</option>
-                <option value="FULL">Deep analysis</option>
-              </select>
-            </label>
-            <p id="analysis-mode-note" class="small muted" hidden>Quick analysis prioritizes project structure for fast results; Deep analysis runs full resolution.</p>
+            <details id="advanced-run-options" class="advanced-run-options">
+              <summary>Advanced options</summary>
+              <div class="advanced-run-options-body">
+                <label class="control-field" id="analysis-mode-field" hidden>
+                  <span>Analysis mode</span>
+                  <select id="analysis-mode" aria-describedby="analysis-mode-note">
+                    <option value="SYNTAX_FAST">Fast syntax (SYNTAX_FAST)</option>
+                    <option value="TOPOLOGY_FAST">Fast topology (TOPOLOGY_FAST)</option>
+                    <option value="FAST_ARCHITECTURE">Quick analysis</option>
+                    <option value="FULL" selected>Deep analysis (FULL)</option>
+                  </select>
+                </label>
+                <p id="analysis-mode-note" class="small muted" hidden>Deep analysis runs full semantic and Spring resolution.</p>
+                <label class="control-field" id="projection-profile-field">
+                  <span>Projection profile</span>
+                  <select id="projection-profile" aria-describedby="projection-profile-note">
+                    <option value="strict" selected>Strict verified evidence</option>
+                    <option value="dfd-export">Microservice DFD export</option>
+                  </select>
+                </label>
+                <p id="projection-profile-note" class="small muted">Strict keeps only directly verified edges; DFD export includes service topology inference.</p>
+                <button id="analyze-force" class="button subtle" type="button">Recompute from scratch</button>
+              </div>
+            </details>
             <button id="job-compare-prev" class="button subtle" type="button" hidden>Compare with earlier run</button>
             <button id="disconnect-repo" class="button subtle" type="button" hidden>Disconnect repository…</button>
           </div>
@@ -152,6 +162,7 @@
           <p id="job-connection" role="status" hidden></p>
         </div>
         <div class="run-summary-actions">
+          <button id="resume-job" class="button primary" type="button" hidden>Retry / Resume</button>
           <button id="cancel-job" class="button danger" hidden>Cancel run</button>
         </div>
       </div>
@@ -229,6 +240,7 @@
           <button role="tab" id="tab-graph" aria-controls="architecture-views" aria-selected="false" tabindex="-1" data-tab="graph">Architecture</button>
           <button role="tab" id="tab-policy" aria-controls="review-views" aria-selected="false" tabindex="-1" data-tab="policy">Review</button>
           <button role="tab" id="tab-architecture-chat" aria-controls="panel-architecture-chat" aria-selected="false" tabindex="-1" data-tab="architecture-chat" hidden>Chat</button>
+          <button role="tab" id="tab-compare" aria-controls="panel-compare" aria-selected="false" tabindex="-1" data-tab="compare" hidden>Compare</button>
         </nav>
       </div>
 
@@ -275,6 +287,7 @@
           <section id="panel-rules" aria-label="Architecture rules" data-group-panel hidden></section>
         </section>
         <section role="tabpanel" id="panel-architecture-chat" aria-labelledby="tab-architecture-chat" tabindex="0" hidden></section>
+        <section role="tabpanel" id="panel-compare" aria-labelledby="tab-compare" tabindex="0" hidden></section>
       </div>
     </section>
     </div>

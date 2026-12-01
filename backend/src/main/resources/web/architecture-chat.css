@@ -969,3 +969,23 @@
     color: var(--wb-ink);
   }
 }
+
+.architecture-chat-citations-drawer {
+  width: 100%;
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line, var(--wb-rule));
+  background: var(--surface, var(--wb-paper));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.architecture-chat-citation-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}

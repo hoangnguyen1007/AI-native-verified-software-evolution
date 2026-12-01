@@ -321,6 +321,89 @@ class ArchitectureHttpServerTest {
         }
     }
 
+    @Test void mcpAllowsTrustedProxyOriginAndStaticAssetsServeGzipAndEtag() throws Exception {
+        var f = new QueryFixture().node("a").node("b").edge("a", "b");
+        var api = new ArchitectureQueryApi(f.store(), new PublishedReports(), ApiLimits.defaults());
+        try (var server = new ArchitectureHttpServer(api, "127.0.0.1", 0, 15_000L, true)) {
+            server.start();
+            int port = server.uri().getPort();
+
+            String mcpInitBody = CanonicalJson.write(Map.of(
+                    "jsonrpc", "2.0",
+                    "id", 1,
+                    "method", "initialize",
+                    "params", Map.of(
+                            "protocolVersion", "2025-11-25",
+                            "capabilities", Map.of(),
+                            "clientInfo", Map.of("name", "wave-a-test", "version", "1.0"))));
+            String proxyMcpOk = rawHttpPost(port, "/mcp",
+                    "Host: evoarch.tech\r\n"
+                            + "X-Forwarded-Proto: https\r\n"
+                            + "Origin: https://evoarch.tech\r\n"
+                            + "Accept: application/json, text/event-stream\r\n"
+                            + "Content-Type: application/json\r\n",
+                    mcpInitBody);
+            assertTrue(proxyMcpOk.startsWith("HTTP/1.1 200 "), proxyMcpOk);
+
+            String proxyMcpEvil = rawHttpPost(port, "/mcp",
+                    "Host: evoarch.tech\r\n"
+                            + "X-Forwarded-Proto: https\r\n"
+                            + "Origin: https://evil.example\r\n"
+                            + "Accept: application/json, text/event-stream\r\n"
+                            + "Content-Type: application/json\r\n",
+                    mcpInitBody);
+            assertTrue(proxyMcpEvil.startsWith("HTTP/1.1 403 "), proxyMcpEvil);
+            assertTrue(proxyMcpEvil.contains("FORBIDDEN_ORIGIN"), proxyMcpEvil);
+
+            var staticReq = HttpRequest.newBuilder(server.uri().resolve("/model.js"))
+                    .header("Accept-Encoding", "gzip")
+                    .GET().build();
+            var staticResp = client.send(staticReq, HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, staticResp.statusCode());
+            assertEquals("gzip", staticResp.headers().firstValue("Content-Encoding").orElse(""));
+            String etag = staticResp.headers().firstValue("ETag").orElseThrow();
+            assertEquals("public, max-age=300, must-revalidate",
+                    staticResp.headers().firstValue("Cache-Control").orElse(""));
+            try (var gzis = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(staticResp.body()))) {
+                String js = new String(gzis.readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue(js.contains("formatPlainSpringCondition"));
+            }
+
+            var notModifiedReq = HttpRequest.newBuilder(server.uri().resolve("/model.js"))
+                    .header("If-None-Match", etag)
+                    .GET().build();
+            var notModifiedResp = client.send(notModifiedReq, HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(304, notModifiedResp.statusCode());
+            assertEquals(0, notModifiedResp.body().length);
+
+            var jsonGzipReq = HttpRequest.newBuilder(server.uri().resolve("/api/v1"))
+                    .header("Accept-Encoding", "gzip")
+                    .GET().build();
+            var jsonGzipResp = client.send(jsonGzipReq, HttpResponse.BodyHandlers.ofByteArray());
+            assertEquals(200, jsonGzipResp.statusCode());
+            assertEquals("no-store", jsonGzipResp.headers().firstValue("Cache-Control").orElse(""));
+            assertEquals("gzip", jsonGzipResp.headers().firstValue("Content-Encoding").orElse(""));
+            try (var gzis = new java.util.zip.GZIPInputStream(new java.io.ByteArrayInputStream(jsonGzipResp.body()))) {
+                String json = new String(gzis.readAllBytes(), StandardCharsets.UTF_8);
+                assertTrue(json.contains("\"apiVersion\""));
+            }
+        }
+    }
+
+    private static String rawHttpPost(int port, String path, String headers, String body) throws Exception {
+        byte[] bodyBytes = body.getBytes(StandardCharsets.UTF_8);
+        try (var socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(5000);
+            String req = "POST " + path + " HTTP/1.1\r\n" + headers
+                    + "Content-Length: " + bodyBytes.length + "\r\n"
+                    + "Connection: close\r\n\r\n";
+            socket.getOutputStream().write(req.getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().write(bodyBytes);
+            socket.getOutputStream().flush();
+            return new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        }
+    }
+
     private static String rawHttpGet(int port, String path, String headers) throws Exception {
         try (var socket = new Socket("127.0.0.1", port)) {
             socket.setSoTimeout(5000);

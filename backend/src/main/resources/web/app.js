@@ -230,7 +230,7 @@
     }, 'button subtle'));
     banner.replaceChildren(main, actions);
   }
-  function resetResult() { closeJobStream(); state.discovery?.abort(); state.publication?.abort(); $('result-opening').hidden = true; clearReadiness(); clearLiveTelemetryUi(); invalidate(); state.graphFocus = null; state.explorer = null; state.metricSubject = null; state.graph = null; state.resultJob = null; state.context = ''; state.contexts = []; state.reports = []; state.contextKinds = new Map(); state.discoveryEnriched = false; state.truthTier = 'NONE'; state.previewMeta = null; state.promotedFromPreview = false; state.scoreV2Cache = new Map(); renderTruthBanner(); document.querySelectorAll('[data-spring-view]').forEach(c => c.hidden = true); const stepper = $('job-stage-stepper'); if (stepper) { stepper.hidden = true; stepper.replaceChildren(); } const gapStrip = $('job-gap-action-strip'); if (gapStrip) { gapStrip.hidden = true; gapStrip.replaceChildren(); } $('context').replaceChildren(); notifyContextsUpdated(); $('analysis-workspace').hidden = true; $('welcome').hidden = false; updateResultStatus(); }
+  function resetResult() { closeJobStream(); state.discovery?.abort(); state.publication?.abort(); $('result-opening').hidden = true; clearReadiness(); clearLiveTelemetryUi(); invalidate(); state.graphFocus = null; state.explorer = null; state.metricSubject = null; state.graph = null; state.resultJob = null; state.context = ''; state.contexts = []; state.reports = []; state.contextKinds = new Map(); state.discoveryEnriched = false; state.truthTier = 'NONE'; state.previewMeta = null; state.promotedFromPreview = false; state.scoreV2Cache = new Map(); renderTruthBanner(); renderLimitsPill(); document.querySelectorAll('[data-spring-view]').forEach(c => c.hidden = true); const stepper = $('job-stage-stepper'); if (stepper) { stepper.hidden = true; stepper.replaceChildren(); } const gapStrip = $('job-gap-action-strip'); if (gapStrip) { gapStrip.hidden = true; gapStrip.replaceChildren(); } $('context').replaceChildren(); notifyContextsUpdated(); $('analysis-workspace').hidden = true; $('welcome').hidden = false; updateResultStatus(); }
   function isOnlineOnlyMode() {
     return Boolean(state.capabilities?.onlineMode || state.capabilities?.localCheckoutAllowed === false);
   }
@@ -300,11 +300,17 @@
     }
     if ($('result-status').textContent !== message) $('result-status').textContent = message;
   }
-  function normalizeProjectionProfile() {
-    return 'strict';
+  function normalizeProjectionProfile(raw) {
+    const val = String(raw || '').trim().toLowerCase();
+    return val === 'dfd-export' ? 'dfd-export' : 'strict';
   }
-  function syncProjectionProfileSelectors() {
-    state.projectionProfile = 'strict';
+  function syncProjectionProfileSelectors(value) {
+    const normalized = normalizeProjectionProfile(value);
+    state.projectionProfile = normalized;
+    const sel = $('projection-profile');
+    if (sel && sel.value !== normalized) sel.value = normalized;
+    const cSel = $('connect-projection-profile');
+    if (cSel && cSel.value !== normalized) cSel.value = normalized;
   }
   function renderJobProfilePill() {
     const pill = $('job-profile-pill');
@@ -312,7 +318,8 @@
   }
   function syncRunControls() {
     const busy = state.submitting || (state.job && !M.terminal(state.job));
-    const unavailable = !state.online || !state.setup || Boolean(busy);
+    const viewerReadOnly = Boolean(window.EvoGitHubAuth?.isViewer?.());
+    const unavailable = !state.online || !state.setup || Boolean(busy) || viewerReadOnly;
     $('run-controls').hidden = !state.setup;
     const supportedModes = Array.isArray(state.capabilities?.analysisModes) ? state.capabilities.analysisModes : [];
     const modeSelect = $('analysis-mode');
@@ -326,8 +333,10 @@
     $('analysis-mode-field').hidden = supportedModes.length <= 1;
     modeSelect.disabled = unavailable;
     const modeNotes = {
+      SYNTAX_FAST: 'Ultra-fast syntax scan for instant map and chat exploration.',
+      TOPOLOGY_FAST: 'Fast service topology and endpoint extraction across polyglot repos.',
       FAST_ARCHITECTURE: 'See the project structure sooner.',
-      FULL: 'Check dependencies and framework behavior in more detail.'
+      FULL: 'Check dependencies, Spring conditions, and architecture rules in full detail.'
     };
     const activeNote = modeNotes[modeSelect.value] || '';
     const modeNoteEl = $('analysis-mode-note');
@@ -335,23 +344,33 @@
       modeNoteEl.textContent = activeNote;
       modeNoteEl.hidden = $('analysis-mode-field').hidden || !activeNote;
     }
+    const supportedProfiles = Array.isArray(state.capabilities?.projectionProfiles) ? state.capabilities.projectionProfiles : ['strict', 'dfd-export'];
     const profileField = $('projection-profile-field');
-    if (profileField) profileField.hidden = true;
+    if (profileField) profileField.hidden = supportedProfiles.length <= 1;
     const profileNote = $('projection-profile-note');
-    if (profileNote) profileNote.hidden = true;
+    if (profileNote) profileNote.hidden = supportedProfiles.length <= 1;
+    const profileSel = $('projection-profile');
+    if (profileSel) profileSel.disabled = unavailable;
     const recoveryNote = $('artifact-recovery-note');
     if (recoveryNote) recoveryNote.hidden = true;
     const forceBtn = $('analyze-force');
     if (forceBtn) {
-      forceBtn.hidden = true;
-      forceBtn.disabled = true;
+      forceBtn.hidden = viewerReadOnly;
+      forceBtn.disabled = unavailable;
     }
     $('analyze').disabled = unavailable;
+    $('analyze').title = viewerReadOnly ? 'Read-only Viewer role' : '';
     $('analyze').classList.toggle('is-busy', Boolean(busy));
     $('analyze').setAttribute('aria-busy', String(Boolean(busy)));
     $('analyze').textContent = state.retry && !state.submitting ? 'Retry submission' : busy ? 'Running…' : 'Run analysis';
-    $('disconnect-repo').hidden = !state.connections.some(connection => connection.setup === state.setup);
-    $('disconnect-repo').disabled = Boolean(busy);
+    $('disconnect-repo').hidden = viewerReadOnly || !state.connections.some(connection => connection.setup === state.setup);
+    $('disconnect-repo').disabled = Boolean(busy) || viewerReadOnly;
+    const resumeBtn = $('resume-job');
+    if (resumeBtn) {
+      const canResume = Boolean(state.job && ['FAILED', 'CANCELLED', 'TIMED_OUT'].includes(state.job.state) && !busy && !viewerReadOnly);
+      resumeBtn.hidden = !canResume;
+      resumeBtn.disabled = !canResume;
+    }
     syncResultOptions();
   }
   function cleanRepoName(setupId, conn, setup) {
@@ -425,6 +444,16 @@
     renderSidebar();
     syncResultOptions();
   }
+  function applyViewerRoleGuards() {
+    const viewerReadOnly = Boolean(window.EvoGitHubAuth?.isViewer?.());
+    document.querySelectorAll('[data-action="connect"]').forEach(btnEl => {
+      btnEl.disabled = viewerReadOnly;
+      btnEl.hidden = viewerReadOnly;
+      btnEl.title = viewerReadOnly ? 'Read-only Viewer role' : '';
+    });
+    syncRunControls();
+    renderLimitsPill();
+  }
   async function connectServer() {
     notice('');
     try {
@@ -438,6 +467,10 @@
         syncProjectionProfileSelectors(state.projectionProfile);
       }
       const authState = await window.EvoGitHubAuth?.refreshAuth?.({ notifyOnChange: false });
+      applyViewerRoleGuards();
+      if (state.capabilities.githubEnterpriseEnabled) {
+        void ensureGitHubEnterpriseAssets().catch(() => {});
+      }
       window.EvoGitHubHub?.syncConnectTabsVisibility?.();
       if ($('view-insights')) $('view-insights').hidden = !state.capabilities.architectureInsightsEnabled;
       $('tab-architecture-chat').hidden = !state.capabilities.architectureChatEnabled;
@@ -648,6 +681,24 @@
       item.submittedAt < job.submittedAt && item.result?.graph && item.result.graph !== job.result.graph);
     return older?.result?.graph || null;
   }
+  function distinctSnapshotsForSetup(setupId = state.setup) {
+    if (!setupId) return [];
+    const seen = new Set();
+    const out = [];
+    for (const job of state.jobs || []) {
+      if (job.setup !== setupId || !job.result?.graph) continue;
+      if (seen.has(job.result.graph)) continue;
+      seen.add(job.result.graph);
+      out.push(job);
+    }
+    return out;
+  }
+  function syncCompareTabVisibility() {
+    const tab = $('tab-compare');
+    if (!tab) return;
+    const enoughSnapshots = distinctSnapshotsForSetup().length >= 2;
+    tab.hidden = !enoughSnapshots;
+  }
   function syncResultOptions() {
     const button = $('job-compare-prev');
     const job = state.resultJob;
@@ -658,6 +709,7 @@
       const repository = state.setups.find(setup => setup.id === job.setup)?.repository;
       location.hash = M.buildCompareHash({ left: previous, right: job.result.graph, repo: repository?.value ?? repository });
     } : null;
+    syncCompareTabVisibility();
     $('run-options').hidden = $('analysis-mode-field').hidden && $('disconnect-repo').hidden && button.hidden;
   }
   function renderLiveTelemetry(job, progress = null) {
@@ -693,6 +745,11 @@
     }
     $('cancel-job').hidden = true;
     $('cancel-job').disabled = true;
+    const resumeBtn = $('resume-job');
+    if (resumeBtn) {
+      resumeBtn.hidden = true;
+      resumeBtn.disabled = true;
+    }
     const details = $('run-details');
     details.dataset.job = '__submitting__';
     details.open = true;
@@ -1362,6 +1419,7 @@
     state.promotedFromPreview = promotedFromPreview;
     state.scoreV2Cache = new Map();
     renderTruthBanner();
+    renderLimitsPill();
     void window.EvoGitHubEnterprise?.loadCodeowners?.(graph);
     state.reportIds = [...new Set([...(publication.result.reports ?? []), ...(discovery.reports ?? [])])];
     state.reportIndexLoaded = !fromReceipt;
@@ -1419,7 +1477,75 @@
     notifyContextsUpdated();
   }
   function resultHasLimits() {
-    return false;
+    const job = state.resultJob;
+    if (!job) return false;
+    return job.state === 'PARTIAL'
+      || Number(job.result?.gapCount || 0) > 0
+      || Number(job.result?.inputProblemCount || 0) > 0;
+  }
+  function renderLimitsPill() {
+    const host = $('result-limits-pill-host');
+    if (!host) return;
+    const job = state.resultJob;
+    if (!job || !resultHasLimits()) {
+      host.hidden = true;
+      host.replaceChildren();
+      return;
+    }
+    host.hidden = false;
+    const totalGaps = Number(job.result?.gapCount || 0);
+    const details = el('details', 'evo-limits-pill');
+    const summary = el('summary', 'evo-limits-pill-trigger');
+    const labelSpan = el('span', '', totalGaps > 0
+      ? `Partial · ${totalGaps.toLocaleString()} gap${totalGaps === 1 ? '' : 's'}`
+      : 'Partial coverage');
+    summary.append(labelSpan);
+    const pop = el('div', 'evo-limits-popover');
+    const body = el('div', 'evo-limits-popover-body', 'Loading coverage causes…');
+    const actions = el('div', 'evo-limits-popover-actions');
+    const jobMode = String(job.mode || 'FULL').toUpperCase();
+    if (jobMode !== 'FULL' && !window.EvoGitHubAuth?.isViewer?.()) {
+      actions.append(btn('Run Deep Analysis (FULL)', () => {
+        details.open = false;
+        const modeSel = $('analysis-mode');
+        if (modeSel) modeSel.value = 'FULL';
+        return submit(false);
+      }, 'button primary'));
+    }
+    actions.append(btn('View details', () => {
+      details.open = false;
+      return loadTab('coverage', { focus: true });
+    }, 'button subtle'));
+    pop.append(body, actions);
+    details.append(summary, pop);
+    let loaded = false;
+    const loadCoverageSummary = async () => {
+      if (loaded || !job.id || !state.capabilities?.analysisCoverageEnabled) return;
+      loaded = true;
+      try {
+        const cov = await api('/analysis/jobs/' + job.id + '/coverage', undefined, state.publication?.signal);
+        const reasons = M.gapRemediationActions ? M.gapRemediationActions(cov.topReasons || []) : [];
+        if (reasons.length) {
+          labelSpan.textContent = `Partial · ${reasons.length} root cause${reasons.length === 1 ? '' : 's'}`;
+        }
+        const ul = el('ul', 'evo-limits-cause-list');
+        for (const r of reasons.slice(0, 4)) {
+          ul.append(append(el('li'),
+            el('strong', '', `${r.title} (${Number(r.count || 0).toLocaleString()})`),
+            el('span', 'small muted', r.action || '')));
+        }
+        body.replaceChildren(ul.childElementCount ? ul : el('p', 'small muted', `${totalGaps.toLocaleString()} capability limit(s) recorded in this run.`));
+      } catch (_) {
+        body.replaceChildren(el('p', 'small muted', `${totalGaps.toLocaleString()} recorded capability limit(s). Open Analysis limits for details.`));
+      }
+    };
+    details.addEventListener('toggle', () => {
+      if (details.open) void loadCoverageSummary();
+    });
+    if (state.capabilities?.analysisCoverageEnabled && job.id) {
+      void loadCoverageSummary();
+    }
+    host.replaceChildren(details);
   }
   function contextRecord(identity) {
     return state.contexts?.find(c => c.identity === identity) || { identity };
@@ -2093,7 +2219,6 @@
     return false;
   }
   async function loadTab(tab, opts = {}) {
-    if (tab === 'coverage') tab = 'overview';
     const panel = $('panel-' + tab);
     if (!panel) return;
     invalidate(Boolean(opts.keepInspector)); state.tab = tab; const epoch = state.epoch;
@@ -2105,7 +2230,7 @@
       control.tabIndex = selected ? 0 : -1;
     }
     $('search-form').hidden = tab !== 'structure';
-    $('view-coverage').hidden = true;
+    $('view-coverage').hidden = !resultHasLimits();
     for (const option of document.querySelectorAll('.view-links [data-open-tab]')) {
       if (option.dataset.openTab === (tab === 'rules' ? 'policy' : tab)) option.setAttribute('aria-current', 'page');
       else option.removeAttribute('aria-current');
@@ -2899,6 +3024,28 @@
       const leftCol = el('div');
       leftCol.append(showcase);
 
+      if (v2.status === 'WITHHELD' || numericScore == null) {
+        const jobMode = String(state.resultJob?.mode || 'FULL').toUpperCase();
+        const reasonList = Array.isArray(v2.reasons) && v2.reasons.length ? v2.reasons.join(' · ') : '';
+        const modeHint = jobMode !== 'FULL'
+          ? `Health score is withheld because this snapshot ran in ${jobMode} mode without full semantic/classpath resolution.`
+          : (reasonList
+            ? `Health score is withheld: ${reasonList}.`
+            : 'Health score is withheld because required dependency or policy evidence was incomplete.');
+        const banner = el('div', 'evo-withheld-banner');
+        banner.append(
+          el('p', 'small', modeHint),
+          jobMode !== 'FULL' && !window.EvoGitHubAuth?.isViewer?.()
+            ? btn('Run Deep Analysis (FULL)', () => {
+                const modeSel = $('analysis-mode');
+                if (modeSel) modeSel.value = 'FULL';
+                return submit(false);
+              }, 'button primary')
+            : (resultHasLimits() ? btn('View analysis limits', () => loadTab('coverage', { focus: true }), 'button subtle') : null)
+        );
+        leftCol.append(banner);
+      }
+
       const hero = append(el('div', 'evo-v2-hero is-single'), leftCol);
 
       // Architecture Dimensions
@@ -3169,15 +3316,48 @@
   }
 
   let architectureChatAssets;
+  let graphAssets;
+  let repairStudioAssets;
+  let githubEnterpriseAssets;
+  function ensureGraphAssets() {
+    if (window.EvoGraphCanvas?.renderView) return Promise.resolve();
+    graphAssets ??= Promise.all([
+      loadToolAsset('link', '/graph-canvas.css?v=20261201b'),
+      loadToolAsset('link', '/community-advisory.css?v=20261201b'),
+      loadToolAsset('script', '/community-advisory.js?v=20261201b'),
+      loadToolAsset('script', '/webgl-graph-engine.js?v=20261201b')
+    ]).then(() => loadToolAsset('script', '/graph-canvas.js?v=20261201b'))
+      .catch(error => { graphAssets = null; throw error; });
+    return graphAssets;
+  }
+  function ensureRepairStudioAssets() {
+    if (window.EvoRepairStudio?.mount && window.EvoSandboxSetup?.renderPanel) return Promise.resolve();
+    repairStudioAssets ??= Promise.all([
+      loadToolAsset('link', '/repair-studio.css?v=20261201b'),
+      loadToolAsset('script', '/sandbox-setup.js?v=20261201b'),
+      loadToolAsset('script', '/repair-studio.js?v=20261201b')
+    ]).catch(error => { repairStudioAssets = null; throw error; });
+    return repairStudioAssets;
+  }
+  function ensureGitHubEnterpriseAssets() {
+    if (window.EvoGitHubEnterprise) return Promise.resolve();
+    githubEnterpriseAssets ??= Promise.all([
+      loadToolAsset('link', '/github-enterprise.css?v=20261201b'),
+      loadToolAsset('script', '/github-enterprise.js?v=20261201b')
+    ]).catch(error => { githubEnterpriseAssets = null; throw error; });
+    return githubEnterpriseAssets;
+  }
   async function askAboutFinding(item, report, env) {
     if (env.graph !== state.graph || env.context !== state.context) return;
     state.chatFinding = { item, report, graph: env.graph, context: env.context };
     await loadTab('architecture-chat');
     $('panel-architecture-chat').querySelector('textarea')?.focus();
   }
-  function openChatRepairDraft(env, prompt) {
+  async function openChatRepairDraft(env, prompt) {
     if (env.signal.aborted || env.graph !== state.graph || env.context !== state.context
-        || M.isPreliminaryTier(state.truthTier) || !window.EvoRepairStudio?.mount) return;
+        || M.isPreliminaryTier(state.truthTier)) return;
+    await ensureRepairStudioAssets();
+    if (env.signal.aborted || !window.EvoRepairStudio?.mount) return;
     const connection = state.connections.find(item => item.setup === env.setup);
     const setup = state.setups.find(item => item.id === env.setup);
     let repairSignal;
@@ -3620,6 +3800,10 @@
           'Preliminary structure is currently loaded. Policy checks, diagnosis, and repair actions unlock automatically when deep semantic analysis completes.'));
         return node;
       }
+      await ensureRepairStudioAssets();
+      if (state.capabilities?.githubEnterpriseEnabled) {
+        void ensureGitHubEnterpriseAssets().catch(() => {});
+      }
       const conn = state.connections.find(c => c.setup === env.setup);
       const setupRec = state.setups.find(s => s.id === env.setup);
       const isGh = Boolean(window.EvoGitHubHub?.isGitHubConnection?.(conn, setupRec));
@@ -3742,16 +3926,52 @@
       const toolbar = append(el('div', 'toolbar'),
         ctxSelect ? field('Spring context', ctxSelect) : null,
         field('View', select));
-      node.append(pills, toolbar);
+      const plainSummary = el('div', 'evo-spring-plain-summary');
+      const diagnosticsBanner = el('div', 'evo-spring-diagnostics-host');
+      node.append(pills, toolbar, plainSummary, diagnosticsBanner);
       const results = el('div');
       node.append(results);
       let version = 0;
+      async function loadPlainDiagnostics(queryCtx, current) {
+        try {
+          const [truthRes, proxyRes] = await Promise.all([
+            api('/graphs/' + env.graph + '/spring-truth-regions', { context: queryCtx, limit: 8 }, env.signal).catch(() => null),
+            api('/graphs/' + env.graph + '/spring-proxy-traps', { context: queryCtx, limit: 6 }, env.signal).catch(() => null)
+          ]);
+          if (env.signal.aborted || current !== version) return;
+          const regions = Array.isArray(truthRes?.regions) ? truthRes.regions : [];
+          const condRegions = regions.filter(r => r.truth === 'MAY' || r.predicate);
+          plainSummary.replaceChildren();
+          if (condRegions.length) {
+            const list = el('ul', 'evo-spring-plain-list');
+            for (const r of condRegions.slice(0, 4)) {
+              const beanLabel = r.beanName || r.beanType?.split('.').pop() || M.shortDigest(r.definitionId || r.identity);
+              const sentence = M.formatPlainSpringCondition ? M.formatPlainSpringCondition(r.predicate) : (r.predicate || 'Conditional');
+              list.append(append(el('li'),
+                el('strong', '', `${beanLabel} (${r.truth || 'MAY'}): `),
+                el('span', 'muted', sentence)));
+            }
+            plainSummary.append(el('h3', 'small', 'Plain-language bean conditions'), list);
+          }
+          diagnosticsBanner.replaceChildren();
+          if (proxyRes && Number(proxyRes.totalFindings || 0) > 0) {
+            const warnCard = el('div', 'rs-inline-notice is-warn');
+            const first = proxyRes.findings?.[0];
+            warnCard.append(
+              el('strong', '', `${proxyRes.totalFindings} Spring AOP / proxy trap${proxyRes.totalFindings === 1 ? '' : 's'} detected`),
+              el('p', 'small', first?.explanation || first?.message || 'Review CGLIB / JDK dynamic proxy compatibility and self-invocation warnings in Findings.')
+            );
+            diagnosticsBanner.append(warnCard);
+          }
+        } catch (_) {}
+      }
       async function load() {
         syncPills();
         const current = ++version, category = select.value, target = el('div');
         results.replaceChildren(skeleton(3));
         try {
           const queryCtx = ctxSelect ? ctxSelect.value : activeCtx;
+          void loadPlainDiagnostics(queryCtx, current);
           await pagedList(target, env, cursor => env.query(
             category === 'configurations' ? 'configurations' : 'spring',
             category === 'configurations' ? {} : {
@@ -3892,14 +4112,37 @@
       }); return node;
     },
     async graph(env) {
+      await ensureGraphAssets();
       if (window.EvoGraphCanvas?.renderView) {
         return window.EvoGraphCanvas.renderView(env, {
           M, state, $, api, safe, btn, card, empty, selectControl, field,
           relationshipKinds, defaultDependencyContext, labelContext, labelContextOptions,
-          inspect, inspectEntity, loadTab, download, downloadBlob, setRefreshGraphTheme
+          inspect, inspectEntity, loadTab, download, downloadBlob, setRefreshGraphTheme,
+          openCapturedSourceModal
         });
       }
       return empty('Dependency map unavailable', 'The graph canvas module could not be loaded.');
+    },
+    compare(env) {
+      const snaps = distinctSnapshotsForSetup(env.setup || state.setup);
+      if (snaps.length < 2) {
+        return empty('Compare snapshots', 'Run at least two distinct analyses on this repository to compare architectural snapshots.');
+      }
+      const leftSel = selectControl('Baseline snapshot', snaps.map(j => [
+        j.result.graph,
+        `${new Date(j.submittedAt).toLocaleString()} · ${M.shortDigest(j.result.graph)}`
+      ]), snaps[1].result.graph);
+      const rightSel = selectControl('Target snapshot', snaps.map(j => [
+        j.result.graph,
+        `${new Date(j.submittedAt).toLocaleString()} · ${M.shortDigest(j.result.graph)}`
+      ]), snaps[0].result.graph);
+      const box = card('Compare repository snapshots', 'Inspect structural drift, new/resolved violations, and Health Score v2 deltas between two captured runs.');
+      const launch = btn('Open side-by-side comparison', () => {
+        const repository = state.setups.find(s => s.id === (env.setup || state.setup))?.repository;
+        location.hash = M.buildCompareHash({ left: leftSel.value, right: rightSel.value, repo: repository?.value ?? repository });
+      }, 'button primary');
+      box.append(append(el('div', 'toolbar'), field('Baseline', leftSel), field('Target', rightSel), launch));
+      return box;
     },
     async dsm(env) {
       if (window.EvoDsmMatrix?.renderView) {
@@ -4238,7 +4481,27 @@
   $('context-picker-shell')?.addEventListener('focusin', labelContextOptions);
   $('context-picker-shell')?.addEventListener('pointerenter', labelContextOptions);
   $('analyze').addEventListener('click', () => safe(() => submit()));
+  window.EvoGitHubAuth?.onChange?.(() => applyViewerRoleGuards());
   $('analyze-force')?.addEventListener('click', () => safe(() => submit(true)));
+  $('resume-job')?.addEventListener('click', () => safe(async () => {
+    const id = state.job?.id, generation = state.pollGeneration;
+    if (!id) return;
+    const btnEl = $('resume-job');
+    if (btnEl) btnEl.disabled = true;
+    try {
+      const job = await api('/analysis/jobs/' + id + '/resume', {}, undefined, 'POST', 15000);
+      if (state.pollGeneration === generation) await selectJob(job, true);
+      await refreshHistory();
+    } catch (err) {
+      if (err?.code === 'SETUP_CONFIGURATION_CHANGED' || err?.code === 'JOB_ALREADY_PUBLISHED') {
+        await submit(false);
+        return;
+      }
+      notice(err?.message || 'Could not resume analysis job.', true);
+    } finally {
+      syncRunControls();
+    }
+  }));
   $('cancel-job').addEventListener('click', () => safe(async () => {
     const id = state.job?.id, generation = state.pollGeneration; if (!id) return;
     const job = await api('/analysis/jobs/' + id + '/cancel', {});
@@ -4390,7 +4653,7 @@
       return window.EvoMcpScipHub?.openScipDrawer?.(api, { graphId: state.graph, contextId: state.context });
     }
   };
-  window.EvoApp = { state, api, inspect, loadTab, selectRepo, selectJob, configureRules, inspectFinding, inspectDiagnosis, inspectRepairProposal, inspectRepairVerification, downloadBlob, connectAndAnalyze, submit };
+  window.EvoApp = { state, api, inspect, loadTab, selectRepo, selectJob, configureRules, inspectFinding, inspectDiagnosis, inspectRepairProposal, inspectRepairVerification, downloadBlob, connectAndAnalyze, submit, ensureGraphAssets, ensureRepairStudioAssets, ensureGitHubEnterpriseAssets };
   if (window.EvoBus) {
     window.EvoBus.on('evo:canvas-focus', payload => {
       if (!state.graph || !payload) return;

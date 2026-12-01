@@ -272,9 +272,11 @@ public final class Wave3QueryHelpers {
 
         String detectionSource = "CANONICAL_GRAPH";
         List<Map<String, Object>> allFindings = persisted;
+        PassiveScanResult<List<Map<String, Object>>> passiveScan = null;
         if (allFindings.isEmpty()) {
             detectionSource = "CAPTURED_SOURCE_PASSIVE";
-            allFindings = scanCapturedJavaForProxyTraps(graph, proxyModeTruth);
+            passiveScan = scanCapturedJavaForProxyTraps(graph, proxyModeTruth);
+            allFindings = passiveScan.value();
         }
 
         var countsByRule = new TreeMap<String, Integer>();
@@ -289,6 +291,11 @@ public final class Wave3QueryHelpers {
             }
         }
 
+        boolean scanTruncated = passiveScan != null && passiveScan.truncatedByScanLimit();
+        var capabilityGaps = scanTruncated
+                ? List.of(passiveScanGap("spring-proxy-traps", passiveScan.scannedFiles(), passiveScan.totalCandidateFiles()))
+                : List.<Map<String, Object>>of();
+
         var out = new LinkedHashMap<String, Object>();
         out.put("schema", "evo.spring-proxy-traps:v1");
         out.put("trustTier", "SPRING_SAT");
@@ -301,7 +308,14 @@ public final class Wave3QueryHelpers {
         out.put("totalFindings", allFindings.size());
         out.put("matchedFindings", filtered.size());
         out.put("countsByRule", Collections.unmodifiableMap(countsByRule));
-        out.put("truncated", filtered.size() > limit);
+        out.put("truncated", filtered.size() > limit || scanTruncated);
+        out.put("scanTruncated", scanTruncated);
+        if (passiveScan != null) {
+            out.put("scannedFiles", passiveScan.scannedFiles());
+            out.put("totalCandidateFiles", passiveScan.totalCandidateFiles());
+            out.put("scanLimit", MAX_PASSIVE_SOURCE_SCAN);
+        }
+        out.put("capabilityGaps", capabilityGaps);
         out.put("findings", filtered.size() > limit ? List.copyOf(filtered.subList(0, limit)) : List.copyOf(filtered));
         return Collections.unmodifiableMap(out);
     }
@@ -314,7 +328,8 @@ public final class Wave3QueryHelpers {
             int limit) {
         Objects.requireNonNull(graph, "graph");
         var callGraph = FailCloseResilienceAnalyzer.extractCallGraph(graph);
-        var summaries = collectCapturedErrorSummaries(graph);
+        var summaryScan = collectCapturedErrorSummaries(graph);
+        var summaries = summaryScan.value();
         var singleHop = FailCloseResilienceAnalyzer.analyze(graph, summaries);
         var blast = FailCloseResilienceAnalyzer.analyzeTransitiveBlastRadius(
                 singleHop, callGraph, retryMultipliers, maxHops);
@@ -390,6 +405,10 @@ public final class Wave3QueryHelpers {
                 .map(FailCloseResilienceAnalyzer::gapToView)
                 .toList());
 
+        var scanGaps = summaryScan.truncatedByScanLimit()
+                ? List.of(passiveScanGap("fail-close-cascade", summaryScan.scannedFiles(), summaryScan.totalCandidateFiles()))
+                : List.<Map<String, Object>>of();
+
         var out = new LinkedHashMap<String, Object>();
         out.put("schema", "evo.fail-close-cascade:v1");
         out.put("trustTier", singleHop.trustTier().name());
@@ -404,6 +423,12 @@ public final class Wave3QueryHelpers {
         out.put("cascadeChains", List.copyOf(chains));
         out.put("retryStormChainCount", retryChains.size());
         out.put("retryStormChains", List.copyOf(retryChains));
+        out.put("truncated", summaryScan.truncatedByScanLimit());
+        out.put("scanTruncated", summaryScan.truncatedByScanLimit());
+        out.put("scannedFiles", summaryScan.scannedFiles());
+        out.put("totalCandidateFiles", summaryScan.totalCandidateFiles());
+        out.put("scanLimit", MAX_PASSIVE_SOURCE_SCAN);
+        out.put("capabilityGaps", scanGaps);
         return Collections.unmodifiableMap(out);
     }
 
@@ -870,7 +895,27 @@ public final class Wave3QueryHelpers {
                 : SpringProxyTrapDetector.ProxyModeTruth.MAY_BOTH_MODES;
     }
 
-    private static List<Map<String, Object>> scanCapturedJavaForProxyTraps(
+    private record PassiveScanResult<T>(
+            T value,
+            int scannedFiles,
+            int totalCandidateFiles,
+            boolean truncatedByScanLimit) {
+    }
+
+    private static Map<String, Object> passiveScanGap(String surface, int scannedFiles, int totalCandidateFiles) {
+        var gap = new LinkedHashMap<String, Object>();
+        gap.put("reasonCode", "PASSIVE_SOURCE_SCAN_LIMIT");
+        gap.put("category", "OPERATIONAL_BOUND");
+        gap.put("surface", surface);
+        gap.put("scannedFiles", scannedFiles);
+        gap.put("totalCandidateFiles", totalCandidateFiles);
+        gap.put("scanLimit", MAX_PASSIVE_SOURCE_SCAN);
+        gap.put("message", "Passive fallback scan inspected " + scannedFiles + " of " + totalCandidateFiles
+                + " candidate source files (limit " + MAX_PASSIVE_SOURCE_SCAN + "); remaining files were not scanned.");
+        return Collections.unmodifiableMap(gap);
+    }
+
+    private static PassiveScanResult<List<Map<String, Object>>> scanCapturedJavaForProxyTraps(
             KnowledgeGraph graph,
             SpringProxyTrapDetector.ProxyModeTruth proxyModeTruth) {
         var index = CapturedFileIndex.forGraph(graph);
@@ -879,11 +924,13 @@ public final class Wave3QueryHelpers {
         var parser = new JavaParser(new ParserConfiguration().setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21));
 
         int scanned = 0;
+        int totalCandidates = 0;
         for (var entry : index.entries()) {
             if (!"java".equals(entry.language())) continue;
-            if (scanned >= MAX_PASSIVE_SOURCE_SCAN) break;
             var read = index.read(graph, entry.path(), 1, 1500);
             if (!read.found() || read.content() == null || !hasSpringProxyHint(read.content())) continue;
+            totalCandidates++;
+            if (scanned >= MAX_PASSIVE_SOURCE_SCAN) continue;
             scanned++;
             try {
                 var parsed = parser.parse(read.content());
@@ -894,7 +941,7 @@ public final class Wave3QueryHelpers {
             }
         }
         if (beanClasses.isEmpty()) {
-            return List.of();
+            return new PassiveScanResult<>(List.of(), scanned, totalCandidates, totalCandidates > scanned);
         }
         var result = SpringProxyTrapDetector.detectVariabilityAware(
                 graph.snapshot(),
@@ -908,7 +955,8 @@ public final class Wave3QueryHelpers {
             m.put("proxyModeTruth", proxyModeTruth.name());
             list.add(Collections.unmodifiableMap(m));
         }
-        return list;
+        return new PassiveScanResult<>(Collections.unmodifiableList(list), scanned, totalCandidates,
+                totalCandidates > scanned);
     }
 
     private static void collectProxyCandidates(
@@ -977,17 +1025,19 @@ public final class Wave3QueryHelpers {
         }
     }
 
-    private static Map<String, List<FailCloseResilienceAnalyzer.MethodErrorSummary>> collectCapturedErrorSummaries(
+    private static PassiveScanResult<Map<String, List<FailCloseResilienceAnalyzer.MethodErrorSummary>>> collectCapturedErrorSummaries(
             KnowledgeGraph graph) {
         var index = CapturedFileIndex.forGraph(graph);
         var byMethod = new HashMap<String, List<FailCloseResilienceAnalyzer.MethodErrorSummary>>();
         int scanned = 0;
+        int totalCandidates = 0;
         for (var entry : index.entries()) {
-            if (scanned >= MAX_PASSIVE_SOURCE_SCAN) break;
             String lang = entry.language();
             if (!"java".equals(lang) && !"go".equals(lang)) continue;
             var read = index.read(graph, entry.path(), 1, 1200);
             if (!read.found() || read.content() == null || read.content().isBlank()) continue;
+            totalCandidates++;
+            if (scanned >= MAX_PASSIVE_SOURCE_SCAN) continue;
             scanned++;
             try {
                 List<FailCloseResilienceAnalyzer.MethodErrorSummary> list = "java".equals(lang)
@@ -1000,7 +1050,7 @@ public final class Wave3QueryHelpers {
                 // Skip unparseable file safely
             }
         }
-        return byMethod;
+        return new PassiveScanResult<>(byMethod, scanned, totalCandidates, totalCandidates > scanned);
     }
 
     private static boolean hasSpringProxyHint(String content) {

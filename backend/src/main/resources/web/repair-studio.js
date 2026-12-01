@@ -205,6 +205,13 @@
     const left = el('div', 'rs-verdict-main');
     const isolationBackend = report?.isolationBackend || report?.sandbox?.isolationMode || '';
     const rtsPill = renderRtsBadge(report);
+    const configOnlyGate = report?.preEditConfigGate?.decision === 'CONFIG_ONLY_RESOLUTION' || report?.decision === 'CONFIG_ONLY_RESOLUTION';
+    const compilePassed = build.executed !== false && (build.compiled === true || build.compileExit === 0)
+      && Number(tests.failed ?? tests.testsFailed ?? 0) + Number(tests.errors ?? tests.testsErrors ?? 0) === 0;
+    const safeRefactorPassed = Boolean(
+      report?.astPurity?.passed || report?.astRefactoringPurity?.equivalent ||
+      (trust.verdict === 'VERIFIED' && countOf(vDelta.introduced) === 0)
+    );
     left.append(
       append(el('div', 'rs-verdict-badges'),
         el('span', 'badge ' + (trust.verdictTone === 'good' ? 'good' : trust.verdictTone === 'bad' ? 'bad' : 'warn'), trust.verdictShort),
@@ -212,11 +219,20 @@
         isolationBackend ? el('span', 'badge', 'Sandbox: ' + isolationBackend) : null,
         rtsPill
       ),
+      append(el('div', 'rs-verdict-badges rs-dev-trust-strip'),
+        el('span', 'badge ' + (compilePassed ? 'good' : 'warn'), compilePassed ? 'Compiles & Tests ✓' : 'Compiles & Tests: Check'),
+        el('span', 'badge ' + (safeRefactorPassed ? 'good' : 'warn'), safeRefactorPassed ? 'Safe Refactoring ✓' : 'Safe Refactoring: Review'),
+        configOnlyGate ? el('span', 'badge good', 'Config-only fix available') : null
+      ),
       el('strong', 'rs-verdict-headline', trust.verdictLabel),
       el('p', 'small muted', report?.executiveSummary || trust.trustSummary)
     );
     banner.append(left);
     card.append(banner);
+    if (configOnlyGate) {
+      card.append(el('div', 'rs-inline-notice is-good',
+        'Config-only fix available — only a 1-line configuration update is needed before editing Java source code.'));
+    }
 
     // 4-Tile KPI Grid
     const kpiGrid = el('div', 'rs-kpi-grid');
@@ -778,9 +794,13 @@
           } catch (err) {
             if (!env.signal.aborted) statusLine.textContent = err.message || 'Could not generate patch.';
           } finally {
-            genBtn.disabled = false;
+            genBtn.disabled = Boolean(window.EvoGitHubAuth?.isViewer?.());
           }
         }, 'button primary');
+        if (window.EvoGitHubAuth?.isViewer?.()) {
+          genBtn.disabled = true;
+          genBtn.title = 'Read-only Viewer role';
+        }
 
         box.append(
           append(el('label', 'rs-field'), el('span', 'small muted', 'What would you like to fix or refactor?'), promptField),
@@ -982,7 +1002,12 @@
             }
             const firstApp = ranked.find(r => r.applicable);
             if (firstApp) sel.value = firstApp.id;
+            const viewerReadOnly = Boolean(window.EvoGitHubAuth?.isViewer?.());
             const runRecipe = btn('Generate Patch', () => generateProposal({ strategy: 'RECIPE', recipe: sel.value }), 'button primary');
+            if (viewerReadOnly) {
+              runRecipe.disabled = true;
+              runRecipe.title = 'Read-only Viewer role';
+            }
             row.append(sel, runRecipe);
             controlsBox.append(row);
           }
@@ -992,13 +1017,18 @@
             const fileList = (opts.ai.files || []).map(f => f.path).join(', ');
             const check = el('input');
             check.type = 'checkbox';
+            const viewerReadOnly = Boolean(window.EvoGitHubAuth?.isViewer?.());
             const aiBtn = btn(`Propose with AI (${opts.ai.provider?.model || 'configured'})`, () => generateProposal({
               strategy: 'AI',
               modelInput: opts.ai.input,
               maxRepairAttempts: 3
             }), 'button primary');
             aiBtn.disabled = true;
-            check.addEventListener('change', () => { aiBtn.disabled = !check.checked; });
+            if (viewerReadOnly) {
+              check.disabled = true;
+              aiBtn.title = 'Read-only Viewer role';
+            }
+            check.addEventListener('change', () => { aiBtn.disabled = viewerReadOnly || !check.checked; });
             aiPanel.append(
               el('p', 'small', `Sends cited files (${fileList || 'cited files'}) to ${opts.ai.provider?.endpoint || 'configured provider'} and checks syntax.`),
               append(el('label', 'gh-confirm-check'), check, el('span', '', 'Allow sending cited source to AI')),
@@ -1101,6 +1131,16 @@
           }, 'button subtle');
           actions.append(verifyCta, copyBtn, dlBtn, skipToGate);
           box.append(actions);
+        } else if (studio.proposal.status === 'CONFIG_ONLY_RESOLUTION') {
+          const gate = studio.proposal.preEditConfigGate || {};
+          const firstMatch = Array.isArray(gate.matches) && gate.matches.length ? gate.matches[0] : null;
+          const noticeBox = el('div', 'rs-inline-notice is-good');
+          noticeBox.append(
+            el('strong', '', 'Config-only fix available — no Java code edit required'),
+            el('p', 'small', gate.recommendedAction || gate.summary || 'Only a 1-line configuration update is needed.'),
+            firstMatch ? el('p', 'small mono muted', `${firstMatch.configKey || 'property'} · ${firstMatch.fileLine || firstMatch.path || ''}`) : null
+          );
+          box.append(noticeBox);
         } else {
           box.append(el('div', 'rs-inline-notice is-warn',
             `Proposal withheld: ${studio.proposal.reason || 'Select an applicable recipe or enable AI repair.'}`));
@@ -1636,6 +1676,7 @@
           );
 
           const syncValid = () => {
+            const viewerReadOnly = Boolean(window.EvoGitHubAuth?.isViewer?.());
             const evalRes = M.evaluateConfirmationGate(
               { ...(preview || {}), verdict: effectiveVerdict },
               {
@@ -1645,8 +1686,11 @@
                 acknowledgeUnverified: ackCheck.checked
               }
             );
-            confirmBtn.disabled = !evalRes.allowed;
-            blockerHint.textContent = evalRes.allowed ? 'Ready to apply.' : evalRes.blockers[0];
+            confirmBtn.disabled = viewerReadOnly || !evalRes.allowed;
+            if (viewerReadOnly) confirmBtn.title = 'Read-only Viewer role';
+            blockerHint.textContent = viewerReadOnly
+              ? 'Read-only Viewer role cannot apply patches.'
+              : (evalRes.allowed ? 'Ready to apply.' : evalRes.blockers[0]);
           };
           branchInput.addEventListener('input', syncValid);
           ackCheck.addEventListener('change', syncValid);
@@ -1779,6 +1823,7 @@
         }, 'button primary');
 
         const syncPrValid = () => {
+          const viewerReadOnly = Boolean(window.EvoGitHubAuth?.isViewer?.());
           const evalRes = M.evaluateConfirmationGate(
             { ...(preview || {}), verdict: effectiveVerdict },
             {
@@ -1789,8 +1834,11 @@
               acknowledgeUnverified: ackCheck.checked
             }
           );
-          publishBtn.disabled = !evalRes.allowed;
-          publishHint.textContent = evalRes.allowed ? 'Ready to push and open Pull Request.' : evalRes.blockers[0];
+          publishBtn.disabled = viewerReadOnly || !evalRes.allowed;
+          if (viewerReadOnly) publishBtn.title = 'Read-only Viewer role';
+          publishHint.textContent = viewerReadOnly
+            ? 'Read-only Viewer role cannot publish pull requests.'
+            : (evalRes.allowed ? 'Ready to push and open Pull Request.' : evalRes.blockers[0]);
         };
         titleInput.addEventListener('input', syncPrValid);
         ackCheck.addEventListener('change', syncPrValid);

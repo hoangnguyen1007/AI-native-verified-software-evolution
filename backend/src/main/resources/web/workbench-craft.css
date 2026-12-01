@@ -255,3 +255,110 @@
 .repair-workspace {
   margin-top: 1rem;
 }
+
+.heading-status-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.evo-limits-pill {
+  position: relative;
+  display: inline-block;
+}
+
+.evo-limits-pill-trigger {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--warn-line, rgba(245, 158, 11, 0.38));
+  background: var(--warn-s, rgba(245, 158, 11, 0.12));
+  color: var(--warn, #f59e0b);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.evo-limits-pill-trigger::-webkit-details-marker {
+  display: none;
+}
+
+.evo-limits-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  min-width: 280px;
+  max-width: 400px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  box-shadow: var(--shadow-md, 0 8px 24px rgba(0, 0, 0, 0.25));
+}
+
+.evo-limits-cause-list {
+  list-style: none;
+  margin: 0 0 10px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.evo-limits-cause-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.evo-limits-popover-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.advanced-run-options {
+  margin-bottom: 6px;
+}
+
+.advanced-run-options > summary {
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 4px 2px;
+}
+
+.advanced-run-options-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+}
+
+.evo-withheld-banner,
+.evo-spring-plain-summary {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-mid);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.evo-spring-plain-summary:empty,
+.evo-spring-diagnostics-host:empty {
+  display: none;
+}
+
+.evo-spring-plain-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.5px;
+}

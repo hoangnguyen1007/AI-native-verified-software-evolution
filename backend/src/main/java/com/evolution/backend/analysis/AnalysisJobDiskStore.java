@@ -319,6 +319,12 @@ public final class AnalysisJobDiskStore implements AutoCloseable {
             return value;
         } catch (IllegalArgumentException invalid) { throw new IOException("JOB_RECEIPT_CORRUPT", invalid); }
     }
+    private static boolean resultHasScoreFields(Object rawResult) {
+        if (rawResult == null) return true;
+        if (!(rawResult instanceof Map<?, ?> map)) return false;
+        return map.containsKey("scoreV2") && map.containsKey("sccCount");
+    }
+
     private Envelope readEnvelope(ContentHandle handle) throws IOException {
         try {
             var row = GraphJson.object(readJson(handle));
@@ -326,7 +332,8 @@ public final class AnalysisJobDiskStore implements AutoCloseable {
             var view = new TreeMap<>(GraphJson.object(row.get("view")));
             var setup = new TreeMap<>(GraphJson.object(row.get("setup")));
             if (SCHEMA_V5.equals(schema) && view.containsKey("mode") && view.containsKey("projectionProfile")
-                    && setup.containsKey("artifactPolicy") && row.containsKey("telemetry")) {
+                    && setup.containsKey("artifactPolicy") && row.containsKey("telemetry")
+                    && resultHasScoreFields(view.get("result"))) {
                 return checked(row, handle, Envelope.class);
             }
             // Authenticate the original preimage before adding backward-compatible defaults.
@@ -345,6 +352,12 @@ public final class AnalysisJobDiskStore implements AutoCloseable {
             }
             view.putIfAbsent("mode", null);
             view.putIfAbsent("projectionProfile", null);
+            if (view.get("result") instanceof Map<?, ?> rawResult) {
+                var resultMap = new TreeMap<>(GraphJson.object(rawResult));
+                resultMap.putIfAbsent("scoreV2", null);
+                resultMap.putIfAbsent("sccCount", null);
+                view.put("result", resultMap);
+            }
             setup.putIfAbsent("artifactPolicy", null);
             upgraded.putIfAbsent("telemetry", null);
             upgraded.put("view", view);

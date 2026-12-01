@@ -312,11 +312,28 @@
     drop.append(head);
 
     const actions = el('div', 'gh-drop-actions');
+    const isViewerRole = meta.role === 'VIEWER' && Boolean(authMe?.multiUserMode);
     append(actions,
-      menuActionItem(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M7 10l5 5 5-5', 'M12 15V3'], 'Import GitHub Repository…', () => {
+      !isViewerRole ? menuActionItem(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M7 10l5 5 5-5', 'M12 15V3'], 'Import GitHub Repository…', () => {
         menu.open = false;
         window.EvoGitHubHub?.openConnectRepoBrowser?.('');
+      }) : null,
+      menuActionItem(['M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2', 'M12 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z'], 'Profile & Security', () => {
+        menu.open = false;
+        openWorkspaceAccountModal('profile');
       }),
+      menuActionItem(['M21 2l-2 2m-7.61 7.61a5.5 5.5 0 1 1-7.778 7.778 5.5 5.5 0 0 1 7.777-7.777Zm0 0L15.5 7.5m0 0l3 3L22 7l-3-3m-3.5 3.5L19 4'], 'API & MCP Tokens', () => {
+        menu.open = false;
+        openWorkspaceAccountModal('tokens');
+      }),
+      meta.isAdmin ? menuActionItem(['M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2', 'M9 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z', 'M23 21v-2a4 4 0 0 0-3-3.87', 'M16 3.13a4 4 0 0 1 0 7.75'], 'Team Members', () => {
+        menu.open = false;
+        openWorkspaceAccountModal('team');
+      }) : null,
+      canConfigureGitHub() ? menuActionItem(['M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z', 'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z'], 'GitHub Setup', () => {
+        menu.open = false;
+        openWorkspaceAccountModal('github-setup');
+      }) : null,
       el('div', 'u408-hr'),
       menuActionItem(['M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4', 'M16 17l5-5-5-5', 'M21 12H9'], 'Sign Out', async () => {
         menu.open = false;
@@ -726,10 +743,11 @@
     };
   }
 
-  /* ── Unified Single-Focus GitHub Auth Card (Auth Gate & #github-auth-dialog) ── */
-  function buildSingleFocusAuthCard({ idPrefix, cfg, inDialog = false, onSuccess }) {
+  /* ── Unified Single-Focus GitHub & Multi-User Auth Card (Auth Gate & #github-auth-dialog) ── */
+  function buildSingleFocusAuthCard({ idPrefix, cfg, inDialog = false, preferredMode = null, onSuccess }) {
     const card = el('div', 'gh-auth-card-shell ux' + (inDialog ? ' is-dialog-embedded' : ''));
     const headSlot = el('div', 'gh-card-head');
+    const isMultiLocal = Boolean(cfg.multiUserMode && cfg.localAccountsEnabled);
 
     if (!inDialog) {
       const emblem = el('div', 'gh-card-emblem');
@@ -739,12 +757,60 @@
       emblem.append(logoImg);
       headSlot.append(
         emblem,
-        el('h1', 'gh-card-title', 'Connect GitHub'),
-        el('p', 'gh-card-sub', 'Sign in with your GitHub account to access private repositories.')
+        el('h1', 'gh-card-title', isMultiLocal ? 'Sign in to Evo Workbench' : 'Connect GitHub'),
+        el('p', 'gh-card-sub', isMultiLocal
+          ? 'Sign in with your workspace account or GitHub to access repositories.'
+          : 'Sign in with your GitHub account to access private repositories.')
       );
     } else {
       const titleEl = $('github-auth-title');
-      if (titleEl) titleEl.textContent = 'Connect GitHub';
+      if (titleEl) titleEl.textContent = isMultiLocal ? 'Workspace Sign-In' : 'Connect GitHub';
+    }
+
+    if (isMultiLocal) {
+      let localTab = preferredMode === 'signup' || cfg.hasRegisteredUsers === false ? 'signup' : 'signin';
+      const localHost = el('div', 'gh-local-auth-host');
+      const localSeg = L().createSegmentedTabs({
+        ariaLabel: 'Account authentication mode',
+        tabs: [
+          { id: 'signin', label: 'Sign in' },
+          { id: 'signup', label: 'Create account' }
+        ],
+        activeId: localTab,
+        extraTabClass: 'gh-auth-tab',
+        onChange: id => {
+          localTab = id;
+          renderLocalForm();
+        }
+      });
+      function renderLocalForm() {
+        const form = localTab === 'signup'
+          ? buildLocalSignUpForm({ idPrefix, cardEl: card, cfg, onSuccess: () => onSuccess?.('Account created') })
+          : buildLocalSignInForm({ idPrefix, cardEl: card, onSuccess: () => onSuccess?.('Signed in') });
+        localHost.replaceChildren(form);
+      }
+      renderLocalForm();
+
+      const returnTo = encodeURIComponent(window.location.pathname + window.location.hash);
+      let ghCta = null;
+      if (cfg.oauthWebEnabled) {
+        ghCta = el('a', 'gh-btn-github', '');
+        ghCta.href = `/api/v1/auth/github/login?returnTo=${returnTo}`;
+        ghCta.append(octocatSvg(20), el('span', '', 'Continue with GitHub'));
+        if (!inDialog) ghCta.id = 'welcome-github-signin';
+      }
+      const otherDisc = buildOtherSignInDisclosure({
+        idPrefix, cfg, cardEl: card, initialOpen: false, onSuccess: title => onSuccess?.(title || 'Signed in')
+      });
+      append(card,
+        !inDialog ? headSlot : null,
+        localSeg.el,
+        localHost,
+        ghCta,
+        otherDisc.el
+      );
+      requestAnimationFrame(() => localSeg.reposition());
+      return card;
     }
 
     const buildPatForm = () => {
@@ -1057,19 +1123,26 @@
       else if (activeTab === 'tokens') void renderTokensTab(panel);
       else if (activeTab === 'team') void renderTeamTab(panel);
       else if (activeTab === 'github-setup') void renderGitHubSetupTab(panel);
-      else if (activeTab === 'sandbox' && window.EvoSandboxSetup?.renderPanel) {
-        window.EvoSandboxSetup.renderPanel(panel, {
-          api: rawApi,
-          compact: false,
-          onUpdated: updated => {
-            const caps = window.EvoApp?.state?.capabilities;
-            if (caps && updated) {
-              caps.isolatedRepairRunnerEnabled = Boolean(updated.configured);
-              caps.repairIsolatedRunnerConfigured = Boolean(updated.configured);
-              caps.repairSandboxMode = updated.configured ? updated.isolationMode : 'PASSIVE_REANALYSIS_ONLY';
-            }
+      else if (activeTab === 'sandbox') {
+        void (async () => {
+          if (!window.EvoSandboxSetup?.renderPanel) {
+            await window.EvoApp?.ensureRepairStudioAssets?.().catch(() => {});
           }
-        });
+          if (window.EvoSandboxSetup?.renderPanel) {
+            window.EvoSandboxSetup.renderPanel(panel, {
+              api: rawApi,
+              compact: false,
+              onUpdated: updated => {
+                const caps = window.EvoApp?.state?.capabilities;
+                if (caps && updated) {
+                  caps.isolatedRepairRunnerEnabled = Boolean(updated.configured);
+                  caps.repairIsolatedRunnerConfigured = Boolean(updated.configured);
+                  caps.repairSandboxMode = updated.configured ? updated.isolationMode : 'PASSIVE_REANALYSIS_ONLY';
+                }
+              }
+            });
+          }
+        })();
       }
     }
 
@@ -1816,6 +1889,10 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
   else init();
 
+  const getRole = () => getUserMeta(authMe?.authenticated ? authMe.user : null).role || 'MEMBER';
+  const isViewer = () => Boolean(authMe?.multiUserMode && authMe?.authenticated && getRole() === 'VIEWER');
+  const canMutate = () => !isViewer();
+
   window.EvoGitHubAuth = {
     refreshAuth,
     openSignInModal,
@@ -1826,6 +1903,9 @@
     getCsrfToken: () => csrfToken,
     getUser: () => authMe?.authenticated ? authMe.user : null,
     getUserId: () => authMe?.authenticated && authMe?.user ? String(authMe.user.userId || authMe.user.login || 'user') : 'local',
+    getRole,
+    isViewer,
+    canMutate,
     getState: () => ({ me: authMe, config: authConfig }),
     isAuthenticated: () => Boolean(authMe?.authenticated && authMe?.user),
     onChange: fn => { authListeners.add(fn); return () => authListeners.delete(fn); }

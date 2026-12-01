@@ -279,6 +279,63 @@ public final class AnalysisJobs implements AutoCloseable {
         }
     }
 
+    private record ResultSummaryMetrics(Optional<BigDecimal> scoreV2, Optional<Integer> sccCount) {}
+
+    private static ResultSummaryMetrics computeResultSummaryMetrics(
+            Optional<KnowledgeGraph> graphOpt,
+            BooleanSupplier cancelled) {
+        if (graphOpt.isEmpty() || cancelled.getAsBoolean()) {
+            return new ResultSummaryMetrics(Optional.empty(), Optional.empty());
+        }
+        var graph = graphOpt.orElseThrow();
+        Optional<BigDecimal> scoreV2 = Optional.empty();
+        Optional<Integer> sccCount = Optional.empty();
+        try {
+            var typeNodes = new LinkedHashSet<String>();
+            var typeEdges = new ArrayList<com.evolution.analysis.query.projection.TarjanSccAnalyzer.DirectedEdge>();
+            for (var n : graph.nodes()) {
+                if ("TYPE".equals(n.kind())) {
+                    typeNodes.add(n.identity());
+                }
+            }
+            for (var e : graph.edges()) {
+                if ("graph.depends-on".equals(e.kind())) {
+                    for (String targetId : e.target().identities()) {
+                        if (!e.source().equals(targetId) && typeNodes.contains(e.source()) && typeNodes.contains(targetId)) {
+                            typeEdges.add(new com.evolution.analysis.query.projection.TarjanSccAnalyzer.DirectedEdge(
+                                    e.source(), targetId, 1));
+                        }
+                    }
+                }
+            }
+            if (!typeNodes.isEmpty()) {
+                var scc = com.evolution.analysis.query.projection.TarjanSccAnalyzer.analyze(typeNodes, typeEdges);
+                int cyclic = 0;
+                for (var block : scc.blocks()) {
+                    if (block.cyclic()) cyclic++;
+                }
+                sccCount = Optional.of(cyclic);
+            }
+        } catch (RuntimeException ignored) {}
+        try {
+            if (!cancelled.getAsBoolean() && !graph.nodes().isEmpty()) {
+                var guard = com.evolution.analysis.query.ArchitectureQueryService.operationalGuard(
+                        cancelled,
+                        System.nanoTime() + TimeUnit.SECONDS.toNanos(5),
+                        4_000_000);
+                var queries = new com.evolution.analysis.metrics.ArchitectureMetricsService(
+                        graph, com.evolution.analysis.metrics.ArchitectureMetric.Limits.defaults(), guard,
+                        Optional.empty(), List.of()).queries();
+                scoreV2 = new com.evolution.analysis.assessment.v2.ArchitectureAssessmentV2Service()
+                        .assessRepository(queries, Map.of(), Optional.empty(),
+                                com.evolution.analysis.assessment.v2.ArchitectureScoreModelV2.standard())
+                        .score()
+                        .map(v -> v.setScale(2, RoundingMode.HALF_UP).stripTrailingZeros());
+            }
+        } catch (RuntimeException ignored) {}
+        return new ResultSummaryMetrics(scoreV2, sccCount);
+    }
+
     private static boolean isCapturedBaseGap(KnowledgeGraph graph, CapabilityGapRecord gap) {
         String base = gap.context().snapshotIdentity().value();
         boolean bound = graph.evidence().stream().filter(e -> e.family().equals("java.evidence.view")).anyMatch(e -> {
@@ -303,7 +360,22 @@ public final class AnalysisJobs implements AutoCloseable {
     public record Result(Completion completion, Optional<ContentDigest> graph, Optional<SnapshotIdentity> snapshot,
             List<AnalysisIdentity> analyses, List<String> contexts, List<ContentDigest> reports,
             int gapCount, int graphGapCount, int jobGapCount, int inputProblemCount,
-            Optional<ContentDigest> acquisition, Optional<ContentDigest> sourceReport) {
+            Optional<ContentDigest> acquisition, Optional<ContentDigest> sourceReport,
+            Optional<BigDecimal> scoreV2, Optional<Integer> sccCount) {
+        public Result {
+            scoreV2 = (scoreV2 == null ? Optional.<BigDecimal>empty() : scoreV2)
+                    .map(v -> v.signum() == 0 ? BigDecimal.ZERO : v.stripTrailingZeros());
+            sccCount = sccCount == null ? Optional.empty() : sccCount;
+        }
+
+        public Result(Completion completion, Optional<ContentDigest> graph, Optional<SnapshotIdentity> snapshot,
+                List<AnalysisIdentity> analyses, List<String> contexts, List<ContentDigest> reports,
+                int gapCount, int graphGapCount, int jobGapCount, int inputProblemCount,
+                Optional<ContentDigest> acquisition, Optional<ContentDigest> sourceReport) {
+            this(completion, graph, snapshot, analyses, contexts, reports,
+                    gapCount, graphGapCount, jobGapCount, inputProblemCount,
+                    acquisition, sourceReport, Optional.empty(), Optional.empty());
+        }
     }
 
     public record Event(Stage stage, Instant at) {
@@ -1549,6 +1621,7 @@ public final class AnalysisJobs implements AutoCloseable {
                     .or(() -> finalPublishedManifest.map(GraphManifest::snapshot));
             List<KnowledgeGraph.Context> resultContexts = graph.map(KnowledgeGraph::contexts)
                     .or(() -> finalPublishedManifest.map(GraphManifest::contexts)).orElse(List.of());
+            var resultMetrics = computeResultSummaryMetrics(graph, control);
             synchronized (this) {
                 control.checkpoint();
                 var ids = reports.publishAll(outcome.reports());
@@ -1562,7 +1635,8 @@ public final class AnalysisJobs implements AutoCloseable {
                         resultContexts.stream().flatMap(c -> c.analysis().stream()).distinct().sorted().toList(),
                         resultContexts.stream().map(KnowledgeGraph.Context::identity).sorted().toList(), ids,
                         effectiveTotalGapCount, effectiveGraphGapCount, outcome.gaps().size(),
-                        outcome.inputProblems().size(), outcome.acquisition(), outcome.sourceReport());
+                        outcome.inputProblems().size(), outcome.acquisition(), outcome.sourceReport(),
+                        resultMetrics.scoreV2(), resultMetrics.sccCount());
                 if (completion == Completion.FAILED)
                     job.error = "ANALYSIS_FAILED";
                 finish(job, switch (completion) {

@@ -1982,7 +1982,8 @@ public final class ArchitectureQueryApi {
                 || path.endsWith("/telemetry") || path.endsWith("/coverage") || path.endsWith("/sarif")))
             return "GET";
         if (path.equals("/api/v1/analysis/jobs/history") || path.startsWith("/api/v1/analysis/jobs/")
-                && (path.endsWith("/cancel") || path.endsWith("/gaps") || path.endsWith("/input-diagnostics")))
+                && (path.endsWith("/cancel") || path.endsWith("/resume")
+                        || path.endsWith("/gaps") || path.endsWith("/input-diagnostics")))
             return "POST";
         if (path.startsWith("/api/v1/graphs/") && (path.endsWith("/architecture-insights")
                 || path.endsWith("/architecture-chat") || path.endsWith("/architecture-chat/stream")

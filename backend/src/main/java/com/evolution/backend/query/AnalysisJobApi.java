@@ -130,7 +130,12 @@ final class AnalysisJobApi {
                 else if (parts[6].equals("cancel")) { method(method,"POST"); decode(body,contentType); var view = jobs.cancel(id); data = view; status = AnalysisJobs.terminal(view.state()) ? 200 : 202; }
                 else if (parts[6].equals("gaps")) { method(method,"POST"); var page = QueryJson.page(decode(body,contentType,"size","cursor")); data = jobs.gaps(id,page.size(),page.cursor()); }
                 else if (parts[6].equals("input-diagnostics")) { method(method,"POST"); var page = QueryJson.page(decode(body,contentType,"size","cursor")); data = jobs.inputProblems(id,page.size(),page.cursor()); }
-                else if(parts[6].equals("resume")&&path.startsWith("/api/v2/")){method(method,"POST");decode(body,contentType);data=jobs.resume(id);status=202;}
+                else if (parts[6].equals("resume") && (path.startsWith("/api/v2/") || path.startsWith("/api/v1/"))) {
+                    method(method, "POST");
+                    decode(body, contentType);
+                    data = jobs.resume(id);
+                    status = 202;
+                }
                 else throw new Failure(404,"NOT_FOUND");
             }
             return response(status,data);
