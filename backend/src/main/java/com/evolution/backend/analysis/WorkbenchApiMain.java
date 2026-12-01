@@ -309,6 +309,13 @@ public final class WorkbenchApiMain {
                     readBoundedCasContent(contentRoot, contentStoreRef, digest, expectedSize));
             var acquisitionDir = directory.resolve("acquisition");
             var sharedCaches = LocalAnalysisRunner.sharedCaches(acquisitionDir);
+            Thread.ofVirtual().name("evo-platform-prewarm").start(() -> {
+                try {
+                    LocalAnalysisRunner.acquireCachedPlatform(jdk, launch.release());
+                } catch (RuntimeException ignored) {
+                    /* Best-effort startup warmup; jobs re-acquire deterministically if needed. */
+                }
+            });
             Optional<LocalAnalysisRunner> localRunner = launch.onlineMode()
                     ? Optional.empty()
                     : Optional.of(new LocalAnalysisRunner(new LocalAnalysisRunner.Input(source,
@@ -319,200 +326,8 @@ public final class WorkbenchApiMain {
                             LocalAnalysisRunner.NativeExecutionConfig.fromEnvironment(),
                             Optional.of(directory),
                             sharedCaches));
-            // The streamed reader is bounded by the actual file and its token limits.
-            // Current free space is checked separately for new writes.
-            long bytes = Long.MAX_VALUE - 1;
-            var graphLimits = new GraphJson.StreamLimits(bytes, 128, bytes, Integer.MAX_VALUE - 8);
-            var legacy = new FileGraphStore(directory, bytes, graphLimits);
             var pages = new PartitionedGraphStore(directory.resolve("graph-pages"));
-            final class WorkbenchGraphs implements GraphStore, ArchitectureQueryApi.GraphStorageLocation, AutoCloseable {
-                // Keep 2 hot graphs (enabling fast before/after snapshot & PR comparisons) and 32 manifests.
-                private record FailedLoad(long size, long modifiedMillis, GraphStoreException.Reason reason) {
-                }
-
-                private final Map<ContentDigest, KnowledgeGraph> cache = Collections
-                        .synchronizedMap(new LinkedHashMap<>(4, 0.75f, true) {
-                            @Override
-                            protected boolean removeEldestEntry(Map.Entry<ContentDigest, KnowledgeGraph> eldest) {
-                                return size() > 2;
-                            }
-                        });
-                private final Map<ContentDigest, GraphManifest> manifestCache = Collections
-                        .synchronizedMap(new LinkedHashMap<>(32, 0.75f, true) {
-                            @Override
-                            protected boolean removeEldestEntry(Map.Entry<ContentDigest, GraphManifest> eldest) {
-                                return size() > 32;
-                            }
-                        });
-                private final ExecutorService loader = Executors.newFixedThreadPool(2, task -> {
-                    var thread = new Thread(task, "workbench-graph-loader");
-                    thread.setDaemon(true);
-                    return thread;
-                });
-                private final ConcurrentHashMap<ContentDigest, CompletableFuture<Optional<KnowledgeGraph>>> inFlight = new ConcurrentHashMap<>();
-                private final Map<ContentDigest, FailedLoad> failedLoads = Collections
-                        .synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
-                            @Override
-                            protected boolean removeEldestEntry(Map.Entry<ContentDigest, FailedLoad> eldest) {
-                                return size() > 16;
-                            }
-                        });
-
-                Optional<KnowledgeGraph> cached(ContentDigest id) {
-                    return Optional.ofNullable(cache.get(id));
-                }
-
-                private Path snapshotFile(ContentDigest id) {
-                    return directory.resolve(id.value().substring(7) + ".graph.json");
-                }
-
-                @Override
-                public Path jsonPath(ContentDigest id) {
-                    return snapshotFile(id);
-                }
-
-                private FailedLoad fileSignature(ContentDigest id, GraphStoreException.Reason reason) {
-                    try {
-                        Path file = snapshotFile(id);
-                        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
-                            return null;
-                        return new FailedLoad(Files.size(file),
-                                Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis(), reason);
-                    } catch (IOException ignored) {
-                        return null;
-                    }
-                }
-
-                private void checkFailed(ContentDigest id) {
-                    FailedLoad prev = failedLoads.get(id);
-                    if (prev == null)
-                        return;
-                    FailedLoad current = fileSignature(id, prev.reason());
-                    if (current != null && current.size() == prev.size()
-                            && current.modifiedMillis() == prev.modifiedMillis()) {
-                        throw new GraphStoreException(prev.reason());
-                    }
-                    failedLoads.remove(id, prev);
-                }
-
-                private CompletableFuture<Optional<KnowledgeGraph>> startLoad(ContentDigest id) {
-                    return inFlight.computeIfAbsent(id, key -> CompletableFuture.supplyAsync(() -> {
-                        try {
-                            var existing = cache.get(key);
-                            if (existing != null)
-                                return Optional.of(existing);
-                            var loaded = legacy.load(key);
-                            if (loaded.isPresent()) {
-                                cache.put(key, loaded.orElseThrow());
-                                failedLoads.remove(key);
-                            }
-                            return loaded;
-                        } catch (GraphStoreException failure) {
-                            FailedLoad sig = fileSignature(key, failure.reason());
-                            if (sig != null)
-                                failedLoads.put(key, sig);
-                            throw failure;
-                        } finally {
-                            inFlight.remove(key);
-                        }
-                    }, loader));
-                }
-
-                void warm(ContentDigest id) {
-                    if (id == null || cache.containsKey(id))
-                        return;
-                    try {
-                        checkFailed(id);
-                        startLoad(id);
-                    } catch (GraphStoreException | RejectedExecutionException ignored) {
-                        /* Warmup is best-effort. */ }
-                }
-
-                public void save(KnowledgeGraph graph, BooleanSupplier cancelled) {
-                    try {
-                        long budget = Math.max(1, Files.getFileStore(directory).getUsableSpace());
-                        if (Files.isRegularFile(snapshotFile(graph.identity()),
-                                LinkOption.NOFOLLOW_LINKS))
-                            legacy.save(graph, cancelled);
-                        else
-                            new FileGraphStore(directory, budget, new GraphJson.StreamLimits(budget, 128, budget,
-                                    (int) Math.min(budget, Integer.MAX_VALUE - 8))).save(graph, cancelled);
-                    } catch (IOException unavailable) {
-                        throw new GraphStoreException(GraphStoreException.Reason.IO_FAILURE);
-                    }
-                    failedLoads.remove(graph.identity());
-                    cache.put(graph.identity(), graph);
-                    manifestCache.put(graph.identity(), graph.manifest());
-                }
-
-                public Optional<KnowledgeGraph> load(ContentDigest id) {
-                    var g = cache.get(id);
-                    if (g != null)
-                        return Optional.of(g);
-                    checkFailed(id);
-                    var future = startLoad(id);
-                    while (true) {
-                        if (Thread.currentThread().isInterrupted())
-                            throw new GraphStoreException(GraphStoreException.Reason.CANCELLED);
-                        try {
-                            return future.get(250, TimeUnit.MILLISECONDS);
-                        } catch (TimeoutException waiting) {
-                            // Keep waiting while still allowing HTTP deadline interrupts to release
-                            // immediately.
-                        } catch (InterruptedException interrupted) {
-                            Thread.currentThread().interrupt();
-                            throw new GraphStoreException(GraphStoreException.Reason.CANCELLED);
-                        } catch (ExecutionException failure) {
-                            if (failure.getCause() instanceof GraphStoreException gse)
-                                throw gse;
-                            if (failure.getCause() instanceof RuntimeException re)
-                                throw re;
-                            throw new GraphStoreException(GraphStoreException.Reason.IO_FAILURE);
-                        }
-                    }
-                }
-
-                public boolean verifyPublished(ContentDigest id, BooleanSupplier cancelled) {
-                    return legacy.verifyPublished(id, cancelled);
-                }
-
-                @Override
-                public Optional<GraphManifest> manifest(ContentDigest id) {
-                    if (!Files.isRegularFile(snapshotFile(id), LinkOption.NOFOLLOW_LINKS))
-                        return Optional.empty();
-                    var cachedM = manifestCache.get(id);
-                    if (cachedM != null)
-                        return Optional.of(cachedM);
-                    var g = cache.get(id);
-                    if (g != null) {
-                        manifestCache.put(id, g.manifest());
-                        return Optional.of(g.manifest());
-                    }
-                    try {
-                        var pagedManifest = pages.manifest(id);
-                        if (pagedManifest.isPresent()) {
-                            manifestCache.put(id, pagedManifest.orElseThrow());
-                            return pagedManifest;
-                        }
-                    } catch (IOException | RuntimeException ignored) {
-                        /* Fall back to binary cache header or canonical JSON snapshot. */
-                    }
-                    var cachedManifest = legacy.readManifest(id);
-                    if (cachedManifest.isPresent()) {
-                        manifestCache.put(id, cachedManifest.orElseThrow());
-                        return cachedManifest;
-                    }
-                    var loaded = load(id).map(KnowledgeGraph::manifest);
-                    loaded.ifPresent(m -> manifestCache.put(id, m));
-                    return loaded;
-                }
-
-                @Override
-                public void close() {
-                    loader.shutdownNow();
-                }
-            }
-            try (var store = new WorkbenchGraphs();
+            try (var store = createWorkbenchGraphStore(directory, pages);
                     var reportDisk = new PersistentReports(directory.resolve("reports"));
                     var disk = new AnalysisJobDiskStore(directory.resolve("jobs"))) {
                 var reports = new PublishedReports(reportDisk);
@@ -820,6 +635,273 @@ public final class WorkbenchApiMain {
                     return delegate.adjacency(partition, node, incoming, size, cursor);
                 }
             };
+        }
+    }
+
+    static WorkbenchGraphs createWorkbenchGraphStore(Path directory, PartitionedGraphStore pages) {
+        return new WorkbenchGraphs(directory, pages);
+    }
+
+    static final class WorkbenchGraphs implements GraphStore, ArchitectureQueryApi.GraphStorageLocation, AutoCloseable {
+        private record FailedLoad(long size, long modifiedMillis, GraphStoreException.Reason reason) {
+        }
+
+        private final Path directory;
+        private final PartitionedGraphStore pages;
+        private final FileGraphStore legacy;
+        private final java.util.concurrent.atomic.AtomicReference<ContentDigest> lastMerkleId =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        // Keep 2 hot graphs (enabling fast before/after snapshot & PR comparisons) and 32 manifests.
+        private final Map<ContentDigest, KnowledgeGraph> cache = Collections
+                .synchronizedMap(new LinkedHashMap<>(4, 0.75f, true) {
+                    @Override
+                    protected boolean removeEldestEntry(Map.Entry<ContentDigest, KnowledgeGraph> eldest) {
+                        return size() > 2;
+                    }
+                });
+        private final Map<ContentDigest, GraphManifest> manifestCache = Collections
+                .synchronizedMap(new LinkedHashMap<>(32, 0.75f, true) {
+                    @Override
+                    protected boolean removeEldestEntry(Map.Entry<ContentDigest, GraphManifest> eldest) {
+                        return size() > 32;
+                    }
+                });
+        private final ExecutorService loader = Executors.newFixedThreadPool(2, task -> {
+            var thread = new Thread(task, "workbench-graph-loader");
+            thread.setDaemon(true);
+            return thread;
+        });
+        private final ConcurrentHashMap<ContentDigest, CompletableFuture<Optional<KnowledgeGraph>>> inFlight =
+                new ConcurrentHashMap<>();
+        private final Map<ContentDigest, FailedLoad> failedLoads = Collections
+                .synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+                    @Override
+                    protected boolean removeEldestEntry(Map.Entry<ContentDigest, FailedLoad> eldest) {
+                        return size() > 16;
+                    }
+                });
+
+        WorkbenchGraphs(Path directory, PartitionedGraphStore pages) {
+            this.directory = Objects.requireNonNull(directory);
+            this.pages = Objects.requireNonNull(pages);
+            long bytes = Long.MAX_VALUE - 1;
+            var graphLimits = new GraphJson.StreamLimits(bytes, 128, bytes, Integer.MAX_VALUE - 8);
+            this.legacy = new FileGraphStore(directory, bytes, graphLimits);
+        }
+
+        private static boolean isEvogbin2Primary() {
+            return Boolean.parseBoolean(System.getProperty("evo.graph.evogbin2Primary", "true"));
+        }
+
+        private static boolean isMaterializeJsonOnSave() {
+            return Boolean.getBoolean("evo.graph.materializeJsonOnSave");
+        }
+
+        Optional<KnowledgeGraph> cached(ContentDigest id) {
+            return Optional.ofNullable(cache.get(id));
+        }
+
+        private Path snapshotFile(ContentDigest id) {
+            return directory.resolve(id.value().substring(7) + ".graph.json");
+        }
+
+        @Override
+        public Path jsonPath(ContentDigest id) {
+            Path file = snapshotFile(id);
+            if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) {
+                try {
+                    var merkleOpt = pages.findMerkleByCanonical(id);
+                    if (merkleOpt.isPresent()) {
+                        pages.materializeCanonicalJson(merkleOpt.orElseThrow(), file, () -> false);
+                    }
+                } catch (IOException ignored) {
+                    /* Lazy materialization is best-effort; caller handles absent JSON file normally. */
+                }
+            }
+            return file;
+        }
+
+        private FailedLoad fileSignature(ContentDigest id, GraphStoreException.Reason reason) {
+            try {
+                Path file = snapshotFile(id);
+                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS))
+                    return null;
+                return new FailedLoad(Files.size(file),
+                        Files.getLastModifiedTime(file, LinkOption.NOFOLLOW_LINKS).toMillis(), reason);
+            } catch (IOException ignored) {
+                return null;
+            }
+        }
+
+        private void checkFailed(ContentDigest id) {
+            FailedLoad prev = failedLoads.get(id);
+            if (prev == null)
+                return;
+            FailedLoad current = fileSignature(id, prev.reason());
+            if (current != null && current.size() == prev.size()
+                    && current.modifiedMillis() == prev.modifiedMillis()) {
+                throw new GraphStoreException(prev.reason());
+            }
+            failedLoads.remove(id, prev);
+        }
+
+        private CompletableFuture<Optional<KnowledgeGraph>> startLoad(ContentDigest id) {
+            return inFlight.computeIfAbsent(id, key -> CompletableFuture.supplyAsync(() -> {
+                try {
+                    var existing = cache.get(key);
+                    if (existing != null)
+                        return Optional.of(existing);
+                    try {
+                        var merkleLoaded = pages.loadByCanonicalOrMerkle(key, () -> false);
+                        if (merkleLoaded.isPresent()) {
+                            var graph = merkleLoaded.orElseThrow().graph();
+                            cache.put(key, graph);
+                            failedLoads.remove(key);
+                            return Optional.of(graph);
+                        }
+                    } catch (IOException | RuntimeException merkleFailure) {
+                        /* Fall back to legacy .graph.json + GraphBinaryCache if present; rethrow if no legacy file exists. */
+                        if (!Files.isRegularFile(snapshotFile(key), LinkOption.NOFOLLOW_LINKS)) {
+                            throw new GraphStoreException(GraphStoreException.Reason.CORRUPT_SNAPSHOT);
+                        }
+                    }
+                    var loaded = legacy.load(key);
+                    if (loaded.isPresent()) {
+                        cache.put(key, loaded.orElseThrow());
+                        failedLoads.remove(key);
+                    }
+                    return loaded;
+                } catch (GraphStoreException failure) {
+                    FailedLoad sig = fileSignature(key, failure.reason());
+                    if (sig != null)
+                        failedLoads.put(key, sig);
+                    throw failure;
+                } finally {
+                    inFlight.remove(key);
+                }
+            }, loader));
+        }
+
+        void warm(ContentDigest id) {
+            if (id == null || cache.containsKey(id))
+                return;
+            try {
+                checkFailed(id);
+                startLoad(id);
+            } catch (GraphStoreException | RejectedExecutionException ignored) {
+                /* Warmup is best-effort. */ }
+        }
+
+        @Override
+        public void save(KnowledgeGraph graph, BooleanSupplier cancelled) {
+            try {
+                boolean evogbin2Primary = isEvogbin2Primary();
+                if (evogbin2Primary) {
+                    var pub = pages.saveMerkleDeltaV2(lastMerkleId.get(), graph, cancelled);
+                    lastMerkleId.set(pub.merkleGraphIdentity());
+                }
+                if (!evogbin2Primary || isMaterializeJsonOnSave()) {
+                    long budget = Math.max(1, Files.getFileStore(directory).getUsableSpace());
+                    if (Files.isRegularFile(snapshotFile(graph.identity()), LinkOption.NOFOLLOW_LINKS))
+                        legacy.save(graph, cancelled);
+                    else
+                        new FileGraphStore(directory, budget, new GraphJson.StreamLimits(budget, 128, budget,
+                                (int) Math.min(budget, Integer.MAX_VALUE - 8))).save(graph, cancelled);
+                }
+            } catch (IOException unavailable) {
+                throw new GraphStoreException(GraphStoreException.Reason.IO_FAILURE);
+            }
+            failedLoads.remove(graph.identity());
+            cache.put(graph.identity(), graph);
+            manifestCache.put(graph.identity(), graph.manifest());
+        }
+
+        @Override
+        public Optional<KnowledgeGraph> load(ContentDigest id) {
+            var g = cache.get(id);
+            if (g != null)
+                return Optional.of(g);
+            checkFailed(id);
+            var future = startLoad(id);
+            while (true) {
+                if (Thread.currentThread().isInterrupted())
+                    throw new GraphStoreException(GraphStoreException.Reason.CANCELLED);
+                try {
+                    return future.get(250, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException waiting) {
+                    // Keep waiting while still allowing HTTP deadline interrupts to release immediately.
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new GraphStoreException(GraphStoreException.Reason.CANCELLED);
+                } catch (ExecutionException failure) {
+                    if (failure.getCause() instanceof GraphStoreException gse)
+                        throw gse;
+                    if (failure.getCause() instanceof RuntimeException re)
+                        throw re;
+                    throw new GraphStoreException(GraphStoreException.Reason.IO_FAILURE);
+                }
+            }
+        }
+
+        @Override
+        public boolean verifyPublished(ContentDigest id, BooleanSupplier cancelled) {
+            try {
+                if (pages.verifyMerkleByCanonicalOrId(id, cancelled)) {
+                    return true;
+                }
+            } catch (IOException ignored) {
+                /* Fall through to legacy verification if present. */
+            }
+            return legacy.verifyPublished(id, cancelled);
+        }
+
+        @Override
+        public Optional<GraphManifest> manifest(ContentDigest id) {
+            var cachedM = manifestCache.get(id);
+            if (cachedM != null)
+                return Optional.of(cachedM);
+            var g = cache.get(id);
+            if (g != null) {
+                manifestCache.put(id, g.manifest());
+                return Optional.of(g.manifest());
+            }
+            try {
+                var pagedManifest = pages.manifest(id);
+                if (pagedManifest.isPresent()) {
+                    manifestCache.put(id, pagedManifest.orElseThrow());
+                    return pagedManifest;
+                }
+            } catch (IOException | RuntimeException ignored) {
+                /* Fall back to EVOGBIN2 or legacy JSON snapshot. */
+            }
+            boolean hasLegacyJson = Files.isRegularFile(snapshotFile(id), LinkOption.NOFOLLOW_LINKS);
+            if (hasLegacyJson) {
+                var cachedManifest = legacy.readManifest(id);
+                if (cachedManifest.isPresent()) {
+                    manifestCache.put(id, cachedManifest.orElseThrow());
+                    return cachedManifest;
+                }
+            }
+            try {
+                var merkleManifest = pages.merkleManifestSummary(id, () -> false);
+                if (merkleManifest.isPresent()) {
+                    manifestCache.put(id, merkleManifest.orElseThrow());
+                    return merkleManifest;
+                }
+            } catch (IOException | RuntimeException ignored) {
+                /* Fall through to full load if legacy JSON exists. */
+            }
+            if (!hasLegacyJson) {
+                return Optional.empty();
+            }
+            var loaded = load(id).map(KnowledgeGraph::manifest);
+            loaded.ifPresent(m -> manifestCache.put(id, m));
+            return loaded;
+        }
+
+        @Override
+        public void close() {
+            loader.shutdownNow();
         }
     }
 

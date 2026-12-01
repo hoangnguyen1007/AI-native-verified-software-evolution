@@ -325,8 +325,10 @@ final class Extraction {
                     Set.copyOf(duplicateDeclarations),
                     Map.copyOf(nextUnitEntries),
                     Map.copyOf(reactorAbis),
-                    android.isAndroidUsed() || passiveStubs.synthesizedCount() > 0,
-                    request.sourceRecovery() ? activeExplicitImports.materializedSignatures() : Map.of()));
+                    android.isAndroidUsed(),
+                    request.sourceRecovery() ? activeExplicitImports.materializedSignatures() : Map.of(),
+                    passiveStubs.synthesizedCount() > 0,
+                    Set.copyOf(passiveStubs.synthesizedFqns())));
         }
         progress.onModuleCompleted(
                 request.module().value(),
@@ -1062,7 +1064,7 @@ final class Extraction {
             if (!shiftedReactorDocs.isEmpty()) {
                 ModuleIncrementalCache.put(new ModuleIncrementalCache.ModuleEntry(
                         moduleContextKey, Set.of(), Map.copyOf(updatedEntries), Map.copyOf(nextReactorAbis), false,
-                        prevEntry.recoverySignatures()));
+                        prevEntry.recoverySignatures(), prevEntry.hasPassiveStubs(), prevEntry.passiveStubFqns()));
             }
             int totalFiles = request.sources().size();
             progress.onModuleStarted(request.module().value(), request.sourceSet().name(), totalFiles);
@@ -1103,9 +1105,13 @@ final class Extraction {
                 return Optional.empty();
             }
             android.observeUnit(raw.ast());
-            passiveStubs.observeUnit(raw.ast());
-            if (android.isAndroidUsed() || passiveStubs.isActive()) {
+            if (android.isAndroidUsed()) {
                 incrementalStats = ModuleIncrementalCache.IncrementalStats.cold(0, "android-detected-in-change");
+                return Optional.empty();
+            }
+            passiveStubs.observeUnit(raw.ast());
+            if (passiveStubs.isActive()) {
+                incrementalStats = ModuleIncrementalCache.IncrementalStats.cold(0, "passive-stubs-in-change");
                 return Optional.empty();
             }
             SourceDocumentIdentity docId = raw.input().document().identity();
@@ -1316,9 +1322,13 @@ final class Extraction {
                     return Optional.empty();
                 }
                 android.observeUnit(raw.ast());
-                passiveStubs.observeUnit(raw.ast());
-                if (android.isAndroidUsed() || passiveStubs.isActive()) {
+                if (android.isAndroidUsed()) {
                     incrementalStats = ModuleIncrementalCache.IncrementalStats.cold(0, "android-detected-in-dependent");
+                    return Optional.empty();
+                }
+                passiveStubs.observeUnit(raw.ast());
+                if (passiveStubs.isActive()) {
+                    incrementalStats = ModuleIncrementalCache.IncrementalStats.cold(0, "passive-stubs-in-dependent");
                     return Optional.empty();
                 }
                 SourceDocumentIdentity docId = raw.input().document().identity();
@@ -1326,6 +1336,10 @@ final class Extraction {
                 changedAbiByDoc.put(docId,
                         SourceAbiFingerprinter.fingerprint(raw.ast(), raw.input().document().path()));
             }
+        }
+        if (prevEntry.hasPassiveStubs() && touchesPassiveStubs(prevEntry.passiveStubFqns(), changedFullByDoc.values())) {
+            incrementalStats = ModuleIncrementalCache.IncrementalStats.cold(0, "passive-stubs-impacted");
+            return Optional.empty();
         }
 
         // Build clean primary FQN index (0 clean files parsed!) + sourceTypeNames +
@@ -1597,7 +1611,7 @@ final class Extraction {
 
         ModuleIncrementalCache.put(new ModuleIncrementalCache.ModuleEntry(
                 moduleContextKey, Set.of(), Map.copyOf(nextUnitEntries), Map.copyOf(nextReactorAbis), false,
-                nextRecoverySignatures));
+                nextRecoverySignatures, prevEntry.hasPassiveStubs(), prevEntry.passiveStubFqns()));
         progress.onModuleCompleted(
                 request.module().value(),
                 request.sourceSet().name(),
@@ -1623,6 +1637,34 @@ final class Extraction {
                 reboundCounter.get(),
                 Optional.empty());
         return assembled;
+    }
+
+    private static boolean touchesPassiveStubs(
+            Set<String> passiveStubFqns,
+            Collection<IncrementalAndParallelSupport.RawParsedSource> dirtyUnits) {
+        if (passiveStubFqns == null || passiveStubFqns.isEmpty() || dirtyUnits.isEmpty()) {
+            return false;
+        }
+        var stubSimpleNames = new HashSet<String>(passiveStubFqns.size() * 2);
+        for (String fqn : passiveStubFqns) {
+            int dot = fqn.lastIndexOf('.');
+            stubSimpleNames.add(dot >= 0 ? fqn.substring(dot + 1) : fqn);
+        }
+        for (var raw : dirtyUnits) {
+            if (raw == null || raw.ast() == null) continue;
+            for (var imp : raw.ast().getImports()) {
+                String name = imp.getNameAsString();
+                if (passiveStubFqns.contains(name)) return true;
+                int dot = name.lastIndexOf('.');
+                if (dot >= 0 && stubSimpleNames.contains(name.substring(dot + 1))) return true;
+            }
+            for (var sn : raw.ast().findAll(com.github.javaparser.ast.expr.SimpleName.class)) {
+                if (stubSimpleNames.contains(sn.asString())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private Map<Integer, com.github.javaparser.resolution.TypeSolver> buildLazyReactorSolvers(

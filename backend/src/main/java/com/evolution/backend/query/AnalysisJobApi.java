@@ -71,9 +71,14 @@ final class AnalysisJobApi {
             } else if (path.equals("/api/v1/analysis/jobs")) {
                 if (method.equals("GET")) { empty(body); data = jobs.history(20,Optional.empty()); }
                 else {
-                    method(method,"POST"); var input = decode(body,contentType,"setup","idempotencyKey","force","mode","analysisProfile","ref","projectionProfile");
+                    method(method,"POST"); var input = decode(body,contentType,"setup","idempotencyKey","force","mode","analysisProfile","ref","projectionProfile","progressivePreviews");
                     if (input.containsKey("force") && !(input.get("force") instanceof Boolean))
                         throw new IllegalArgumentException("Expected boolean force");
+                    if (input.containsKey("progressivePreviews") && input.get("progressivePreviews") != null
+                            && !(input.get("progressivePreviews") instanceof Boolean))
+                        throw new IllegalArgumentException("Expected boolean progressivePreviews");
+                    Optional<Boolean> progressivePreviews = input.get("progressivePreviews") instanceof Boolean b
+                            ? Optional.of(b) : Optional.empty();
                     var setup = QueryJson.text(input,"setup");
                     if (connections != null && connections.existsOwnedByOther(setup))
                         throw new Failure(403,"ACCESS_DENIED");
@@ -95,7 +100,7 @@ final class AnalysisJobApi {
                     var ref = QueryJson.optionalText(input,"ref");
                     var projectionProfile = parseProjectionProfile(input);
                     var submission = jobs.submit(setup,QueryJson.text(input,"idempotencyKey"),
-                            Boolean.TRUE.equals(input.get("force")),mode,ref,projectionProfile);
+                            Boolean.TRUE.equals(input.get("force")),mode,ref,projectionProfile,progressivePreviews);
                     data = submission.job(); status = submission.created() ? 202 : 200;
                 }
             } else if (path.equals("/api/v1/analysis/jobs/history")) {

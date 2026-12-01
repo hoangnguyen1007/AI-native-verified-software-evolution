@@ -71,6 +71,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         private final BuildDeltaCache buildDelta;
         private final IncrementalSpringCache springCache;
         private final IncrementalGraphProjector graphProjector;
+        private final com.evolution.analysis.treesitter.SyntaxFastFileCache syntaxFastCache;
         private final Map<RepositoryIdentity, LastPublication> lastPublishedByRepo = Collections
                 .synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
                     @Override
@@ -92,6 +93,8 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             this.buildDelta = new BuildDeltaCache(cacheRoot);
             this.springCache = new IncrementalSpringCache();
             this.graphProjector = new IncrementalGraphProjector(cacheRoot.resolve("graph-templates"));
+            this.syntaxFastCache = new com.evolution.analysis.treesitter.SyntaxFastFileCache(
+                    cacheRoot.resolve("syntax-fast-files"));
         }
 
         public BuildDeltaCache buildDelta() {
@@ -104,6 +107,10 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
 
         public IncrementalGraphProjector graphProjector() {
             return graphProjector;
+        }
+
+        public com.evolution.analysis.treesitter.SyntaxFastFileCache syntaxFastCache() {
+            return syntaxFastCache;
         }
 
         Optional<LastPublication> lastPublished(RepositoryIdentity repository) {
@@ -271,11 +278,14 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
     private record PlatformCacheKey(Path jdk, int release) {
     }
 
+    private record CachedPlatformEntry(long releaseMtimeMillis, long releaseSize, PlatformSymbolResult result) {
+    }
+
     private static final int PLATFORM_CACHE_CAPACITY = 16;
-    private static final Map<PlatformCacheKey, PlatformSymbolResult> PLATFORM_CACHE = Collections
+    private static final Map<PlatformCacheKey, CachedPlatformEntry> PLATFORM_CACHE = Collections
             .synchronizedMap(new LinkedHashMap<>(8, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<PlatformCacheKey, PlatformSymbolResult> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<PlatformCacheKey, CachedPlatformEntry> eldest) {
                     return size() > PLATFORM_CACHE_CAPACITY;
                 }
             });
@@ -287,14 +297,32 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
     private static PlatformSymbolResult acquirePlatform(Path jdk, int release) {
         var normalized = jdk.toAbsolutePath().normalize();
         var key = new PlatformCacheKey(normalized, release);
+        long[] stat = readReleaseStat(normalized);
         var cached = PLATFORM_CACHE.get(key);
-        if (cached != null)
-            return cached;
+        if (cached != null && stat != null
+                && cached.releaseMtimeMillis() == stat[0]
+                && cached.releaseSize() == stat[1]) {
+            return cached.result();
+        }
         var acquired = new FilesystemJdkPlatformProvider().acquire(normalized,
                 new PlatformSymbolRequest(release, 128, 128_000_000, 512_000_000));
-        if (acquired.platform().isPresent())
-            PLATFORM_CACHE.put(key, acquired);
+        if (acquired.platform().isPresent() && stat != null)
+            PLATFORM_CACHE.put(key, new CachedPlatformEntry(stat[0], stat[1], acquired));
         return acquired;
+    }
+
+    private static long[] readReleaseStat(Path jdkRoot) {
+        try {
+            Path releaseFile = jdkRoot.resolve("release");
+            if (!Files.isRegularFile(releaseFile, LinkOption.NOFOLLOW_LINKS)) {
+                return null;
+            }
+            var attrs = Files.readAttributes(releaseFile, java.nio.file.attribute.BasicFileAttributes.class,
+                    LinkOption.NOFOLLOW_LINKS);
+            return new long[] { attrs.lastModifiedTime().toMillis(), attrs.size() };
+        } catch (IOException ignored) {
+            return null;
+        }
     }
 
     public record NativeExecutionConfig(
@@ -499,7 +527,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
 
             @Override
             public boolean supportsProgressivePreviews() {
-                return true;
+                return control.supportsProgressivePreviews();
             }
         };
     }
@@ -685,6 +713,18 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                             List.of(nativeBuildRequiredGap(EvidenceContext.forSnapshot(snapshot), nativeBuild)),
                             Optional.empty(), Optional.empty(), List.of());
                 }
+            }
+            if (control.mode().isSyntaxFast() && nativeConfig.javaCapture().isEmpty()) {
+                var streamingSel = intake.compatibilityStreaming(control.id(), input.repository(), input.revision(),
+                        input.dirty(), input.includeTests(), false, List.copyOf(excluded));
+                control.checkpoint();
+                if (control.beginReuseCheck() && (input.dirty() || input.revision().isPresent())) {
+                    try {
+                        verifiedInventory = !intake.hasUncapturedEntries(control.id());
+                    } catch (IOException unavailable) {
+                        /* Reuse is optional; keep the normal analysis path. */ }
+                }
+                return runSyntaxFastStreaming(intake, streamingSel, readiness, verifiedInventory, deltaCtx, control);
             }
             acquisition = intake.compatibility(control.id(), input.repository(), input.revision(), input.dirty(),
                     input.includeTests(), false, List.copyOf(excluded));
@@ -1933,6 +1973,97 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         return (int) Math.min(Integer.MAX_VALUE, value);
     }
 
+    private ContentDigest fastModeReuseKey(
+            ContentDigest acquisitionIdentity,
+            ReadinessPlan readiness,
+            Progress control) {
+        return CanonicalJson.sha256(List.of(
+                "workbench-fast-nonjava-mode:v2",
+                acquisitionIdentity,
+                readiness.identity(),
+                control.mode().name(),
+                projectionProfileName(control.projectionProfile()),
+                input.policy().map(p -> List.of(ContentDigest.sha256(p.bytes()), p.scoreScope())).orElse(List.of())));
+    }
+
+    private static byte[] readCasVerifiedBytes(RepositoryContentStore store, ContentHandle handle) throws IOException {
+        if (store instanceof StreamingContentStore streamingStore) {
+            return streamingStore.readVerifiedBytes(handle);
+        }
+        try (var in = store.open(handle)) {
+            byte[] bytes = in.readAllBytes();
+            if (bytes.length != handle.size() || !ContentDigest.sha256(bytes).equals(handle.digest())) {
+                throw new IOException("CAS_CONTENT_MISMATCH");
+            }
+            return bytes;
+        }
+    }
+
+    private AnalysisJobs.RunResult runSyntaxFastStreaming(
+            RepositoryIntake intake,
+            StreamingRepositoryAcquirer.StreamingCompatibilityResult streaming,
+            ReadinessPlan readiness,
+            boolean verifiedInventory,
+            AcquisitionDeltaContext deltaCtx,
+            Progress control) throws Exception {
+        boolean incrementalEnabled = !Boolean.getBoolean("evo.incremental.disabled");
+        var snapshot = streaming.snapshot();
+        var snapshotId = snapshot.identity();
+        if (verifiedInventory) {
+            var reusable = control.reuse(fastModeReuseKey(streaming.identity(), readiness, control));
+            if (reusable.isPresent()) {
+                return reusable.orElseThrow();
+            }
+        }
+        control.stage(AnalysisJobs.Stage.ANALYSIS);
+        control.checkpoint();
+
+        boolean hasDocuments = !snapshot.documents().isEmpty();
+        var streamingInputs = new ArrayList<com.evolution.analysis.treesitter.TreeSitterSourceFrontend.SyntaxFastFileInput>(
+                streaming.files().size());
+        var descriptors = new ArrayList<StaticPolyglotScan.SyntaxFastDocDescriptor>(streaming.files().size());
+        var cfgFiles = new TreeMap<String, byte[]>();
+        long totalFileBytes = 0L;
+        for (var file : streaming.files()) {
+            var handle = file.handle();
+            long size = handle.size();
+            if (size > 16L * 1024 * 1024) {
+                continue;
+            }
+            totalFileBytes += size;
+            String path = file.path();
+            streamingInputs.add(new com.evolution.analysis.treesitter.TreeSitterSourceFrontend.SyntaxFastFileInput(
+                    path, handle.digest(), size, () -> readCasVerifiedBytes(intake.content(), handle)));
+            descriptors.add(new StaticPolyglotScan.SyntaxFastDocDescriptor(path, handle.digest(), size));
+            if (hasDocuments && size <= 262_144) {
+                String lower = path.toLowerCase(Locale.ROOT);
+                if (lower.endsWith(".yml") || lower.endsWith(".yaml")
+                        || lower.endsWith(".properties") || lower.endsWith(".xml")) {
+                    cfgFiles.put(path, readCasVerifiedBytes(intake.content(), handle));
+                }
+            }
+        }
+
+        control.reportProgress(0, Math.max(1, descriptors.size()),
+                "Running Tree-sitter 2-pass syntax-fast scan");
+        var sfResult = new com.evolution.analysis.treesitter.TreeSitterSourceFrontend().indexSyntaxFastStreaming(
+                streamingInputs, true, sharedCaches.syntaxFastCache(), control);
+        KnowledgeGraph baseSyntaxGraph = new StaticPolyglotScan().buildSyntaxFastGraphStreaming(
+                input.repository(), snapshotId, descriptors, sfResult);
+        var cfgResult = ingestLightweightConfig(snapshot, cfgFiles);
+        return finalizeSyntaxFastOutcome(
+                snapshotId,
+                streaming.identity(),
+                inputProblems(streaming.provider(), streaming.identity(), streaming.problems()),
+                totalFileBytes,
+                descriptors.size(),
+                baseSyntaxGraph,
+                cfgResult,
+                deltaCtx,
+                incrementalEnabled,
+                control);
+    }
+
     private AnalysisJobs.RunResult runFastNonJavaSemanticMode(
             RepositoryAcquisitionResult acquisition,
             ReadinessPlan readiness,
@@ -1945,16 +2076,8 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         var snapshotId = acquisition.snapshot().orElseThrow().identity();
         var evContext = EvidenceContext.forSnapshot(snapshotId);
         var projectionProfile = control.projectionProfile();
-        Optional<ContentDigest> reuseKey = Optional.empty();
         if (verifiedInventory) {
-            reuseKey = Optional.of(CanonicalJson.sha256(List.of(
-                    "workbench-fast-nonjava-mode:v2",
-                    acquisition.identity(),
-                    readiness.identity(),
-                    control.mode().name(),
-                    projectionProfileName(projectionProfile),
-                    input.policy().map(p -> List.of(ContentDigest.sha256(p.bytes()), p.scoreScope())).orElse(List.of()))));
-            var reusable = control.reuse(reuseKey.orElseThrow());
+            var reusable = control.reuse(fastModeReuseKey(acquisition.identity(), readiness, control));
             if (reusable.isPresent()) {
                 return reusable.orElseThrow();
             }
@@ -1962,62 +2085,125 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
 
         control.stage(AnalysisJobs.Stage.ANALYSIS);
         control.checkpoint();
-        KnowledgeGraph graph;
-        var gaps = new ArrayList<CapabilityGapRecord>();
-        long polyHits = 0L;
-        long polyMisses = 0L;
-
         if (control.mode().isSyntaxFast()) {
             var filesByPath = new TreeMap<String, byte[]>();
+            long totalFileBytes = 0L;
             for (var file : acquisition.files()) {
                 if (file.path() != null && file.size() <= 16L * 1024 * 1024) {
                     filesByPath.put(file.path(), file.bytes());
+                    totalFileBytes += file.size();
                 }
             }
             control.reportProgress(0, Math.max(1, filesByPath.size()),
                     "Running Tree-sitter 2-pass syntax-fast scan");
             KnowledgeGraph baseSyntaxGraph = new StaticPolyglotScan().buildSyntaxFastGraph(
-                    input.repository(), snapshotId, filesByPath, control);
+                    input.repository(), snapshotId, filesByPath, null, sharedCaches.syntaxFastCache(), control);
             var cfgResult = ingestLightweightConfig(acquisition.snapshot().orElseThrow(), filesByPath);
-            CapabilityGapRecord skippedGap = fastModeSkippedGap(
-                    evContext, input.repository(),
-                    "SYNTAX_FAST_SEMANTIC_SKIPPED",
-                    "Syntax-fast profile executed 2-pass Tree-sitter & config indexing only; JDK, Maven/Gradle, and deep Java semantics were skipped.");
-            gaps.add(skippedGap);
-            graph = augmentSyntaxFastGraph(baseSyntaxGraph, cfgResult, skippedGap);
-            control.reportProgress(Math.max(1, filesByPath.size()), Math.max(1, filesByPath.size()),
-                    "Syntax-fast index complete");
-        } else {
-            var languageEvidence = loadSemanticPublication(localSourceRoot, control);
-            var verifiedPolyglotBytes = extractPolyglotBytes(acquisition);
-            var incrementalRoot = incrementalEnabled
-                    ? Optional.of(intakeDirectory.resolve("incremental-cache"))
-                    : Optional.<Path>empty();
-            PolyglotScan.Result polyglot;
-            try (var attached = artifactSession.attach();
-                 var roIntake = new RepositoryIntake(intakeDirectory, true)) {
-                polyglot = new PolyglotScan().run(
-                        control.id(), roIntake, readiness, evContext, languageEvidence,
-                        intakeDirectory.resolve("semantic-work"), control,
-                        digest -> {
-                            var f = verifiedPolyglotBytes.get(digest);
-                            return f == null ? null : f.bytes();
-                        },
-                        true, roIntake.installedNodeDependencies(control.id()), incrementalRoot);
-            }
-            polyHits = polyglot.syntax().cacheHits();
-            polyMisses = polyglot.syntax().cacheMisses();
-            gaps.addAll(polyglot.gaps());
-            CapabilityGapRecord skippedGap = fastModeSkippedGap(
-                    evContext, input.repository(),
-                    "TOPOLOGY_FAST_SEMANTIC_SKIPPED",
-                    "Topology-fast profile projected polyglot, Compose/K8s, and config topology only; JDK, Maven/Gradle, and deep Java semantics were skipped.");
-            gaps.add(skippedGap);
-            var memStore = GraphProjectionStore.memory();
-            new PolyglotScan().projectTopologyFastRoot(polyglot, memStore, projectionProfile, skippedGap, control);
-            graph = materializeStoreGraph(snapshotId, memStore);
+            return finalizeSyntaxFastOutcome(
+                    snapshotId,
+                    acquisition.identity(),
+                    inputProblems(acquisition),
+                    totalFileBytes,
+                    filesByPath.size(),
+                    baseSyntaxGraph,
+                    cfgResult,
+                    deltaCtx,
+                    incrementalEnabled,
+                    control);
         }
 
+        var gaps = new ArrayList<CapabilityGapRecord>();
+        var languageEvidence = loadSemanticPublication(localSourceRoot, control);
+        var verifiedPolyglotBytes = extractPolyglotBytes(acquisition);
+        var incrementalRoot = incrementalEnabled
+                ? Optional.of(intakeDirectory.resolve("incremental-cache"))
+                : Optional.<Path>empty();
+        PolyglotScan.Result polyglot;
+        try (var attached = artifactSession.attach();
+             var roIntake = new RepositoryIntake(intakeDirectory, true)) {
+            polyglot = new PolyglotScan().run(
+                    control.id(), roIntake, readiness, evContext, languageEvidence,
+                    intakeDirectory.resolve("semantic-work"), control,
+                    digest -> {
+                        var f = verifiedPolyglotBytes.get(digest);
+                        return f == null ? null : f.bytes();
+                    },
+                    true, roIntake.installedNodeDependencies(control.id()), incrementalRoot);
+        }
+        long polyHits = polyglot.syntax().cacheHits();
+        long polyMisses = polyglot.syntax().cacheMisses();
+        gaps.addAll(polyglot.gaps());
+        CapabilityGapRecord skippedGap = fastModeSkippedGap(
+                evContext, input.repository(),
+                "TOPOLOGY_FAST_SEMANTIC_SKIPPED",
+                "Topology-fast profile projected polyglot, Compose/K8s, and config topology only; JDK, Maven/Gradle, and deep Java semantics were skipped.");
+        gaps.add(skippedGap);
+        var memStore = GraphProjectionStore.memory();
+        new PolyglotScan().projectTopologyFastRoot(polyglot, memStore, projectionProfile, skippedGap, control);
+        KnowledgeGraph graph = materializeStoreGraph(snapshotId, memStore);
+        long totalFileBytes = acquisition.files().stream()
+                .mapToLong(com.evolution.analysis.acquisition.AcquiredFile::size).sum();
+        return finalizeFastNonJavaOutcome(
+                acquisition.identity(),
+                inputProblems(acquisition),
+                totalFileBytes,
+                acquisition.files().size(),
+                graph,
+                gaps,
+                polyHits,
+                polyMisses,
+                deltaCtx,
+                incrementalEnabled,
+                control);
+    }
+
+    private AnalysisJobs.Outcome finalizeSyntaxFastOutcome(
+            SnapshotIdentity snapshotId,
+            ContentDigest acquisitionIdentity,
+            List<AnalysisJobs.InputProblem> problems,
+            long totalFileBytes,
+            int scannedFileCount,
+            KnowledgeGraph baseSyntaxGraph,
+            ConfigDataIngestion.Result cfgResult,
+            AcquisitionDeltaContext deltaCtx,
+            boolean incrementalEnabled,
+            Progress control) throws Exception {
+        var evContext = EvidenceContext.forSnapshot(snapshotId);
+        CapabilityGapRecord skippedGap = fastModeSkippedGap(
+                evContext, input.repository(),
+                "SYNTAX_FAST_SEMANTIC_SKIPPED",
+                "Syntax-fast profile executed 2-pass Tree-sitter & config indexing only; JDK, Maven/Gradle, and deep Java semantics were skipped.");
+        var gaps = new ArrayList<CapabilityGapRecord>();
+        gaps.add(skippedGap);
+        KnowledgeGraph graph = augmentSyntaxFastGraph(baseSyntaxGraph, cfgResult, skippedGap);
+        control.reportProgress(Math.max(1, scannedFileCount), Math.max(1, scannedFileCount),
+                "Syntax-fast index complete");
+        return finalizeFastNonJavaOutcome(
+                acquisitionIdentity,
+                problems,
+                totalFileBytes,
+                scannedFileCount,
+                graph,
+                gaps,
+                0L,
+                0L,
+                deltaCtx,
+                incrementalEnabled,
+                control);
+    }
+
+    private AnalysisJobs.Outcome finalizeFastNonJavaOutcome(
+            ContentDigest acquisitionIdentity,
+            List<AnalysisJobs.InputProblem> problems,
+            long totalFileBytes,
+            int fileCount,
+            KnowledgeGraph graph,
+            List<CapabilityGapRecord> gaps,
+            long polyHits,
+            long polyMisses,
+            AcquisitionDeltaContext deltaCtx,
+            boolean incrementalEnabled,
+            Progress control) throws Exception {
         control.stage(AnalysisJobs.Stage.GRAPH);
         control.checkpoint();
         var reports = evaluateOptionalPolicyOnGraph(graph, control, gaps);
@@ -2030,21 +2216,35 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         }
 
         boolean shouldSpill = graphStoreDirectory.isPresent()
-                && UniversalArchitecturePipeline.shouldUseDiskSpill(
-                        acquisition.files().stream().mapToLong(com.evolution.analysis.acquisition.AcquiredFile::size).sum(),
-                        acquisition.files().size(), 0);
+                && UniversalArchitecturePipeline.shouldUseDiskSpill(totalFileBytes, fileCount, 0);
         if (shouldSpill) {
             var storeDir = graphStoreDirectory.orElseThrow();
             var pagesStore = new PartitionedGraphStore(storeDir.resolve("graph-pages"));
+            if (control.mode().isSyntaxFast()
+                    && Boolean.parseBoolean(System.getProperty("evo.graph.evogbin2Primary", "true"))) {
+                var baseMerkleId = incrementalEnabled
+                        ? sharedCaches.lastMerkleGraph(input.repository())
+                        : Optional.<ContentDigest>empty();
+                var merklePub = pagesStore.saveMerkleDeltaV2(baseMerkleId.orElse(null), graph, control);
+                if (incrementalEnabled) {
+                    sharedCaches.recordMerklePublished(input.repository(), merklePub.merkleGraphIdentity());
+                    sharedCaches.recordPublished(input.repository(), graph.snapshot(), graph.identity(),
+                            control.id(), Optional.empty());
+                }
+                return new AnalysisJobs.Outcome(AnalysisJobs.Completion.PARTIAL, Optional.empty(), reports,
+                        List.copyOf(gaps), Optional.of(acquisitionIdentity), Optional.empty(),
+                        problems, Optional.of(graph.identity()),
+                        (int) Math.min(Integer.MAX_VALUE, merklePub.capabilitySummary().uniqueGapNodes()));
+            }
             var pub = pagesStore.build(graph, storeDir, control, store -> {});
             return new AnalysisJobs.Outcome(AnalysisJobs.Completion.PARTIAL, Optional.empty(), reports,
-                    List.copyOf(gaps), Optional.of(acquisition.identity()), Optional.empty(),
-                    inputProblems(acquisition), Optional.of(pub.graph()),
+                    List.copyOf(gaps), Optional.of(acquisitionIdentity), Optional.empty(),
+                    problems, Optional.of(pub.graph()),
                     (int) Math.min(Integer.MAX_VALUE, pub.gapNodes()));
         }
         return new AnalysisJobs.Outcome(AnalysisJobs.Completion.PARTIAL, Optional.of(graph), reports,
-                List.copyOf(gaps), Optional.of(acquisition.identity()), Optional.empty(),
-                inputProblems(acquisition));
+                List.copyOf(gaps), Optional.of(acquisitionIdentity), Optional.empty(),
+                problems);
     }
 
     public static ConfigDataIngestion.Result ingestLightweightConfig(
@@ -2201,8 +2401,15 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
     }
 
     private static List<AnalysisJobs.InputProblem> inputProblems(RepositoryAcquisitionResult acquisition) {
-        return acquisition.problems().stream()
-                .map(p -> new AnalysisJobs.InputProblem(acquisition.provider(), acquisition.identity(), p)).toList();
+        return inputProblems(acquisition.provider(), acquisition.identity(), acquisition.problems());
+    }
+
+    private static List<AnalysisJobs.InputProblem> inputProblems(
+            VersionedIdentifier provider,
+            ContentDigest sourceIdentity,
+            List<RepositoryAcquisitionResult.Problem> problems) {
+        return problems.stream()
+                .map(p -> new AnalysisJobs.InputProblem(provider, sourceIdentity, p)).toList();
     }
 
     private static Map<ContentDigest, com.evolution.analysis.acquisition.AcquiredFile> extractPolyglotBytes(

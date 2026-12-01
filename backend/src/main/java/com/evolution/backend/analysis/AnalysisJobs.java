@@ -536,6 +536,23 @@ public final class AnalysisJobs implements AutoCloseable {
             return job.projectionProfile;
         }
 
+        public boolean supportsProgressivePreviews() {
+            if (previewStore == null
+                    || Boolean.getBoolean("evo.progressive.disabled")
+                    || "false".equalsIgnoreCase(System.getProperty("evo.progressive.previews"))) {
+                return false;
+            }
+            if (job.progressivePreviews.isPresent()) {
+                return job.progressivePreviews.orElseThrow();
+            }
+            if (Boolean.getBoolean("evo.progressive.requireSubscriber")) {
+                return eventBroker.subscriberCount(job.id.toString()) > 0
+                        || System.getProperty("evo.progressive.partialPreviewIntervalMs") != null
+                        || Boolean.getBoolean("evo.progressive.always");
+            }
+            return true;
+        }
+
         boolean beginReuseCheck() {
             if (disk == null)
                 return false;
@@ -793,6 +810,7 @@ public final class AnalysisJobs implements AutoCloseable {
         AnalysisMode mode = AnalysisMode.FULL;
         Optional<String> requestedRef = Optional.empty();
         String projectionProfile = LocalAnalysisRunner.configuredProjectionProfileName();
+        Optional<Boolean> progressivePreviews = Optional.empty();
         boolean acquisitionTelemetryRecorded;
         ContentDigest inputKey;
         Reuse reuse;
@@ -1132,7 +1150,13 @@ public final class AnalysisJobs implements AutoCloseable {
 
     public synchronized Submission submit(String setup, String idempotencyKey, boolean force, AnalysisMode mode,
             Optional<String> ref, Optional<String> projectionProfile) {
+        return submit(setup, idempotencyKey, force, mode, ref, projectionProfile, Optional.empty());
+    }
+
+    public synchronized Submission submit(String setup, String idempotencyKey, boolean force, AnalysisMode mode,
+            Optional<String> ref, Optional<String> projectionProfile, Optional<Boolean> progressivePreviews) {
         Objects.requireNonNull(mode);
+        Objects.requireNonNull(progressivePreviews, "progressivePreviews");
         var normalizedRef = normalizeRef(ref);
         String resolvedProfile = normalizeProjectionProfile(projectionProfile);
         identifier(setup);
@@ -1182,6 +1206,7 @@ public final class AnalysisJobs implements AutoCloseable {
         job.mode = mode;
         job.requestedRef = normalizedRef;
         job.projectionProfile = resolvedProfile;
+        job.progressivePreviews = progressivePreviews;
         job.retry = idempotencyKey;
         job.ownerUserId = callerUserId;
         job.requestContext = com.evolution.backend.auth.RequestContext.current().orElse(null);

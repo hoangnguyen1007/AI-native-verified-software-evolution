@@ -581,6 +581,55 @@ class IncrementalAcquisitionDeltaTest {
         }
     }
 
+    @Test
+    void noChangeAliasReuseSkipsSqliteCloningAndSurvivesCloseReopenJournalReplay() throws Exception {
+        Path src = Files.createDirectory(temp.resolve("alias-src"));
+        for (int i = 0; i < 4; i++) {
+            Path f = src.resolve("pkg/Svc" + i + ".java");
+            Files.createDirectories(f.getParent());
+            Files.writeString(f, "package pkg; class Svc" + i + " { int id() { return " + i + "; } }\n");
+        }
+        FileTime past = FileTime.fromMillis(System.currentTimeMillis() - 10_000L);
+        try (var walk = Files.walk(src)) {
+            for (Path p : walk.toList()) {
+                if (Files.isRegularFile(p)) Files.setLastModifiedTime(p, past);
+            }
+        }
+        var req = new StreamingAcquisitionRequest(REPO, Optional.empty(), true, List.of());
+        var cas = new StreamingContentStore(temp.resolve("alias-cas"));
+        Path metaDir = temp.resolve("alias-meta");
+        InventoryManifest baseManifest;
+        int baseEntryCount;
+        try (var store = new SqliteInventoryStore(metaDir, cas)) {
+            var acq = new StreamingRepositoryAcquirer(cas, store);
+            var r1 = acq.acquireIncremental(src, "rev-base", Optional.empty(), req, false, () -> false);
+            assertEquals(JobJournal.State.COMPLETE, r1.receipt().state());
+            baseManifest = r1.receipt().manifest().orElseThrow();
+            baseEntryCount = store.page("rev-base", 100, Optional.empty()).entries().size();
+
+            var r2 = acq.acquireIncremental(src, "rev-alias", Optional.of("rev-base"), req, false, () -> false);
+            assertTrue(r2.incrementalUsed());
+            assertEquals("NO_CHANGE_ALIAS_REUSE", r2.fallbackReason());
+            assertEquals(baseManifest.inventory(), r2.receipt().manifest().orElseThrow().inventory());
+        }
+        // Reopen DB (replay WAL/journal) and verify aliased revision resolves identically + supports subsequent 1-file edit.
+        try (var reopened = new SqliteInventoryStore(metaDir, cas)) {
+            assertEquals(Optional.of(baseManifest), reopened.manifest("rev-alias"));
+            assertEquals(baseEntryCount, reopened.page("rev-alias", 100, Optional.empty()).entries().size());
+
+            Files.writeString(src.resolve("pkg/Svc0.java"), "package pkg; class Svc0 { int id() { return 999; } }\n");
+            var acq = new StreamingRepositoryAcquirer(cas, reopened);
+            var r3 = acq.acquireIncremental(src, "rev-edited", Optional.of("rev-alias"), req, false, () -> false);
+            var coldStore = new SqliteInventoryStore(temp.resolve("alias-cold-meta"), cas);
+            try (coldStore) {
+                var coldAcq = new StreamingRepositoryAcquirer(cas, coldStore);
+                var cold = coldAcq.acquire(src, "rev-cold-edited", req, () -> false);
+                assertEquals(cold.manifest().orElseThrow().inventory(),
+                        r3.receipt().manifest().orElseThrow().inventory());
+            }
+        }
+    }
+
     private static void pinCommit(SqliteInventoryStore store, StreamingContentStore cas, String revision,
             StreamingAcquisitionRequest req, URI uri, String commit) throws Exception {
         var job = store.create(revision, CanonicalJson.sha256(List.of(req.identity(), uri.toString(), "HEAD")), Optional.empty());

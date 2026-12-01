@@ -787,7 +787,7 @@
     )) {
       state.retry = null;
     }
-    const request = state.retry ||= { setup, idempotencyKey: crypto.randomUUID(), projectionProfile, ...(force ? { force: true } : {}), ...(mode && mode !== 'FULL' ? { mode } : {}), ...(selectedRef ? { ref: selectedRef } : {}) };
+    const request = state.retry ||= { setup, idempotencyKey: crypto.randomUUID(), projectionProfile, progressivePreviews: true, ...(force ? { force: true } : {}), ...(mode && mode !== 'FULL' ? { mode } : {}), ...(selectedRef ? { ref: selectedRef } : {}) };
     state.autoOpenLog = true;
     $('run-options').open = false; state.submitting = request; syncRunControls(); updateResultStatus();
     showSubmittingLog(mode, projectionProfile);

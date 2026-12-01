@@ -385,6 +385,17 @@ public final class StreamingRepositoryAcquirer {
             long scanStartMs = System.currentTimeMillis();
             long racyCutoffMs = baseHead.sealedAtMillis() > 0 ? (baseHead.sealedAtMillis() - RACY_GIT_GUARD_MS) : Long.MIN_VALUE;
 
+            var noChangeAlias = tryFastNoChangeAlias(
+                    root, revision, baseHead, request, verifyAll, scanStartMs, racyCutoffMs, cancelled);
+            if (noChangeAlias != null) {
+                var manifest = noChangeAlias.receipt().manifest().orElseThrow();
+                var payload = content.put(
+                        new ByteArrayInputStream(CanonicalJson.write(manifest).getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                        cancelled);
+                inventory.transition(revision, job.revision(), JobJournal.State.COMPLETE, "", Optional.of(payload));
+                return noChangeAlias;
+            }
+
             inventory.cloneBase(revision, baseHead.revision(), baseHead.inventory());
             // Stream base observations via indexed primary-key lookups rather than loading 100% of rows into RAM.
             var visitedRawKeys = new HashSet<String>();
@@ -713,6 +724,197 @@ public final class StreamingRepositoryAcquirer {
 
     private record VerifyItem(InventoryEntry entry, BoundedTasks.Task<Boolean> task) {}
 
+    private IncrementalReceipt tryFastNoChangeAlias(
+            Path root,
+            String revision,
+            SqliteInventoryStore.SealedHead baseHead,
+            StreamingAcquisitionRequest request,
+            boolean verifyAll,
+            long scanStartMs,
+            long racyCutoffMs,
+            BooleanSupplier cancelled) throws IOException {
+        var baseManifestOpt = inventory.manifest(baseHead.revision());
+        if (baseManifestOpt.isEmpty() || baseManifestOpt.orElseThrow().entries() > 250_000L) {
+            return null;
+        }
+        Map<String, SqliteInventoryStore.Observation> baseObsMap = inventory.loadObservationsByKey(baseHead.revision());
+        if (baseObsMap.isEmpty()) {
+            return null;
+        }
+        record FileCheck(Path file, ContentHandle handle, String expectedStamp) {}
+        var filesToVerify = new ArrayList<FileCheck>();
+        var matchedKeys = new HashSet<String>(Math.max(16, baseObsMap.size() * 2));
+        long unchangedFiles = 0L;
+        long racyOrVerified = 0L;
+
+        class FastFrame implements AutoCloseable {
+            final Path path; final String logical; final BasicFileAttributes before;
+            final DirectoryStream<Path> stream; final Iterator<Path> iterator;
+            FastFrame(Path path, String logical, BasicFileAttributes knownBefore) throws IOException {
+                this.path = path;
+                this.logical = logical;
+                this.before = knownBefore != null ? knownBefore : childAttributes(path);
+                if (this.before.isSymbolicLink() || this.before.isOther()) throw new IOException("UNSAFE_PATH");
+                this.stream = Files.newDirectoryStream(path);
+                this.iterator = stream.iterator();
+            }
+            @Override public void close() throws IOException { stream.close(); }
+        }
+
+        var stack = new ArrayDeque<FastFrame>();
+        try {
+            stack.push(new FastFrame(root, "", null));
+            while (!stack.isEmpty()) {
+                check(cancelled);
+                var frame = stack.peek();
+                if (!frame.iterator.hasNext()) {
+                    if (!stamp(frame.before).equals(stamp(childAttributes(frame.path)))) {
+                        return null;
+                    }
+                    frame.close();
+                    stack.pop();
+                    continue;
+                }
+                Path file = frame.iterator.next();
+                BasicFileAttributes attrs;
+                try {
+                    attrs = childAttributes(file);
+                } catch (IOException unavailable) {
+                    return null;
+                }
+                boolean isSymlink = attrs.isSymbolicLink();
+                LogicalPath path = logicalPath(root, file, isSymlink);
+                String key = path.key();
+                SqliteInventoryStore.Observation base = baseObsMap.get(key);
+                if (base == null || !matchedKeys.add(key)) {
+                    return null;
+                }
+                String logical = path.utf8().orElse("raw-name-" + key);
+                Kind kind = isSymlink ? Kind.SYMBOLIC_LINK
+                        : (attrs.isDirectory() && !attrs.isOther()) ? Kind.DIRECTORY
+                        : (attrs.isRegularFile() && !attrs.isOther()) ? Kind.FILE
+                        : Kind.SPECIAL;
+                String currentStamp = stamp(attrs);
+
+                if (request.excludes(logical)) {
+                    if (base.entry().disposition() != Disposition.EXCLUDED
+                            || base.entry().kind() != kind
+                            || !base.stamp().equals(currentStamp)) {
+                        return null;
+                    }
+                    continue;
+                }
+                if (kind == Kind.DIRECTORY) {
+                    if (base.entry().kind() != Kind.DIRECTORY
+                            || base.entry().disposition() != Disposition.ACQUIRED
+                            || !base.stamp().equals(currentStamp)) {
+                        return null;
+                    }
+                    stack.push(new FastFrame(file, logical, attrs));
+                    continue;
+                }
+                if (kind == Kind.FILE) {
+                    if (base.entry().kind() != Kind.FILE
+                            || base.entry().disposition() != Disposition.ACQUIRED
+                            || !base.stamp().equals(currentStamp)
+                            || base.entry().content().isEmpty()) {
+                        return null;
+                    }
+                    ContentHandle baseHandle = base.entry().content().orElseThrow();
+                    if (!content.hasObjectFast(baseHandle)) {
+                        return null;
+                    }
+                    unchangedFiles++;
+                    long mtimeMs = attrs.lastModifiedTime().toMillis();
+                    boolean nonRacy = !verifyAll && racyCutoffMs != Long.MIN_VALUE
+                            && mtimeMs < racyCutoffMs && mtimeMs <= scanStartMs;
+                    if (!nonRacy) {
+                        racyOrVerified++;
+                        filesToVerify.add(new FileCheck(file, baseHandle, currentStamp));
+                    }
+                    continue;
+                }
+                if (kind == Kind.SYMBOLIC_LINK) {
+                    if (base.entry().kind() != Kind.SYMBOLIC_LINK
+                            || base.entry().disposition() != Disposition.ACQUIRED
+                            || !base.stamp().equals(currentStamp)
+                            || base.entry().content().isEmpty()
+                            || !content.hasObjectFast(base.entry().content().orElseThrow())) {
+                        return null;
+                    }
+                    String target = Files.readSymbolicLink(file).toString();
+                    if (!Optional.of(target).equals(base.entry().target())) {
+                        return null;
+                    }
+                    continue;
+                }
+                return null;
+            }
+        } catch (IOException treeModifiedOrUnsafe) {
+            return null;
+        } finally {
+            for (var f : stack) {
+                try { f.close(); } catch (IOException ignored) {}
+            }
+        }
+
+        if (matchedKeys.size() != baseObsMap.size()) {
+            return null;
+        }
+
+        if (!filesToVerify.isEmpty()) {
+            int workers = BoundedTasks.automaticWorkers();
+            if (workers > 1 && filesToVerify.size() >= PARALLEL_VERIFY_MIN_FILES) {
+                int maxPending = workers * 4;
+                try (var pool = new BoundedTasks(workers, maxPending, "evo-nochange-verify", cancelled)) {
+                    var pending = new ArrayDeque<BoundedTasks.Task<Boolean>>(maxPending);
+                    for (var fc : filesToVerify) {
+                        check(cancelled);
+                        if (pending.size() >= maxPending) {
+                            if (!pending.removeFirst().await()) return null;
+                        }
+                        pending.addLast(pool.submit(() -> {
+                            try {
+                                var currentAttrs = childAttributes(fc.file());
+                                if (currentAttrs.isOther() && currentAttrs.isDirectory()) return false;
+                                return fc.expectedStamp().equals(stamp(currentAttrs))
+                                        && matches(fc.file(), fc.handle(), cancelled);
+                            } catch (IOException failure) {
+                                return false;
+                            }
+                        }));
+                    }
+                    while (!pending.isEmpty()) {
+                        if (!pending.removeFirst().await()) return null;
+                    }
+                }
+            } else {
+                for (var fc : filesToVerify) {
+                    check(cancelled);
+                    try {
+                        var currentAttrs = childAttributes(fc.file());
+                        if (currentAttrs.isOther() && currentAttrs.isDirectory()) return null;
+                        if (!fc.expectedStamp().equals(stamp(currentAttrs))
+                                || !matches(fc.file(), fc.handle(), cancelled)) {
+                            return null;
+                        }
+                    } catch (IOException failure) {
+                        return null;
+                    }
+                }
+            }
+        }
+
+        InventoryManifest aliased = inventory.aliasSealedRevision(
+                revision, baseHead, request.repository(), request.identity());
+        var delta = new FileDelta(
+                baseHead.revision(), 0L, 0L, 0L, unchangedFiles, racyOrVerified,
+                Set.of(), Set.of(), Set.of());
+        return new IncrementalReceipt(
+                new Receipt(revision, JobJournal.State.COMPLETE, Optional.of(aliased), ""),
+                true, "NO_CHANGE_ALIAS_REUSE", Optional.of(delta));
+    }
+
     private boolean validLink(Path root, Path file, String target, String revision) throws IOException {
         var visited = new HashSet<Path>(); Path current = file;
         while (true) {
@@ -923,15 +1125,56 @@ public final class StreamingRepositoryAcquirer {
         return reason != null && reason.matches("[A-Z_]+") ? reason : "ACQUISITION_IO_UNAVAILABLE";
     }
 
+    /** Selected file metadata backed by CAS without eagerly materializing bytes into heap. */
+    public record SelectedFile(String path, ContentHandle handle) {
+        public SelectedFile {
+            Objects.requireNonNull(path, "path");
+            Objects.requireNonNull(handle, "handle");
+        }
+    }
+
+    /** Streaming compatibility selection result with deterministic identity parity to {@link RepositoryAcquisitionResult}. */
+    public record StreamingCompatibilityResult(
+            VersionedIdentifier provider,
+            ContentDigest identity,
+            RepositorySnapshot snapshot,
+            List<SelectedFile> files,
+            long totalBytes,
+            List<RepositoryAcquisitionResult.Problem> problems) {
+        public StreamingCompatibilityResult {
+            Objects.requireNonNull(provider, "provider");
+            Objects.requireNonNull(identity, "identity");
+            Objects.requireNonNull(snapshot, "snapshot");
+            files = List.copyOf(files);
+            problems = List.copyOf(problems);
+        }
+    }
+
+    private record CompatibilityBundle(
+            StreamingCompatibilityResult streaming,
+            RepositoryAcquisitionResult fullResult) {}
+
     /** Small-input adapter only. A failed budget never truncates the sealed inventory or invents a root snapshot. */
     public RepositoryAcquisitionResult compatibility(String revision, RepositoryAcquisitionRequest request, Predicate<InventoryEntry> selected) throws IOException {
         return compatibility(revision, request, selected, "caller-selected-files:m8.4-v2");
     }
 
     public RepositoryAcquisitionResult compatibility(String revision, RepositoryAcquisitionRequest request, Predicate<InventoryEntry> selected, String selectionPolicy) throws IOException {
+        return collectCompatibilitySelection(revision, request, selected, selectionPolicy, true).fullResult();
+    }
+
+    /** Selects files from the sealed CAS inventory without eagerly loading every file's bytes into heap. */
+    public StreamingCompatibilityResult compatibilityStreaming(String revision, RepositoryAcquisitionRequest request, Predicate<InventoryEntry> selected, String selectionPolicy) throws IOException {
+        return collectCompatibilitySelection(revision, request, selected, selectionPolicy, false).streaming();
+    }
+
+    private CompatibilityBundle collectCompatibilitySelection(String revision, RepositoryAcquisitionRequest request, Predicate<InventoryEntry> selected, String selectionPolicy, boolean loadBytes) throws IOException {
         var sealedManifest = inventory.manifest(revision);
         if (sealedManifest.isEmpty()) throw new IOException("INVENTORY_NOT_SEALED");
-        var files = new ArrayList<AcquiredFile>();
+        var files = loadBytes ? new ArrayList<AcquiredFile>() : List.<AcquiredFile>of();
+        var selectedFiles = new ArrayList<SelectedFile>();
+        var inventoryDigests = new TreeMap<String, ContentDigest>();
+        var snapshotFiles = new ArrayList<SnapshotFile>();
         var directories = new TreeSet<String>(); directories.add(".");
         var skippedLinks = new ArrayList<String>();
         var attempts = new ArrayList<RepositoryAcquisitionResult.Attempt>();
@@ -963,17 +1206,20 @@ public final class StreamingRepositoryAcquirer {
                     directories.add(path.substring(0, slash));
                     if (directories.size() > request.policy().maxDirectories()) throw new IOException("COMPATIBILITY_WORKER_REQUIRED");
                 }
-                if (files.size() >= request.policy().maxFiles() || handle.size() > request.policy().maxFileBytes() || bytes > request.policy().maxTotalBytes())
+                if (selectedFiles.size() >= request.policy().maxFiles() || handle.size() > request.policy().maxFileBytes() || bytes > request.policy().maxTotalBytes())
                     throw new IOException("COMPATIBILITY_WORKER_REQUIRED");
-                byte[] value = content.readVerifiedBytes(handle);
-                files.add(new AcquiredFile(path, value));
+                selectedFiles.add(new SelectedFile(path, handle));
+                inventoryDigests.putIfAbsent(path, handle.digest());
+                snapshotFiles.add(new SnapshotFile(path, handle.digest()));
+                if (loadBytes) {
+                    byte[] value = content.readVerifiedBytes(handle);
+                    files.add(new AcquiredFile(path, value));
+                }
             }
             cursor = page.continuation();
         } while (cursor.isPresent());
-        var snapshotFiles = new ArrayList<SnapshotFile>(files.size());
-        for (var f : files) snapshotFiles.add(new SnapshotFile(f.path(), f.contentDigest()));
         var snapshot = RepositorySnapshot.create(request.repository(), request.revision(), request.dirty(), snapshotFiles, List.of());
-        var problems = files.stream().noneMatch(f -> f.path().equals(request.rootPom()))
+        var problems = selectedFiles.stream().noneMatch(f -> f.path().equals(request.rootPom()))
                 ? List.of(new RepositoryAcquisitionResult.Problem(RepositoryAcquisitionResult.Reason.MISSING_ROOT_POM, request.rootPom(), RepositoryAcquisitionResult.Requirement.BUILD_MODEL_INPUT))
                 : List.<RepositoryAcquisitionResult.Problem>of();
         var baseSelection = Map.<String, Object>of(
@@ -981,7 +1227,7 @@ public final class StreamingRepositoryAcquirer {
                 "inventory", sealedManifest.orElseThrow().inventory(),
                 "request", request.identity(),
                 "snapshot", snapshot.identity(),
-                "selectedFiles", files.size(),
+                "selectedFiles", selectedFiles.size(),
                 "selectedBytes", bytes,
                 "selectionPolicy", Objects.requireNonNull(selectionPolicy));
         Map<String, Object> selection;
@@ -994,7 +1240,25 @@ public final class StreamingRepositoryAcquirer {
         var handle = content.put(new ByteArrayInputStream(CanonicalJson.write(selection).getBytes(java.nio.charset.StandardCharsets.UTF_8)), () -> false);
         var selectionIdentity = CanonicalJson.sha256(selection);
         inventory.create(revision + ".compat." + selectionIdentity.value().substring(7), selectionIdentity, Optional.of(handle));
-        return new RepositoryAcquisitionResult(RepositoryAcquisitionResult.SCHEMA, request, new VersionedIdentifier("repository.cas-compatibility", "m8.4-v2"),
-                RepositoryAcquisitionResult.Completion.COMPLETE, Optional.of(snapshot), files, List.copyOf(directories), problems, attempts, RepositoryAcquisitionResult.LIMITATIONS);
+        var provider = new VersionedIdentifier("repository.cas-compatibility", "m8.4-v2");
+        var immutableDirectories = List.copyOf(directories);
+        var immutableAttempts = List.copyOf(attempts);
+        ContentDigest resultIdentity = ContentDigest.sha256Utf8(CanonicalJson.write(Map.of(
+                "schema", RepositoryAcquisitionResult.SCHEMA,
+                "request", request.identity(),
+                "provider", provider,
+                "completion", RepositoryAcquisitionResult.Completion.COMPLETE,
+                "snapshot", Optional.of(snapshot).map(RepositorySnapshot::identity),
+                "files", inventoryDigests,
+                "directories", immutableDirectories,
+                "problems", problems,
+                "attempts", immutableAttempts,
+                "limitations", RepositoryAcquisitionResult.LIMITATIONS)));
+        var streaming = new StreamingCompatibilityResult(provider, resultIdentity, snapshot, selectedFiles, bytes, problems);
+        RepositoryAcquisitionResult fullResult = loadBytes
+                ? new RepositoryAcquisitionResult(RepositoryAcquisitionResult.SCHEMA, request, provider,
+                        RepositoryAcquisitionResult.Completion.COMPLETE, Optional.of(snapshot), files, immutableDirectories, problems, immutableAttempts, RepositoryAcquisitionResult.LIMITATIONS)
+                : null;
+        return new CompatibilityBundle(streaming, fullResult);
     }
 }

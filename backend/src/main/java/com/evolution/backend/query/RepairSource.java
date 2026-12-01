@@ -96,6 +96,24 @@ public final class RepairSource {
                 }
             }
         }
+        String casDigestStr = sourceBytesRow.get("contentDigest") instanceof String s ? s
+                : (sourceBytesRow.get("document") instanceof Map<?, ?> doc
+                        && doc.get("contentDigest") instanceof String ds ? ds : null);
+        if (casDigestStr != null) {
+            var casDigest = new ContentDigest(casDigestStr);
+            if (expectedDigest.isPresent() && !expectedDigest.orElseThrow().equals(casDigest)) {
+                return Optional.empty();
+            }
+            OptionalLong expectedSize = sourceBytesRow.get("size") instanceof Number n
+                    ? OptionalLong.of(n.longValue()) : OptionalLong.empty();
+            var rawOpt = (fallback != null ? fallback : contentStoreFallback).apply(casDigest, expectedSize);
+            if (rawOpt.isPresent()) {
+                byte[] bytes = rawOpt.orElseThrow();
+                if (bytes.length <= MAX_FILE_BYTES && ContentDigest.sha256(bytes).equals(casDigest)) {
+                    return Optional.of(bytes);
+                }
+            }
+        }
         return Optional.empty();
     }
 
@@ -200,6 +218,15 @@ public final class RepairSource {
             if (row.get("bytesBase64") instanceof String inline && row.get("contentEvidence")==null) {
                 if (inline.length()>MAX_ENCODED_BYTES) throw new Unavailable(Issue.SOURCE_LIMIT);
                 bytes=Base64.getDecoder().decode(inline);
+                if (bytes.length>MAX_FILE_BYTES) throw new Unavailable(Issue.SOURCE_LIMIT);
+                if (!ContentDigest.sha256(bytes).equals(citation.sourceDigest())) throw new Unavailable(Issue.SOURCE_INTEGRITY_MISMATCH);
+            } else if (row.get("contentEvidence") == null) {
+                Object rowDigest = row.get("contentDigest");
+                if (rowDigest != null && !digest.equals(rowDigest)) throw new Unavailable(Issue.SOURCE_INTEGRITY_MISMATCH);
+                OptionalLong expectedSize = row.get("size") instanceof Number n
+                        ? OptionalLong.of(n.longValue()) : OptionalLong.empty();
+                bytes = contentStoreFallback.apply(citation.sourceDigest(), expectedSize)
+                        .orElseThrow(() -> new Unavailable(Issue.SOURCE_BYTES_UNAVAILABLE));
                 if (bytes.length>MAX_FILE_BYTES) throw new Unavailable(Issue.SOURCE_LIMIT);
                 if (!ContentDigest.sha256(bytes).equals(citation.sourceDigest())) throw new Unavailable(Issue.SOURCE_INTEGRITY_MISMATCH);
             } else {

@@ -2311,6 +2311,83 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
         }
     }
 
+    /** Resolves either a Merkle root identity or a canonical KnowledgeGraph identity to the stored Merkle root identity. */
+    public Optional<ContentDigest> findMerkleByCanonical(ContentDigest canonicalOrMerkleId) throws IOException {
+        Objects.requireNonNull(canonicalOrMerkleId, "canonicalOrMerkleId");
+        if (hasMerkleManifest(canonicalOrMerkleId)) {
+            return Optional.of(canonicalOrMerkleId);
+        }
+        Path refPath = merkleCanonicalRefPath(canonicalOrMerkleId);
+        if (!Files.isRegularFile(refPath, LinkOption.NOFOLLOW_LINKS)) {
+            return Optional.empty();
+        }
+        String raw = Files.readString(refPath, StandardCharsets.UTF_8).strip();
+        if (raw.isEmpty()) return Optional.empty();
+        var merkleId = new ContentDigest(raw);
+        return hasMerkleManifest(merkleId) ? Optional.of(merkleId) : Optional.empty();
+    }
+
+    /** Loads and authenticates an EVOGBIN2 Merkle snapshot by either canonical KnowledgeGraph identity or Merkle root identity. */
+    public Optional<GraphBinaryCache.DecodedEvogbin2> loadByCanonicalOrMerkle(
+            ContentDigest canonicalOrMerkleId, BooleanSupplier cancelled) throws IOException {
+        Objects.requireNonNull(canonicalOrMerkleId, "canonicalOrMerkleId");
+        check(cancelled);
+        var merkleIdOpt = findMerkleByCanonical(canonicalOrMerkleId);
+        if (merkleIdOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        ContentDigest merkleId = merkleIdOpt.orElseThrow();
+        var decoded = loadMerkleV2(merkleId, cancelled);
+        if (!merkleId.equals(canonicalOrMerkleId) && !decoded.graph().identity().equals(canonicalOrMerkleId)) {
+            throw new IOException("EVOGBIN2_CANONICAL_ID_MISMATCH");
+        }
+        return Optional.of(decoded);
+    }
+
+    /** Returns the GraphManifest for an EVOGBIN2 snapshot if indexed by canonical or Merkle identity. */
+    public Optional<GraphManifest> merkleManifestSummary(
+            ContentDigest canonicalOrMerkleId, BooleanSupplier cancelled) throws IOException {
+        return loadByCanonicalOrMerkle(canonicalOrMerkleId, cancelled).map(d -> d.graph().manifest());
+    }
+
+    /** Verifies EVOGBIN2 manifest checksum, Merkle root, and all CAS leaf blobs without decoding full JSON/graph. */
+    public boolean verifyMerkleByCanonicalOrId(
+            ContentDigest canonicalOrMerkleId, BooleanSupplier cancelled) throws IOException {
+        Objects.requireNonNull(canonicalOrMerkleId, "canonicalOrMerkleId");
+        check(cancelled);
+        var merkleIdOpt = findMerkleByCanonical(canonicalOrMerkleId);
+        if (merkleIdOpt.isEmpty()) {
+            return false;
+        }
+        ContentDigest merkleId = merkleIdOpt.orElseThrow();
+        try {
+            MerkleManifest manifest = readMerkleManifest(merkleId, cancelled);
+            var contextHashes = new TreeMap<String, ContentDigest>();
+            var allGaps = new ArrayList<GraphBinaryCache.GapOccurrence>();
+            for (var entry : manifest.contextLeaves().entrySet()) {
+                check(cancelled);
+                StoredLeafRef ref = entry.getValue();
+                if (!content.verify(ref.blobHandle(), cancelled)) {
+                    return false;
+                }
+                contextHashes.put(entry.getKey(), ref.leafHash());
+                allGaps.addAll(ref.gapOccurrences());
+            }
+            if (!content.verify(manifest.crossContextLeaf().blobHandle(), cancelled)) {
+                return false;
+            }
+            GraphBinaryCache.CapabilitySummary summary = GraphBinaryCache.computeCapabilitySummary(allGaps);
+            if (!summary.equals(manifest.capabilitySummary())) {
+                return false;
+            }
+            ContentDigest recomputedRoot = GraphBinaryCache.computeMerkleRoot(
+                    contextHashes, manifest.crossContextLeaf().leafHash(), summary.digest());
+            return recomputedRoot.equals(manifest.merkleGraphIdentity());
+        } catch (IOException corrupt) {
+            return false;
+        }
+    }
+
     /** Loads, verifies, and decodes an authenticated EVOGBIN2 Merkle snapshot back into a KnowledgeGraph. */
     public GraphBinaryCache.DecodedEvogbin2 loadMerkleV2(
             ContentDigest merkleGraphIdentity, BooleanSupplier cancelled) throws IOException {
@@ -2700,7 +2777,14 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
         if (existed) {
             stored = candidate;
         } else {
-            stored = content.write(out -> out.write(payload), cancelled);
+            boolean prevDefer = DEFER_LEAF_FORCE.get();
+            DEFER_LEAF_FORCE.set(Boolean.TRUE);
+            try {
+                stored = content.write(out -> out.write(payload), cancelled);
+            } finally {
+                if (prevDefer) DEFER_LEAF_FORCE.set(Boolean.TRUE);
+                else DEFER_LEAF_FORCE.remove();
+            }
         }
         var ref = new StoredLeafRef(
                 leaf.partitionKey(),
@@ -2778,12 +2862,48 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
         return file;
     }
 
+    private Path merkleCanonicalRefPath(ContentDigest canonicalGraphIdentity) throws IOException {
+        Path dir = directory.resolve(MERKLE_V2_DIR_NAME).resolve("by-canonical");
+        StreamingContentStore.safeWithin(directory, dir);
+        Path file = dir.resolve(canonicalGraphIdentity.value().substring(7) + ".ref");
+        StreamingContentStore.safeWithin(directory, file);
+        return file;
+    }
+
+    private void ensureCanonicalRefWritten(MerkleManifest manifest, BooleanSupplier cancelled) throws IOException {
+        if (manifest.canonicalGraphIdentity().isEmpty()) {
+            return;
+        }
+        check(cancelled);
+        Path refDir = directory.resolve(MERKLE_V2_DIR_NAME).resolve("by-canonical");
+        StreamingContentStore.ensureSubdirectory(directory, refDir);
+        Path refTarget = merkleCanonicalRefPath(manifest.canonicalGraphIdentity().orElseThrow());
+        if (Files.isRegularFile(refTarget, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        byte[] refBytes = manifest.merkleGraphIdentity().value().getBytes(StandardCharsets.UTF_8);
+        Path pending = Files.createTempFile(refDir, "canonical-ref-", ".part");
+        try (var cleanup = new TemporaryFiles(pending)) {
+            try (var ch = java.nio.channels.FileChannel.open(pending, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                var buf = ByteBuffer.wrap(refBytes);
+                while (buf.hasRemaining()) ch.write(buf);
+                ch.force(true);
+            }
+            try {
+                StreamingContentStore.createLinkWithRetry(refTarget, pending);
+            } catch (FileAlreadyExistsException ignored) {
+                // Already published by a concurrent writer with identical content.
+            }
+        }
+    }
+
     private Path writeMerkleManifest(MerkleManifest manifest, BooleanSupplier cancelled) throws IOException {
         check(cancelled);
         Path dir = directory.resolve(MERKLE_V2_DIR_NAME);
         StreamingContentStore.ensureSubdirectory(directory, dir);
         Path target = merkleManifestPath(manifest.merkleGraphIdentity());
         if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+            ensureCanonicalRefWritten(manifest, cancelled);
             return target;
         }
         byte[] encoded = encodeMerkleManifest(manifest);
@@ -2798,8 +2918,10 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
             try {
                 StreamingContentStore.createLinkWithRetry(target, pending);
             } catch (FileAlreadyExistsException raced) {
+                ensureCanonicalRefWritten(manifest, cancelled);
                 return target;
             }
+            ensureCanonicalRefWritten(manifest, cancelled);
             return target;
         }
     }
@@ -2842,7 +2964,14 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
             throw new IOException("EVOGBIN2_MANIFEST_CORRUPT");
         }
         byte[] expectedTrailer = Arrays.copyOfRange(bytes, bytes.length - 32, bytes.length);
-        byte[] actualTrailer = StreamingContentStore.sha256().digest(Arrays.copyOf(bytes, bytes.length - 32));
+        MessageDigest md = StreamingContentStore.borrowSha256();
+        byte[] actualTrailer;
+        try {
+            md.update(bytes, 0, bytes.length - 32);
+            actualTrailer = md.digest();
+        } finally {
+            StreamingContentStore.releaseSha256(md);
+        }
         if (!MessageDigest.isEqual(expectedTrailer, actualTrailer)) {
             throw new IOException("EVOGBIN2_MANIFEST_CHECKSUM_MISMATCH");
         }

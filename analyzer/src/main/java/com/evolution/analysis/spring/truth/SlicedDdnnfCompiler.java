@@ -1268,6 +1268,15 @@ public final class SlicedDdnnfCompiler {
                 List.of(note));
     }
 
+    private static final int COMPILE_CACHE_CAPACITY = 256;
+    private static final Map<ContentDigest, CompileResult> COMPILE_CACHE = Collections.synchronizedMap(
+            new LinkedHashMap<>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<ContentDigest, CompileResult> eldest) {
+                    return size() > COMPILE_CACHE_CAPACITY;
+                }
+            });
+
     /** Compiles a closed COI slice into a smooth d-DNNF DAG using default limits ({@code 100_000} nodes). */
     public static CompileResult compile(SliceProblem problem) {
         return compile(problem, Limits.defaults());
@@ -1277,12 +1286,62 @@ public final class SlicedDdnnfCompiler {
     public static CompileResult compile(SliceProblem problem, Limits limits) {
         Objects.requireNonNull(problem, "problem");
         Objects.requireNonNull(limits, "limits");
+        boolean useCache = !Boolean.getBoolean("evo.incremental.disabled");
+        ContentDigest cacheKey = useCache ? sliceProblemCacheKey(problem, limits) : null;
+        if (cacheKey != null) {
+            CompileResult cached = COMPILE_CACHE.get(cacheKey);
+            if (cached != null) {
+                return cached;
+            }
+        }
         long t0 = System.nanoTime();
+        CompileResult result;
         try {
-            return new CompilerSession(problem, limits).run();
+            result = new CompilerSession(problem, limits).run();
         } catch (ArithmeticException overflow) {
-            return new CompileResult(Optional.empty(), true, Optional.of(GAP_DDNNF_COUNT_BOUNDED),
+            result = new CompileResult(Optional.empty(), true, Optional.of(GAP_DDNNF_COUNT_BOUNDED),
                     0, 0, System.nanoTime() - t0);
+        }
+        if (cacheKey != null) {
+            COMPILE_CACHE.put(cacheKey, result);
+        }
+        return result;
+    }
+
+    private static ContentDigest sliceProblemCacheKey(SliceProblem problem, Limits limits) {
+        try {
+            var md = java.security.MessageDigest.getInstance("SHA-256");
+            try (var out = new java.io.DataOutputStream(
+                    new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), md))) {
+                out.writeUTF("sliced-ddnnf-compile:v1");
+                out.writeInt(limits.maxNodes());
+                out.writeInt(limits.maxSliceVars());
+                int n = problem.variableCount();
+                out.writeInt(n);
+                for (int v = 1; v <= n; v++) {
+                    String name = problem.variableName(v);
+                    out.writeUTF(name == null ? "" : name);
+                    out.writeBoolean(problem.isAuxiliaryVar(v));
+                    out.writeBoolean(problem.isProjectedDecisionVar(v));
+                }
+                out.writeBoolean(problem.hasExplicitProjection());
+                var cons = problem.constraints();
+                out.writeInt(cons.size());
+                for (var c : cons) {
+                    int[] lits = c.lits();
+                    int[] weights = c.weights();
+                    out.writeInt(lits.length);
+                    for (int i = 0; i < lits.length; i++) {
+                        out.writeInt(lits[i]);
+                        out.writeInt(weights[i]);
+                    }
+                    out.writeInt(c.rhs());
+                }
+                out.flush();
+            }
+            return new ContentDigest("sha256:" + HexFormat.of().formatHex(md.digest()));
+        } catch (java.security.NoSuchAlgorithmException | java.io.IOException impossible) {
+            throw new IllegalStateException(impossible);
         }
     }
 

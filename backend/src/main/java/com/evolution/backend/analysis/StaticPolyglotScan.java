@@ -198,6 +198,14 @@ public final class StaticPolyglotScan {
         return new TreeSitterSourceFrontend().indexSyntaxFast(filesByPath, true, cancelled);
     }
 
+    /** Lightweight CAS-backed file descriptor for streaming {@code --mode=syntax-fast} graph construction (B1/B4). */
+    public record SyntaxFastDocDescriptor(String path, ContentDigest contentDigest, long size) {
+        public SyntaxFastDocDescriptor {
+            Objects.requireNonNull(path, "path");
+            Objects.requireNonNull(contentDigest, "contentDigest");
+        }
+    }
+
     /**
      * Runs 2-pass parallel {@code --mode=syntax-fast} structural indexing over captured repository files and
      * constructs an immutable, canonical {@link KnowledgeGraph} with 100% captured {@code source.bytes}
@@ -208,6 +216,21 @@ public final class StaticPolyglotScan {
             RepositoryIdentity repository,
             SnapshotIdentity snapshot,
             Map<String, byte[]> filesByPath,
+            BooleanSupplier cancelled) throws IOException {
+        return buildSyntaxFastGraph(repository, snapshot, filesByPath, null, null, cancelled);
+    }
+
+    /**
+     * CAS-backed and file-cache-aware {@code --mode=syntax-fast} graph builder.
+     * When {@code contentStore != null}, stores bytes in CAS and emits compact {@code ContentHandle}
+     * pointers instead of embedding {@code bytesBase64} inside JSON evidence (B1).
+     */
+    public KnowledgeGraph buildSyntaxFastGraph(
+            RepositoryIdentity repository,
+            SnapshotIdentity snapshot,
+            Map<String, byte[]> filesByPath,
+            RepositoryContentStore contentStore,
+            com.evolution.analysis.treesitter.SyntaxFastFileCache cache,
             BooleanSupplier cancelled) throws IOException {
         Objects.requireNonNull(repository, "repository");
         Objects.requireNonNull(snapshot, "snapshot");
@@ -221,7 +244,16 @@ public final class StaticPolyglotScan {
                 if (!p.isEmpty()) sortedFiles.put(p, e.getValue());
             }
         }
-        var syntaxFast = new TreeSitterSourceFrontend().indexSyntaxFast(sortedFiles, true, cancelCheck);
+        var syntaxFast = new TreeSitterSourceFrontend().indexSyntaxFast(sortedFiles, true, cache, cancelCheck);
+        if (contentStore != null) {
+            var descriptors = new ArrayList<SyntaxFastDocDescriptor>(sortedFiles.size());
+            for (var entry : sortedFiles.entrySet()) {
+                byte[] bytes = entry.getValue();
+                ContentHandle handle = contentStore.put(new ByteArrayInputStream(bytes), cancelCheck);
+                descriptors.add(new SyntaxFastDocDescriptor(entry.getKey(), handle.digest(), handle.size()));
+            }
+            return buildSyntaxFastGraphStreaming(repository, snapshot, descriptors, syntaxFast);
+        }
         String ctx = snapshot.value();
         var evidenceById = new LinkedHashMap<ContentDigest, GraphEvidence>();
         var nodesByKey = new LinkedHashMap<String, KnowledgeGraph.Node>();
@@ -236,7 +268,7 @@ public final class StaticPolyglotScan {
                 "canonicalDigest", syntaxFast.canonicalDigest().value()));
         evidenceById.put(ctxEv.identity(), ctxEv);
 
-        // 1. Capture 100% of files as SOURCE_DOCUMENT + source.bytes (enabling 100% FTS5 & source reads)
+        // 1. Capture 100% of files as SOURCE_DOCUMENT + source.bytes (inline fallback when no CAS store provided)
         var docIdByPath = new HashMap<String, String>();
         for (var entry : sortedFiles.entrySet()) {
             String path = entry.getKey();
@@ -267,6 +299,72 @@ public final class StaticPolyglotScan {
                 List.copyOf(evidenceById.values()));
     }
 
+    /**
+     * Streaming CAS-backed {@code --mode=syntax-fast} graph builder (B1/B4):
+     * emits lightweight CAS pointers ({@code contentDigest}, {@code size}, {@code storage="CAS"})
+     * in {@code source.bytes} instead of Base64-encoded file payloads, eliminating heap and JSON bloat.
+     */
+    public KnowledgeGraph buildSyntaxFastGraphStreaming(
+            RepositoryIdentity repository,
+            SnapshotIdentity snapshot,
+            List<SyntaxFastDocDescriptor> documents,
+            TreeSitterSourceFrontend.SyntaxFastResult syntaxFast) {
+        Objects.requireNonNull(repository, "repository");
+        Objects.requireNonNull(snapshot, "snapshot");
+        Objects.requireNonNull(documents, "documents");
+        Objects.requireNonNull(syntaxFast, "syntaxFast");
+        String ctx = snapshot.value();
+        var evidenceById = new LinkedHashMap<ContentDigest, GraphEvidence>();
+        var nodesByKey = new LinkedHashMap<String, KnowledgeGraph.Node>();
+        var edgesByKey = new LinkedHashMap<String, KnowledgeGraph.Edge>();
+
+        var ctxEv = GraphEvidence.capture("syntax.fast-context", Map.of(
+                "mode", TreeSitterSourceFrontend.SYNTAX_FAST_MODE,
+                "provider", TreeSitterSourceFrontend.SYNTAX_FAST_PROVIDER,
+                "repository", repository.value(),
+                "snapshot", snapshot.value(),
+                "trustTier", TrustTier.SOURCE_SYNTAX.name(),
+                "canonicalDigest", syntaxFast.canonicalDigest().value()));
+        evidenceById.put(ctxEv.identity(), ctxEv);
+
+        var sortedDocs = new TreeMap<String, SyntaxFastDocDescriptor>();
+        for (var doc : documents) {
+            if (doc == null) continue;
+            String p = doc.path().replace('\\', '/').strip();
+            while (p.startsWith("./")) p = p.substring(2);
+            if (!p.isEmpty()) {
+                sortedDocs.put(p, new SyntaxFastDocDescriptor(p, doc.contentDigest(), doc.size()));
+            }
+        }
+        var docIdByPath = new HashMap<String, String>(Math.max(16, sortedDocs.size() * 2));
+        for (var entry : sortedDocs.entrySet()) {
+            String path = entry.getKey();
+            var desc = entry.getValue();
+            String docId = KnowledgeGraph.derivedIdentity("syntax-fast-doc", List.of(path));
+            docIdByPath.put(path, docId);
+            var bytesEv = GraphEvidence.capture("source.bytes", Map.of(
+                    "document", Map.of("identity", docId, "path", path, "contentDigest", desc.contentDigest().value()),
+                    "contentDigest", desc.contentDigest().value(),
+                    "size", desc.size(),
+                    "storage", "CAS"));
+            evidenceById.putIfAbsent(bytesEv.identity(), bytesEv);
+            nodesByKey.put(ctx + "|" + docId,
+                    new KnowledgeGraph.Node(docId, ctx, "SOURCE_DOCUMENT", List.of(bytesEv.identity())));
+        }
+
+        var rawEvidenceByKey = new LinkedHashMap<String, GraphEvidence>();
+        evidenceById.forEach((d, ev) -> rawEvidenceByKey.put(d.value(), ev));
+        projectSyntaxFastResult(syntaxFast, docIdByPath, nodesByKey, edgesByKey, rawEvidenceByKey, ctx);
+        rawEvidenceByKey.values().forEach(ev -> evidenceById.putIfAbsent(ev.identity(), ev));
+
+        return new KnowledgeGraph(
+                snapshot,
+                List.of(new KnowledgeGraph.Context(ctx, snapshot, Optional.empty(), ctxEv.identity())),
+                List.copyOf(nodesByKey.values()),
+                List.copyOf(edgesByKey.values()),
+                List.copyOf(evidenceById.values()));
+    }
+
     private Result runSyntaxFast(
             PolyglotInventory.Report inventory,
             SemanticTables tables,
@@ -277,7 +375,8 @@ public final class StaticPolyglotScan {
             List<SemanticTables.Row> preloadedRows) throws IOException {
         BooleanSupplier cancelCheck = cancelled == null ? () -> false : cancelled;
         int fileBudget = (int) Math.min(64_000_000L, Math.max(1_000_000L, Runtime.getRuntime().maxMemory() / 16));
-        var filesByPath = new TreeMap<String, byte[]>();
+        var streamingInputs = new ArrayList<TreeSitterSourceFrontend.SyntaxFastFileInput>();
+        var orderedPaths = new TreeSet<String>();
         var rawPathByNorm = new HashMap<String, Object>();
         var handleByNorm = new HashMap<String, ContentHandle>();
         var rowKeyByNorm = new HashMap<String, String>();
@@ -304,14 +403,16 @@ public final class StaticPolyglotScan {
                 while (norm.startsWith("./")) norm = norm.substring(2);
                 var handle = PolyglotScan.handle(row.fields().get("content"));
                 if (handle.size() <= 0 || handle.size() > fileBudget) continue;
-                try {
-                    byte[] bytes = source(content, handle, fileBudget, verifiedBytes);
-                    filesByPath.put(norm, bytes);
+                if (orderedPaths.add(norm)) {
                     rawPathByNorm.put(norm, rawPathField);
                     handleByNorm.put(norm, handle);
                     rowKeyByNorm.put(norm, row.key());
-                } catch (IOException readFailure) {
-                    failures.merge("syntax-fast:READ_FAILED", 1L, Long::sum);
+                    final String finalNorm = norm;
+                    streamingInputs.add(new TreeSitterSourceFrontend.SyntaxFastFileInput(
+                            finalNorm,
+                            handle.digest(),
+                            handle.size(),
+                            () -> source(content, handle, fileBudget, verifiedBytes)));
                 }
             }
         } finally {
@@ -320,7 +421,7 @@ public final class StaticPolyglotScan {
             }
         }
 
-        var sfResult = new TreeSitterSourceFrontend().indexSyntaxFast(filesByPath, true, cancelCheck);
+        var sfResult = new TreeSitterSourceFrontend().indexSyntaxFastStreaming(streamingInputs, true, null, cancelCheck);
         var memoryRows = new TreeMap<String, SemanticTables.Row>();
         var spillRef = new SemanticRootCensus.Index[] { null };
         long documents = 0L;
@@ -334,8 +435,7 @@ public final class StaticPolyglotScan {
             categories.merge(edge.language() + ":SYNTAX_FAST_" + edge.kind().name(), 1L, Long::sum);
         }
         try {
-            for (var entry : filesByPath.entrySet()) {
-                String path = entry.getKey();
+            for (String path : orderedPaths) {
                 documents++;
                 parsed++;
                 String docId = KnowledgeGraph.derivedIdentity("syntax-document",

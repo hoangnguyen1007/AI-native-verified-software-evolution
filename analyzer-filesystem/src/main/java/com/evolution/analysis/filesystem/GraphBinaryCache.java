@@ -1549,8 +1549,9 @@ public final class GraphBinaryCache {
         }
         try {
             byte[] expectedTrailer = Arrays.copyOfRange(bytes, bytes.length - 32, bytes.length);
-            byte[] actualTrailer = MessageDigest.getInstance("SHA-256").digest(
-                    Arrays.copyOf(bytes, bytes.length - 32));
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(bytes, 0, bytes.length - 32);
+            byte[] actualTrailer = md.digest();
             if (!MessageDigest.isEqual(expectedTrailer, actualTrailer)) {
                 throw new IOException("EVOGBIN2_CHECKSUM_MISMATCH");
             }

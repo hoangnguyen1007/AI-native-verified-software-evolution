@@ -263,4 +263,144 @@ class SyntaxFastAndEgoGraphIntegrationTest {
         assertEquals(5_000, RepoMapBuilder.MAX_FILE_SEED_CAP);
         assertEquals(5_000, CapturedSearchIndex.MAX_RANK_FILES_CAP);
     }
+
+    @Test
+    void syntaxFastCasPointersAvoidBytesBase64WhileResolvingViaRepairSourceAndCapturedFileIndex(
+            @TempDir Path tempDir) throws Exception {
+        var files = new LinkedHashMap<String, byte[]>();
+        files.put("src/main/java/com/acme/CasSvc.java", """
+                package com.acme;
+                public class CasSvc {
+                    public String greet() { return "hello-cas"; }
+                }
+                """.getBytes(StandardCharsets.UTF_8));
+        files.put("scripts/worker.py", "def run_worker():\n    return 'cas-worker'\n".getBytes(StandardCharsets.UTF_8));
+
+        var cas = new com.evolution.analysis.filesystem.StreamingContentStore(tempDir.resolve("cas"));
+        var cache = new com.evolution.analysis.treesitter.SyntaxFastFileCache(tempDir.resolve("sf-cache"));
+        var repo = RepositoryIdentity.fromCanonicalCoordinate("urn:test:cas-syntax-fast");
+        var snap = SnapshotIdentity.from(repo, ContentDigest.sha256Utf8("cas-snap-1"));
+
+        KnowledgeGraph graph = new StaticPolyglotScan().buildSyntaxFastGraph(
+                repo, snap, files, cas, cache, () -> false);
+
+        assertTrue(graph.evidence().stream().noneMatch(ev -> ev.canonicalJson().contains("bytesBase64")),
+                "CAS-backed SYNTAX_FAST graph must omit inline bytesBase64 payloads");
+        assertTrue(graph.evidence().stream()
+                .anyMatch(ev -> ev.family().equals("source.bytes") && ev.canonicalJson().contains("\"storage\":\"CAS\"")));
+
+        RepairSource.registerContentFallback((digest, expectedSize) -> {
+            if (expectedSize.isEmpty()) return Optional.empty();
+            try {
+                var handle = new com.evolution.analysis.acquisition.streaming.ContentHandle(digest, expectedSize.getAsLong());
+                if (!cas.verify(handle)) return Optional.empty();
+                return Optional.of(cas.readVerifiedBytes(handle));
+            } catch (Exception ignored) {
+                return Optional.empty();
+            }
+        });
+        try {
+            var fileIndex = CapturedFileIndex.forGraph(graph);
+            var javaEntry = fileIndex.findExact("src/main/java/com/acme/CasSvc.java").orElseThrow();
+            assertEquals("hello-cas",
+                    fileIndex.readText(graph, javaEntry).filter(s -> s.contains("hello-cas")).map(s -> "hello-cas").orElse(""));
+            var pyEntry = fileIndex.findExact("scripts/worker.py").orElseThrow();
+            assertTrue(fileIndex.readText(graph, pyEntry).orElseThrow().contains("cas-worker"));
+            var ctxFile = RepairSource.readContextFile(graph, "scripts/worker.py").orElseThrow();
+            assertTrue(ctxFile.text().contains("cas-worker"));
+            var editableFile = RepairSource.openEditableByPath(graph, "scripts/worker.py", List.of()).orElseThrow();
+            assertTrue(editableFile.text().contains("cas-worker"));
+        } finally {
+            RepairSource.registerContentFallback(null);
+        }
+    }
+
+    @Test
+    void localAnalysisRunnerStreamingSyntaxFastColdWarmNoChangeAndWarm1FileEditParity(@TempDir Path tempDir)
+            throws Exception {
+        Path repoDir = java.nio.file.Files.createDirectory(tempDir.resolve("repo"));
+        java.nio.file.Files.createDirectories(repoDir.resolve("src/main/java/com/acme"));
+        java.nio.file.Files.writeString(repoDir.resolve("src/main/java/com/acme/BasePort.java"), """
+                package com.acme;
+                public interface BasePort {
+                    int compute(int x);
+                }
+                """);
+        java.nio.file.Files.writeString(repoDir.resolve("src/main/java/com/acme/SvcA.java"), """
+                package com.acme;
+                public class SvcA implements BasePort {
+                    @Override public int compute(int x) { return x + 1; }
+                }
+                """);
+        java.nio.file.Files.writeString(repoDir.resolve("app.ts"),
+                "export class Client { run(): number { return 42; } }\n");
+        var past = java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 10_000L);
+        try (var walk = java.nio.file.Files.walk(repoDir)) {
+            for (Path p : walk.toList()) {
+                if (java.nio.file.Files.isRegularFile(p)) java.nio.file.Files.setLastModifiedTime(p, past);
+            }
+        }
+
+        var repoId = RepositoryIdentity.fromCanonicalCoordinate("urn:test:streaming-syntax-fast-i2");
+        Path cacheDir = java.nio.file.Files.createDirectory(tempDir.resolve("m2"));
+        var input = new com.evolution.backend.analysis.LocalAnalysisRunner.Input(
+                repoDir, repoId, Path.of(System.getProperty("java.home")), 21, cacheDir,
+                Optional.empty(), true, false, List.of(), Optional.empty(),
+                com.evolution.backend.analysis.LocalAnalysisRunner.SpringInput.absent());
+
+        Path coldStore = java.nio.file.Files.createDirectory(tempDir.resolve("cold-store"));
+        Path coldIntake = coldStore.resolve("intake");
+        Path warmStore = java.nio.file.Files.createDirectory(tempDir.resolve("warm-store"));
+        Path warmIntake = warmStore.resolve("intake");
+
+        ContentDigest coldId = runSyntaxFastJob(input, coldStore, coldIntake, "cold-1");
+        ContentDigest warmInitId = runSyntaxFastJob(input, warmStore, warmIntake, "warm-1");
+        ContentDigest warmNoChangeId = runSyntaxFastJob(input, warmStore, warmIntake, "warm-no-change");
+        assertEquals(coldId, warmInitId);
+        assertEquals(coldId, warmNoChangeId, "Cold == Warm NO_CHANGE SHA-256 parity required (I2)");
+
+        // Perform 1-file edit and verify Warm 1-File Edit == Cold Edited SHA-256 parity
+        java.nio.file.Files.writeString(repoDir.resolve("src/main/java/com/acme/SvcA.java"), """
+                package com.acme;
+                public class SvcA implements BasePort {
+                    @Override public int compute(int x) { return x + 99; }
+                }
+                """);
+        Path coldEditedStore = java.nio.file.Files.createDirectory(tempDir.resolve("cold-edited-store"));
+        ContentDigest warmEditedId = runSyntaxFastJob(input, warmStore, warmIntake, "warm-edited");
+        ContentDigest coldEditedId = runSyntaxFastJob(input, coldEditedStore, coldEditedStore.resolve("intake"), "cold-edited");
+        assertEquals(coldEditedId, warmEditedId, "Warm 1-File Edit == Cold Edited SHA-256 parity required (I2)");
+    }
+
+    private static ContentDigest runSyntaxFastJob(
+            com.evolution.backend.analysis.LocalAnalysisRunner.Input input,
+            Path storeDir,
+            Path intakeDir,
+            String idempotencyKey) throws Exception {
+        var runner = new com.evolution.backend.analysis.LocalAnalysisRunner(
+                input, intakeDir, Optional.empty(),
+                com.evolution.backend.analysis.LocalAnalysisRunner.NativeExecutionConfig.fromEnvironment(),
+                Optional.of(storeDir));
+        var graphStore = new com.evolution.analysis.filesystem.FileGraphStore(
+                storeDir, 64_000_000L, GraphJson.StreamLimits.from(GraphJson.Limits.defaults()));
+        var reports = new PublishedReports();
+        try (var jobs = new com.evolution.backend.analysis.AnalysisJobs(
+                List.of(runner.registration("app")), graphStore, reports,
+                com.evolution.backend.analysis.AnalysisJobs.Limits.defaults())) {
+            var sub = jobs.submit("app", idempotencyKey, true,
+                    com.evolution.backend.analysis.AnalysisMode.SYNTAX_FAST);
+            long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
+            var jobId = java.util.UUID.fromString(sub.job().id());
+            while (System.nanoTime() < deadline) {
+                var v = jobs.get(jobId);
+                if (com.evolution.backend.analysis.AnalysisJobs.terminal(v.state())) {
+                    assertTrue(v.result().isPresent(), "Expected terminal result: " + v);
+                    return v.result().orElseThrow().graph().orElseThrow();
+                }
+                Thread.sleep(20);
+            }
+            fail("Timed out awaiting SYNTAX_FAST job " + idempotencyKey + " state=" + jobs.get(jobId));
+            return null;
+        }
+    }
 }

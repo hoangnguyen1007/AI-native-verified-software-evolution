@@ -1,8 +1,11 @@
 package com.evolution.analysis.treesitter;
 
+import com.evolution.analysis.contract.common.ContentDigest;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.*;
 import java.util.*;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import static org.junit.jupiter.api.Assertions.*;
 
 class TreeSitterSourceFrontendTest {
@@ -883,5 +886,62 @@ class TreeSitterSourceFrontendTest {
         assertEquals(250, scaleRes.filesScanned());
         assertEquals(0, scaleRes.filesFailed());
         assertTrue(scaleRes.elapsedMillis() < 5_000L, "Expected <5s for 250 Java files, took " + scaleRes.elapsedMillis() + "ms");
+    }
+
+    @Test
+    void syntaxFastFileCacheHitsReuseDiskReloadAndMatchColdDigest(@TempDir Path temp) throws Exception {
+        var files = new LinkedHashMap<String, byte[]>();
+        files.put("src/main/java/com/acme/Base.java",
+                "package com.acme;\npublic interface Base { int work(); }\n".getBytes(StandardCharsets.UTF_8));
+        files.put("src/main/java/com/acme/ServiceImpl.java",
+                "package com.acme;\npublic class ServiceImpl implements Base {\n    @Override public int work() { return 1; }\n}\n"
+                        .getBytes(StandardCharsets.UTF_8));
+        files.put("src/main/java/com/acme/Caller.java",
+                "package com.acme;\npublic class Caller {\n    private final Base b;\n    public Caller(Base b) { this.b = b; }\n    public int run() { return b.work(); }\n}\n"
+                        .getBytes(StandardCharsets.UTF_8));
+
+        var frontend = new TreeSitterSourceFrontend();
+        var cold = frontend.indexSyntaxFast(files, true, () -> false);
+
+        Path cacheDir = temp.resolve("sfp1-cache");
+        var cache = new SyntaxFastFileCache(cacheDir);
+        var r1 = frontend.indexSyntaxFast(files, true, cache, () -> false);
+        assertEquals(cold.canonicalDigest(), r1.canonicalDigest());
+        assertEquals(3L, cache.stats().pass1Misses());
+        assertEquals(0L, cache.stats().pass1Hits());
+
+        cache.resetStats();
+        var r2 = frontend.indexSyntaxFast(files, true, cache, () -> false);
+        assertEquals(cold.canonicalDigest(), r2.canonicalDigest());
+        assertEquals(3L, cache.stats().pass1Hits());
+        assertEquals(3L, cache.stats().pass2Hits());
+
+        // Body-only 1-file edit in ServiceImpl.java keeps signature table unchanged
+        var editedBody = new LinkedHashMap<>(files);
+        editedBody.put("src/main/java/com/acme/ServiceImpl.java",
+                "package com.acme;\npublic class ServiceImpl implements Base {\n    @Override public int work() { return 42; }\n}\n"
+                        .getBytes(StandardCharsets.UTF_8));
+        cache.resetStats();
+        var coldBody = frontend.indexSyntaxFast(editedBody, true, () -> false);
+        var r3Body = frontend.indexSyntaxFast(editedBody, true, cache, () -> false);
+        assertEquals(coldBody.canonicalDigest(), r3Body.canonicalDigest());
+        assertEquals(2L, cache.stats().pass1Hits());
+        assertEquals(1L, cache.stats().pass1Misses());
+
+        // Fresh cache loads all 3 .sfp1 entries from disk cleanly
+        var reloadedCache = new SyntaxFastFileCache(cacheDir);
+        var rReload = frontend.indexSyntaxFast(editedBody, true, reloadedCache, () -> false);
+        assertEquals(coldBody.canonicalDigest(), rReload.canonicalDigest());
+        assertEquals(3L, reloadedCache.stats().pass1Hits());
+
+        // Streaming indexSyntaxFastStreaming matches cold digest bit-for-bit
+        var inputs = new ArrayList<TreeSitterSourceFrontend.SyntaxFastFileInput>();
+        for (var e : editedBody.entrySet()) {
+            ContentDigest d = ContentDigest.sha256(e.getValue());
+            inputs.add(new TreeSitterSourceFrontend.SyntaxFastFileInput(
+                    e.getKey(), d, e.getValue().length, e::getValue));
+        }
+        var rStream = frontend.indexSyntaxFastStreaming(inputs, true, reloadedCache, () -> false);
+        assertEquals(coldBody.canonicalDigest(), rStream.canonicalDigest());
     }
 }

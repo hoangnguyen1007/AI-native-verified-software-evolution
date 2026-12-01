@@ -281,14 +281,52 @@ public final class TreeSitterSourceFrontend {
      * {@code INJECTS} (field/constructor/record DI), and local {@code CALLS}, tagging every symbol and edge
      * explicitly with {@link TrustTier#SOURCE_SYNTAX} (I4) in strictly deterministic sorted order (I2).
      */
+    @FunctionalInterface
+    public interface IoBytesSupplier {
+        byte[] load() throws IOException;
+    }
+
+    public record SyntaxFastFileInput(String path, ContentDigest contentDigest, long size, IoBytesSupplier bytesLoader) {
+        public SyntaxFastFileInput {
+            Objects.requireNonNull(path, "path");
+            Objects.requireNonNull(contentDigest, "contentDigest");
+            Objects.requireNonNull(bytesLoader, "bytesLoader");
+        }
+    }
+
     public SyntaxFastResult indexSyntaxFast(Map<String, byte[]> filesByPath, BooleanSupplier cancelled)
             throws IOException {
-        return indexSyntaxFast(filesByPath, true, cancelled);
+        return indexSyntaxFast(filesByPath, true, null, cancelled);
     }
 
     public SyntaxFastResult indexSyntaxFast(
             Map<String, byte[]> filesByPath, boolean parallel, BooleanSupplier cancelled) throws IOException {
-        return runSyntaxFastTwoPass(filesByPath, parallel, cancelled);
+        return indexSyntaxFast(filesByPath, parallel, null, cancelled);
+    }
+
+    public SyntaxFastResult indexSyntaxFast(
+            Map<String, byte[]> filesByPath,
+            boolean parallel,
+            SyntaxFastFileCache cache,
+            BooleanSupplier cancelled) throws IOException {
+        Objects.requireNonNull(filesByPath, "filesByPath");
+        var inputs = new ArrayList<SyntaxFastFileInput>(filesByPath.size());
+        for (var e : filesByPath.entrySet()) {
+            if (e.getKey() == null || e.getValue() == null) continue;
+            byte[] bytes = e.getValue();
+            ContentDigest digest = cache != null ? ContentDigest.sha256(bytes) : ContentDigest.sha256Utf8(e.getKey());
+            inputs.add(new SyntaxFastFileInput(e.getKey(), digest, bytes.length, () -> bytes));
+        }
+        return runSyntaxFastTwoPassStreaming(inputs, parallel, cache, cancelled);
+    }
+
+    public SyntaxFastResult indexSyntaxFastStreaming(
+            List<SyntaxFastFileInput> inputs,
+            boolean parallel,
+            SyntaxFastFileCache cache,
+            BooleanSupplier cancelled) throws IOException {
+        Objects.requireNonNull(inputs, "inputs");
+        return runSyntaxFastTwoPassStreaming(inputs, parallel, cache, cancelled);
     }
 
     /**
@@ -2070,12 +2108,12 @@ public final class TreeSitterSourceFrontend {
         }
     }
 
-    private record RawTypeRef(String ownerFqn, StructuralEdgeKind edgeKind, String rawType, SourceCoordinates.Range span) {}
+    record RawTypeRef(String ownerFqn, StructuralEdgeKind edgeKind, String rawType, SourceCoordinates.Range span) {}
 
-    private record RawCallRef(String callerFqn, String ownerTypeFqn, String receiver, String callee,
-                              Map<String, String> localVarTypes, SourceCoordinates.Range span) {}
+    record RawCallRef(String callerFqn, String ownerTypeFqn, String receiver, String callee,
+                      Map<String, String> localVarTypes, SourceCoordinates.Range span) {}
 
-    private record Pass1File(
+    record Pass1File(
             String path,
             String language,
             String packageOrModule,
@@ -2087,28 +2125,39 @@ public final class TreeSitterSourceFrontend {
             Map<String, Map<String, String>> fieldTypesByOwner,
             boolean failed) {}
 
+    private record Pass1Slot(Pass1File file, ContentDigest pass1Key) {}
+
+    private record NormalizedFastInput(String normPath, String language, SyntaxFastFileInput input, ContentDigest pass1Key) {}
+
     private record ResolutionHit(StructuralSymbol target, String basis) {}
 
-    private SyntaxFastResult runSyntaxFastTwoPass(
-            Map<String, byte[]> filesByPath, boolean parallel, BooleanSupplier cancelled) throws IOException {
-        Objects.requireNonNull(filesByPath, "filesByPath");
+    private SyntaxFastResult runSyntaxFastTwoPassStreaming(
+            List<SyntaxFastFileInput> inputs,
+            boolean parallel,
+            SyntaxFastFileCache cache,
+            BooleanSupplier cancelled) throws IOException {
+        Objects.requireNonNull(inputs, "inputs");
         BooleanSupplier cancelCheck = cancelled == null ? () -> false : cancelled;
         check(cancelCheck);
         long startNanos = System.nanoTime();
 
-        var sortedFiles = new ArrayList<Map.Entry<String, byte[]>>();
-        var dedup = new TreeMap<String, byte[]>();
-        for (var e : filesByPath.entrySet()) {
-            if (e.getKey() == null || e.getValue() == null) continue;
-            String norm = normalizeSyntaxPath(e.getKey());
-            if (!norm.isEmpty() && inferSyntaxFastLanguage(norm) != null) {
-                dedup.put(norm, e.getValue());
+        var dedup = new TreeMap<String, NormalizedFastInput>();
+        for (var input : inputs) {
+            if (input == null) continue;
+            String norm = normalizeSyntaxPath(input.path());
+            if (norm.isEmpty()) continue;
+            String lang = inferSyntaxFastLanguage(norm);
+            if (lang != null) {
+                ContentDigest p1Key = cache != null
+                        ? SyntaxFastFileCache.pass1Key(lang, norm, input.contentDigest())
+                        : null;
+                dedup.put(norm, new NormalizedFastInput(norm, lang, input, p1Key));
             }
         }
-        sortedFiles.addAll(dedup.entrySet());
+        var sortedInputs = new ArrayList<>(dedup.values());
 
-        // Pass 1: Parallel structural declaration & raw reference extraction
-        List<Pass1File> pass1Files = executeSyntaxFastPass1(sortedFiles, parallel, cancelCheck);
+        // Pass 1: Parallel structural declaration & raw reference extraction (bounded heap streaming)
+        List<Pass1Slot> pass1Slots = executeSyntaxFastPass1Streaming(sortedInputs, parallel, cache, cancelCheck);
         check(cancelCheck);
 
         // Build FQN-safe global symbol tables (NEVER overwrite duplicate simple names!)
@@ -2120,7 +2169,8 @@ public final class TreeSitterSourceFrontend {
         var allSymbols = new TreeSet<StructuralSymbol>();
         int filesFailed = 0;
 
-        for (var pf : pass1Files) {
+        for (var slot : pass1Slots) {
+            Pass1File pf = slot.file();
             if (pf.failed()) {
                 filesFailed++;
                 continue;
@@ -2142,10 +2192,13 @@ public final class TreeSitterSourceFrontend {
         for (var list : methodsByOwnerAndName.values()) Collections.sort(list);
         for (var list : methodsByLangAndName.values()) Collections.sort(list);
 
-        // Pass 2: Parallel FQN-safe resolution of IMPLEMENTS, EXTENDS, INJECTS, CALLS
-        List<StructuralEdge> resolvedEdges = executeSyntaxFastPass2(
-                pass1Files, byFqn, typesBySimpleName, methodsByOwnerAndName, methodsByLangAndName,
-                parallel, cancelCheck);
+        // Pass 2: Parallel FQN-safe resolution of IMPLEMENTS, EXTENDS, INJECTS, CALLS (with dep-scoped cache)
+        ContentDigest globalSymbolsDigest = cache != null
+                ? SyntaxFastFileCache.computeGlobalSymbolsDigest(allSymbols)
+                : null;
+        List<StructuralEdge> resolvedEdges = executeSyntaxFastPass2Cached(
+                pass1Slots, byFqn, typesBySimpleName, methodsByOwnerAndName, methodsByLangAndName,
+                cache, globalSymbolsDigest, parallel, cancelCheck);
 
         var finalSymbols = List.copyOf(allSymbols);
         var finalEdges = List.copyOf(new TreeSet<>(resolvedEdges));
@@ -2157,7 +2210,7 @@ public final class TreeSitterSourceFrontend {
         var digestPayload = new TreeMap<String, Object>();
         digestPayload.put("edges", finalEdges.stream().map(StructuralEdge::toMap).toList());
         digestPayload.put("filesFailed", filesFailed);
-        digestPayload.put("filesScanned", sortedFiles.size());
+        digestPayload.put("filesScanned", sortedInputs.size());
         digestPayload.put("fqnIndexBySimpleName", finalSimpleIdx);
         digestPayload.put("provider", SYNTAX_FAST_PROVIDER);
         digestPayload.put("symbols", finalSymbols.stream().map(StructuralSymbol::toMap).toList());
@@ -2171,26 +2224,44 @@ public final class TreeSitterSourceFrontend {
                 finalSymbols,
                 finalEdges,
                 finalSimpleIdx,
-                sortedFiles.size(),
+                sortedInputs.size(),
                 filesFailed,
                 elapsedMs,
                 canonicalDigest);
     }
 
-    private List<Pass1File> executeSyntaxFastPass1(
-            List<Map.Entry<String, byte[]>> sortedFiles, boolean parallel, BooleanSupplier cancelled)
-            throws IOException {
-        int n = sortedFiles.size();
+    private Pass1Slot extractOrLoadPass1(
+            NormalizedFastInput item, SyntaxFastFileCache cache, BooleanSupplier cancelled) throws IOException {
+        if (cache != null && item.pass1Key() != null) {
+            var hit = cache.getPass1(item.pass1Key());
+            if (hit.isPresent()) {
+                return new Pass1Slot(hit.orElseThrow(), item.pass1Key());
+            }
+        }
+        byte[] bytes = item.input().bytesLoader().load();
+        Pass1File pf = extractPass1File(item.normPath(), bytes, cancelled);
+        if (cache != null && item.pass1Key() != null && !pf.failed()) {
+            cache.putPass1(item.pass1Key(), pf);
+        }
+        return new Pass1Slot(pf, item.pass1Key());
+    }
+
+    private List<Pass1Slot> executeSyntaxFastPass1Streaming(
+            List<NormalizedFastInput> sortedInputs,
+            boolean parallel,
+            SyntaxFastFileCache cache,
+            BooleanSupplier cancelled) throws IOException {
+        int n = sortedInputs.size();
         if (n == 0) return List.of();
         if (!parallel || n < 8 || SYNTAX_FAST_WORKERS <= 1) {
-            var out = new ArrayList<Pass1File>(n);
-            for (var e : sortedFiles) {
+            var out = new ArrayList<Pass1Slot>(n);
+            for (var item : sortedInputs) {
                 check(cancelled);
-                out.add(extractPass1File(e.getKey(), e.getValue(), cancelled));
+                out.add(extractOrLoadPass1(item, cache, cancelled));
             }
             return out;
         }
-        Pass1File[] slots = new Pass1File[n];
+        Pass1Slot[] slots = new Pass1Slot[n];
         var nextIdx = new java.util.concurrent.atomic.AtomicInteger(0);
         int workers = Math.min(SYNTAX_FAST_WORKERS, n);
         var futures = new ArrayList<Future<Void>>(workers);
@@ -2200,8 +2271,7 @@ public final class TreeSitterSourceFrontend {
                     int idx;
                     while ((idx = nextIdx.getAndIncrement()) < n) {
                         check(cancelled);
-                        var entry = sortedFiles.get(idx);
-                        slots[idx] = extractPass1File(entry.getKey(), entry.getValue(), cancelled);
+                        slots[idx] = extractOrLoadPass1(sortedInputs.get(idx), cache, cancelled);
                     }
                     return null;
                 }));
@@ -2220,22 +2290,54 @@ public final class TreeSitterSourceFrontend {
         return Arrays.asList(slots);
     }
 
-    private List<StructuralEdge> executeSyntaxFastPass2(
-            List<Pass1File> pass1Files,
+    private static List<StructuralEdge> resolveOrLoadPass2(
+            Pass1Slot slot,
             Map<String, StructuralSymbol> byFqn,
             Map<String, List<StructuralSymbol>> typesBySimpleName,
             Map<String, List<StructuralSymbol>> methodsByOwnerAndName,
             Map<String, List<StructuralSymbol>> methodsByLangAndName,
+            SyntaxFastFileCache cache,
+            ContentDigest globalSymbolsDigest) {
+        Pass1File pf = slot.file();
+        if (pf.failed()) return List.of();
+        if (cache != null && slot.pass1Key() != null && globalSymbolsDigest != null) {
+            var globalHit = cache.getPass2ByGlobal(slot.pass1Key(), globalSymbolsDigest);
+            if (globalHit.isPresent()) {
+                return globalHit.orElseThrow();
+            }
+            ContentDigest depSig = SyntaxFastFileCache.computeDependencySignature(
+                    pf, byFqn, typesBySimpleName, methodsByOwnerAndName, methodsByLangAndName);
+            var depHit = cache.getPass2ByDep(slot.pass1Key(), depSig, globalSymbolsDigest);
+            if (depHit.isPresent()) {
+                return depHit.orElseThrow();
+            }
+            List<StructuralEdge> resolved = resolvePass2File(
+                    pf, byFqn, typesBySimpleName, methodsByOwnerAndName, methodsByLangAndName);
+            cache.putPass2(slot.pass1Key(), globalSymbolsDigest, depSig, resolved);
+            return resolved;
+        }
+        return resolvePass2File(pf, byFqn, typesBySimpleName, methodsByOwnerAndName, methodsByLangAndName);
+    }
+
+    private List<StructuralEdge> executeSyntaxFastPass2Cached(
+            List<Pass1Slot> pass1Slots,
+            Map<String, StructuralSymbol> byFqn,
+            Map<String, List<StructuralSymbol>> typesBySimpleName,
+            Map<String, List<StructuralSymbol>> methodsByOwnerAndName,
+            Map<String, List<StructuralSymbol>> methodsByLangAndName,
+            SyntaxFastFileCache cache,
+            ContentDigest globalSymbolsDigest,
             boolean parallel,
             BooleanSupplier cancelled) throws IOException {
-        int n = pass1Files.size();
+        int n = pass1Slots.size();
         if (n == 0) return List.of();
         if (!parallel || n < 8 || SYNTAX_FAST_WORKERS <= 1) {
             var all = new ArrayList<StructuralEdge>();
-            for (var pf : pass1Files) {
+            for (var slot : pass1Slots) {
                 check(cancelled);
-                if (!pf.failed()) {
-                    all.addAll(resolvePass2File(pf, byFqn, typesBySimpleName, methodsByOwnerAndName, methodsByLangAndName));
+                if (!slot.file().failed()) {
+                    all.addAll(resolveOrLoadPass2(slot, byFqn, typesBySimpleName, methodsByOwnerAndName,
+                            methodsByLangAndName, cache, globalSymbolsDigest));
                 }
             }
             return all;
@@ -2251,9 +2353,10 @@ public final class TreeSitterSourceFrontend {
                     int idx;
                     while ((idx = nextIdx.getAndIncrement()) < n) {
                         check(cancelled);
-                        var pf = pass1Files.get(idx);
-                        slots[idx] = pf.failed() ? List.of()
-                                : resolvePass2File(pf, byFqn, typesBySimpleName, methodsByOwnerAndName, methodsByLangAndName);
+                        var slot = pass1Slots.get(idx);
+                        slots[idx] = slot.file().failed() ? List.of()
+                                : resolveOrLoadPass2(slot, byFqn, typesBySimpleName, methodsByOwnerAndName,
+                                        methodsByLangAndName, cache, globalSymbolsDigest);
                     }
                     return null;
                 }));

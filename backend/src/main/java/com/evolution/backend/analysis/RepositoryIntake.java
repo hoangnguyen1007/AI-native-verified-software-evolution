@@ -238,14 +238,35 @@ public final class RepositoryIntake implements AutoCloseable {
         return new ArchiveSnapshotAcquirer(content,inventory).acquire(captured,revision,request,cancelled);
     }
     public RepositoryAcquisitionResult compatibility(String revision,RepositoryIdentity repository,Optional<String> sourceRevision,boolean dirty,boolean includeTests,boolean allFiles,List<String> exclusions)throws IOException{
-        RepositoryAcquisitionRequest request;try{request=new RepositoryAcquisitionRequest(repository,sourceRevision,dirty,"pom.xml",new RepositoryAcquisitionPolicy(500_000,500_000,10_000_000L,8_000_000_000L,256,exclusions));}catch(IllegalArgumentException unsupported){throw new IOException("V1_SELECTION_UNREPRESENTABLE");}
+        RepositoryAcquisitionRequest request=compatibilityRequest(repository,sourceRevision,dirty,exclusions);
+        String policy=compatibilitySelectionPolicy(includeTests,allFiles,exclusions);
+        Predicate<InventoryEntry> selector=compatibilitySelector(revision,includeTests,allFiles,exclusions);
+        try{return new StreamingRepositoryAcquirer(content,inventory).compatibility(revision,request,selector,policy);}catch(UncheckedIOException unavailable){throw unavailable.getCause();}
+    }
+
+    public StreamingRepositoryAcquirer.StreamingCompatibilityResult compatibilityStreaming(String revision,RepositoryIdentity repository,Optional<String> sourceRevision,boolean dirty,boolean includeTests,boolean allFiles,List<String> exclusions)throws IOException{
+        RepositoryAcquisitionRequest request=compatibilityRequest(repository,sourceRevision,dirty,exclusions);
+        String policy=compatibilitySelectionPolicy(includeTests,allFiles,exclusions);
+        Predicate<InventoryEntry> selector=compatibilitySelector(revision,includeTests,allFiles,exclusions);
+        try{return new StreamingRepositoryAcquirer(content,inventory).compatibilityStreaming(revision,request,selector,policy);}catch(UncheckedIOException unavailable){throw unavailable.getCause();}
+    }
+
+    private RepositoryAcquisitionRequest compatibilityRequest(RepositoryIdentity repository,Optional<String> sourceRevision,boolean dirty,List<String> exclusions)throws IOException{
+        try{return new RepositoryAcquisitionRequest(repository,sourceRevision,dirty,"pom.xml",new RepositoryAcquisitionPolicy(500_000,500_000,10_000_000L,8_000_000_000L,256,exclusions));}catch(IllegalArgumentException unsupported){throw new IOException("V1_SELECTION_UNREPRESENTABLE");}
+    }
+
+    private static String compatibilitySelectionPolicy(boolean includeTests,boolean allFiles,List<String> exclusions){
+        return com.evolution.analysis.contract.serialization.CanonicalJson.write(Map.of("selector","java.compatibility:m8.4-v2","includeTests",includeTests,"allFiles",allFiles,"exclusions",exclusions));
+    }
+
+    private Predicate<InventoryEntry> compatibilitySelector(String revision,boolean includeTests,boolean allFiles,List<String> exclusions)throws IOException{
         var existsCache=new HashMap<String,Boolean>();
         var installed=installedNodeDependencies(revision,existsCache);
-        try{return new StreamingRepositoryAcquirer(content,inventory).compatibility(revision,request,e->{
+        return e->{
             if(e.kind()==InventoryEntry.Kind.DIRECTORY||!ScanSelection.semanticInput(e,includeTests,allFiles))return false;
             String path=e.path().utf8().orElse("");if(exclusions.stream().anyMatch(p->path.equals(p)||path.startsWith(p+"/")))return false;
             return allFiles||!installed.test(path)&&!declaredOutput(revision,path,existsCache);
-        },com.evolution.analysis.contract.serialization.CanonicalJson.write(Map.of("selector","java.compatibility:m8.4-v2","includeTests",includeTests,"allFiles",allFiles,"exclusions",exclusions)));}catch(UncheckedIOException unavailable){throw unavailable.getCause();}
+        };
     }
     private boolean declaredOutput(String revision,String path,Map<String,Boolean> existsCache){
         if(!path.contains("target/")&&!path.contains("build/")&&!path.contains(".gradle/"))return false;

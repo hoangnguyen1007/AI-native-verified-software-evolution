@@ -102,6 +102,26 @@ class GraphBinaryCacheV2MerkleTest {
     }
 
     @Test
+    void evogbin2DefersLeafForcesAndSupportsCanonicalLookupManifestAndVerify() throws Exception {
+        SyntheticMultiContextModel model = SyntheticMultiContextModel.create(4, 5, 99L);
+        model.setGap(0, "UNRESOLVED_DEPENDENCY_SYMBOL", 5L, "mod-0/Service.java");
+        KnowledgeGraph graph = model.toKnowledgeGraph();
+
+        Path storeDir = Files.createDirectory(temp.resolve("evogbin2-deferred"));
+        var store = new PartitionedGraphStore(storeDir);
+        var pub = store.saveMerkleV2(graph, () -> false);
+
+        assertEquals(0L, store.forcedBlobWrites(),
+                "EVOGBIN2 must defer per-leaf force(true) so mega-repo spills avoid thousands of fsync calls");
+        assertEquals(Optional.of(pub.merkleGraphIdentity()), store.findMerkleByCanonical(graph.identity()));
+        assertEquals(Optional.of(pub.merkleGraphIdentity()), store.findMerkleByCanonical(pub.merkleGraphIdentity()));
+        assertTrue(store.verifyMerkleByCanonicalOrId(graph.identity(), () -> false));
+        assertEquals(graph.identity(),
+                store.loadByCanonicalOrMerkle(graph.identity(), () -> false).orElseThrow().graph().identity());
+        assertEquals(graph.manifest(), store.merkleManifestSummary(graph.identity(), () -> false).orElseThrow());
+    }
+
+    @Test
     void hundredRandomIncrementalEditsMatchColdEvogbin2BitIdenticallyWithAtMostTwoDirtyLeaves() throws Exception {
         final int moduleCount = 12;
         SyntheticMultiContextModel model = SyntheticMultiContextModel.create(moduleCount, 8, 20261128L);

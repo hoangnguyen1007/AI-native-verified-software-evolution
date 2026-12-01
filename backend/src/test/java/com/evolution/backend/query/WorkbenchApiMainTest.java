@@ -71,7 +71,14 @@ class WorkbenchApiMainTest {
             assertEquals(firstGaps.get("items"), reusedGaps.get("items"));
             assertEquals(firstGaps.get("total"), reusedGaps.get("total"));
             var graph = GraphJson.string(GraphJson.object(first.get("result")).get("graph"));
-            Files.move(store.resolve(graph.substring(7) + ".graph.json"), directory.resolve("withheld.graph.json"));
+            Path legacyJson = store.resolve(graph.substring(7) + ".graph.json");
+            if (Files.exists(legacyJson)) {
+                Files.move(legacyJson, directory.resolve("withheld.graph.json"));
+            }
+            Path merkleRef = store.resolve("graph-pages/merkle-v2/by-canonical/" + graph.substring(7) + ".ref");
+            if (Files.exists(merkleRef)) {
+                Files.move(merkleRef, directory.resolve("withheld.merkle.ref"));
+            }
             var repaired = runJob(client, server.base(), "missing-publication", false);
             assertNull(repaired.get("reuse"));
             assertEquals("RESULT_UNAVAILABLE", repaired.get("reuseDecision"));
@@ -238,7 +245,9 @@ class WorkbenchApiMainTest {
                 Thread.sleep(30);
             } while (System.nanoTime()<deadline);
             assertTrue(Set.of("SUCCEEDED","PARTIAL").contains(job.get("state")),job.toString());
-            graph = GraphJson.string(GraphJson.object(job.get("result")).get("graph")); assertTrue(Files.isRegularFile(store.resolve(graph.substring(7)+".graph.json")));
+            graph = GraphJson.string(GraphJson.object(job.get("result")).get("graph"));
+            assertTrue(Files.isRegularFile(store.resolve("graph-pages/merkle-v2/by-canonical/" + graph.substring(7) + ".ref")));
+            assertFalse(Files.exists(store.resolve(graph.substring(7) + ".graph.json")));
             var index = store.resolve("graph-pages").resolve(graph.substring(7)+".partitions.json");
             assertFalse(Files.exists(index), "The result must be available before the optional raw page index");
             assertFalse(Files.exists(source.resolve("target-executed.txt"))); assertFalse(Files.exists(directory.resolve("target-executed.txt")));

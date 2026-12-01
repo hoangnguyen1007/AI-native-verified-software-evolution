@@ -194,6 +194,7 @@ public final class SnapshotTreeMaterializer {
                 } else if ("source.bytes".equals(family)) {
                     if (row.get("document") instanceof Map<?, ?> doc && doc.get("contentDigest") instanceof String dStr) {
                         var digest = new ContentDigest(dStr);
+                        if (row.get("size") instanceof Number n) sizes.putIfAbsent(digest, n.longValue());
                         if (row.get("bytesBase64") instanceof String b64) {
                             byte[] decoded = Base64.getDecoder().decode(b64);
                             if (ContentDigest.sha256(decoded).equals(digest)) {

@@ -934,9 +934,15 @@ public final class ArchitectureQueryApi {
             if (cancelled.getAsBoolean())
                 throw new Failure(409, "REQUEST_CANCELLED");
             var input = QueryJson.object(decode(body, contentType),
-                    "setup", "idempotencyKey", "force", "mode", "analysisProfile", "ref", "projectionProfile");
+                    "setup", "idempotencyKey", "force", "mode", "analysisProfile", "ref", "projectionProfile",
+                    "progressivePreviews");
             if (input.containsKey("force") && !(input.get("force") instanceof Boolean))
                 throw new IllegalArgumentException("Expected boolean force");
+            if (input.containsKey("progressivePreviews") && input.get("progressivePreviews") != null
+                    && !(input.get("progressivePreviews") instanceof Boolean))
+                throw new IllegalArgumentException("Expected boolean progressivePreviews");
+            Optional<Boolean> progressivePreviews = input.get("progressivePreviews") instanceof Boolean b
+                    ? Optional.of(b) : Optional.empty();
             AnalysisMode mode = AnalysisMode.FULL;
             boolean hasMode = input.containsKey("mode") && input.get("mode") != null
                     && !QueryJson.text(input, "mode").isBlank();
@@ -962,7 +968,7 @@ public final class ArchitectureQueryApi {
             }
             var submission = analysisJobs.submit(setupId,
                     QueryJson.text(input, "idempotencyKey"),
-                    Boolean.TRUE.equals(input.get("force")), mode, ref, projectionProfile);
+                    Boolean.TRUE.equals(input.get("force")), mode, ref, projectionProfile, progressivePreviews);
             var data = submission.job();
             var bytes = BoundedJson.encode(data, limits.responseBytes());
             return new Response(submission.created() ? 202 : 200,

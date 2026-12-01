@@ -434,6 +434,92 @@ class WorkbenchApiMainTest {
         }
     }
 
+    @Test
+    void workbenchGraphsEvogbin2PrimaryDefersJsonUntilLazyJsonPathAndVerifies() throws Exception {
+        Path wbDir = Files.createDirectory(temp.resolve("wb-evogbin2"));
+        var pages = new com.evolution.analysis.filesystem.PartitionedGraphStore(wbDir.resolve("graph-pages"));
+        var repo = RepositoryIdentity.fromCanonicalCoordinate("urn:test:wb-evogbin2");
+        var snapshot = SnapshotIdentity.from(repo, ContentDigest.sha256Utf8("wb-snap-1"));
+        var skeleton = new FastJavaSkeletonScanner().scan(List.of(
+                new FastJavaSkeletonScanner.SourceFile("src/main/java/demo/Item.java", ".",
+                        ContentDigest.sha256Utf8("class Item {}"),
+                        "package demo; public class Item {}")),
+                () -> false);
+        KnowledgeGraph graph = new PreliminaryGraphBuilder().build(
+                PreliminaryGraphBuilder.Input.stage1(repo, snapshot,
+                        List.of(new PreliminaryGraphBuilder.ModuleInfo(".", "demo", "MAVEN", 1)),
+                        skeleton, List.of(".")));
+
+        String prevProp = System.getProperty("evo.graph.evogbin2Primary");
+        System.setProperty("evo.graph.evogbin2Primary", "true");
+        try (var store = WorkbenchApiMain.createWorkbenchGraphStore(wbDir, pages)) {
+            store.save(graph, () -> false);
+            Path rawJson = wbDir.resolve(graph.identity().value().substring(7) + ".graph.json");
+            assertFalse(Files.exists(rawJson), "EVOGBIN2 primary save must not eagerly materialize .graph.json");
+            assertTrue(store.verifyPublished(graph.identity(), () -> false));
+            assertEquals(graph.manifest(), store.manifest(graph.identity()).orElseThrow());
+
+            // Fresh store reload via EVOGBIN2 (cache cold)
+            try (var coldStore = WorkbenchApiMain.createWorkbenchGraphStore(wbDir,
+                    new com.evolution.analysis.filesystem.PartitionedGraphStore(wbDir.resolve("graph-pages")))) {
+                assertEquals(graph.identity(), coldStore.load(graph.identity()).orElseThrow().identity());
+                Path lazyJson = coldStore.jsonPath(graph.identity());
+                assertTrue(Files.isRegularFile(lazyJson), "jsonPath must lazily materialize .graph.json when requested");
+            }
+        } finally {
+            if (prevProp == null) System.clearProperty("evo.graph.evogbin2Primary");
+            else System.setProperty("evo.graph.evogbin2Primary", prevProp);
+        }
+    }
+
+    @Test
+    void headlessSubmissionSkipsStage1PreviewUnlessEnabledOrSseSubscribed() throws Exception {
+        Path storeDir = Files.createDirectory(temp.resolve("headless-preview"));
+        var graphStore = new FileGraphStore(storeDir, 64_000_000L, GraphJson.StreamLimits.from(GraphJson.Limits.defaults()));
+        var reports = new PublishedReports();
+        var previewStore = new WorkbenchPreviewStore();
+        var repo = RepositoryIdentity.fromCanonicalCoordinate("urn:test:headless-preview");
+        var snap = SnapshotIdentity.from(repo, ContentDigest.sha256Utf8("headless-snap"));
+        var graph = new KnowledgeGraph(snap, List.of(), List.of(), List.of(), List.of());
+        var observedPreviewFlags = java.util.Collections.synchronizedList(new java.util.ArrayList<Boolean>());
+
+        var registration = new AnalysisJobs.Registration(
+                new AnalysisJobs.Setup("local", repo, 21, false, Optional.empty(), Optional.empty()),
+                control -> {
+                    observedPreviewFlags.add(control.supportsProgressivePreviews());
+                    return new AnalysisJobs.Outcome(AnalysisJobs.Completion.COMPLETE, Optional.of(graph),
+                            List.of(), List.of(), Optional.empty(), Optional.empty(), List.of());
+                });
+
+        String prevReqSub = System.getProperty("evo.progressive.requireSubscriber");
+        try (var jobs = new AnalysisJobs(List.of(registration), graphStore, reports,
+                AnalysisJobs.Limits.defaults(), null, previewStore)) {
+            var api = new com.evolution.backend.query.ArchitectureQueryApi(
+                    graphStore, reports, com.evolution.backend.query.ApiLimits.defaults(), jobs);
+
+            // 1. Explicit suppression via progressivePreviews=false
+            String suppressedId = submitHttp(api, "{\"setup\":\"local\",\"idempotencyKey\":\"suppressed-1\",\"progressivePreviews\":false}");
+            assertEquals(AnalysisJobs.State.SUCCEEDED, awaitTerminal(jobs, suppressedId).state());
+            assertEquals(Boolean.FALSE, observedPreviewFlags.getLast(),
+                    "Explicit progressivePreviews=false must disable Stage 1 preview");
+
+            // 2. requireSubscriber=true skips Stage 1 preview unless progressivePreviews=true or SSE subscribed
+            System.setProperty("evo.progressive.requireSubscriber", "true");
+            String headlessId = submitHttp(api, "{\"setup\":\"local\",\"idempotencyKey\":\"headless-1\"}");
+            assertEquals(AnalysisJobs.State.SUCCEEDED, awaitTerminal(jobs, headlessId).state());
+            assertEquals(Boolean.FALSE, observedPreviewFlags.getLast(),
+                    "When evo.progressive.requireSubscriber=true, headless job without progressivePreviews/SSE must skip preview");
+
+            String uiId = submitHttp(api, "{\"setup\":\"local\",\"idempotencyKey\":\"ui-1\",\"progressivePreviews\":true}");
+            assertEquals(AnalysisJobs.State.SUCCEEDED, awaitTerminal(jobs, uiId).state());
+            assertEquals(Boolean.TRUE, observedPreviewFlags.getLast(),
+                    "Job with progressivePreviews=true must enable progressive Stage 1 previews");
+        } finally {
+            if (prevReqSub == null) System.clearProperty("evo.progressive.requireSubscriber");
+            else System.setProperty("evo.progressive.requireSubscriber", prevReqSub);
+        }
+    }
+
     private static String submitHttp(com.evolution.backend.query.ArchitectureQueryApi api, String json) {
         var resp = api.handle("POST", "/api/v1/analysis/jobs", "application/json",
                 json.getBytes(StandardCharsets.UTF_8), () -> false);

@@ -44,6 +44,8 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
     private ContentDigest head = INITIAL_HEAD;
     private long sequence;
 
+    private final Map<String, String> aliasCache = new HashMap<>();
+
     private PreparedStatement observationStmt;
     private PreparedStatement hasUncapturedStmt;
     private PreparedStatement pageStmt;
@@ -51,6 +53,8 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
     private PreparedStatement getSealStmt;
     private PreparedStatement getJobStmt;
     private PreparedStatement getJobRequestStmt;
+    private PreparedStatement resolveAliasStmt;
+    private PreparedStatement upsertAliasStmt;
     private PreparedStatement upsertInventoryStmt;
     private PreparedStatement deleteInventoryStmt;
     private PreparedStatement cloneBaseInventoryStmt;
@@ -157,6 +161,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
                     sql.execute("CREATE TABLE IF NOT EXISTS git_oid_map(git_oid TEXT PRIMARY KEY,digest TEXT NOT NULL,size INTEGER NOT NULL)");
                     sql.execute("CREATE TABLE IF NOT EXISTS abi_signatures(revision TEXT NOT NULL,module_key TEXT NOT NULL,qualified_name TEXT NOT NULL,kind TEXT NOT NULL,supertypes TEXT NOT NULL,members TEXT NOT NULL,annotations TEXT NOT NULL,abi_digest TEXT NOT NULL,PRIMARY KEY(revision,module_key,qualified_name)) WITHOUT ROWID");
                     sql.execute("CREATE INDEX IF NOT EXISTS abi_signatures_fqn ON abi_signatures(revision,qualified_name)");
+                    sql.execute("CREATE TABLE IF NOT EXISTS revision_aliases(revision TEXT PRIMARY KEY,target_revision TEXT NOT NULL)");
                     sql.execute("CREATE TABLE IF NOT EXISTS journal_meta(id INTEGER PRIMARY KEY CHECK(id=1),sequence INTEGER NOT NULL,head TEXT NOT NULL)");
                     // Upgrade backfill for existing v2 derived databases opened cleanly without replay (monotonic ROWID breaks ties).
                     sql.execute("INSERT OR IGNORE INTO repo_heads(revision,repository,selection,sealed_seq,sealed_at_ms,digest,v1snapshot) SELECT revision,repository,selection,rowid,0,digest,v1snapshot FROM seals");
@@ -189,6 +194,8 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
         getJobStmt = db.prepareStatement("SELECT * FROM jobs WHERE id=?");
         getJobRequestStmt = db.prepareStatement("SELECT request FROM jobs WHERE id=?");
         if (!ro) {
+            resolveAliasStmt = db.prepareStatement("SELECT target_revision FROM revision_aliases WHERE revision=?");
+            upsertAliasStmt = db.prepareStatement("INSERT INTO revision_aliases(revision,target_revision) VALUES(?,?) ON CONFLICT(revision) DO UPDATE SET target_revision=excluded.target_revision");
             upsertInventoryStmt = db.prepareStatement("INSERT INTO inventory VALUES(?,?,?,?,?,?,?) ON CONFLICT(revision,k) DO UPDATE SET v=excluded.v,stamp=excluded.stamp,kind=excluded.kind,status=excluded.status,v1key=excluded.v1key");
             deleteInventoryStmt = db.prepareStatement("DELETE FROM inventory WHERE revision=? AND k=?");
             cloneBaseInventoryStmt = db.prepareStatement("INSERT INTO inventory(revision,k,v,stamp,kind,status,v1key) SELECT ?,k,v,stamp,kind,status,v1key FROM inventory WHERE revision=?");
@@ -210,6 +217,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
     private void closeStatements() {
         for (PreparedStatement stmt : Arrays.asList(
                 observationStmt, hasUncapturedStmt, pageStmt, observationPageStmt, getSealStmt, getJobStmt, getJobRequestStmt,
+                resolveAliasStmt, upsertAliasStmt,
                 upsertInventoryStmt, deleteInventoryStmt, cloneBaseInventoryStmt, upsertJobStmt, insertSealStmt,
                 upsertRepoHeadStmt, upsertGitOidStmt, upsertMetaStmt,
                 upsertAbiStmt, deleteAbiModuleStmt, deleteAbiRevisionStmt,
@@ -219,6 +227,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
             }
         }
         observationStmt = hasUncapturedStmt = pageStmt = observationPageStmt = getSealStmt = getJobStmt = getJobRequestStmt = null;
+        resolveAliasStmt = upsertAliasStmt = null;
         upsertInventoryStmt = deleteInventoryStmt = cloneBaseInventoryStmt = upsertJobStmt = insertSealStmt = null;
         upsertRepoHeadStmt = upsertGitOidStmt = upsertMetaStmt = null;
         upsertAbiStmt = deleteAbiModuleStmt = deleteAbiRevisionStmt = null;
@@ -226,6 +235,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
     }
 
     private void resetTables() throws SQLException {
+        aliasCache.clear();
         try (var sql = db.createStatement()) {
             sql.execute("DELETE FROM inventory");
             sql.execute("DELETE FROM jobs");
@@ -233,6 +243,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
             sql.execute("DELETE FROM repo_heads");
             sql.execute("DELETE FROM git_oid_map");
             sql.execute("DELETE FROM abi_signatures");
+            sql.execute("DELETE FROM revision_aliases");
             sql.execute("DELETE FROM journal_meta");
         }
     }
@@ -461,9 +472,45 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
                             throw new IOException("BASE_REVISION_MISSING");
                         }
                     }
+                    String resolvedBase = resolveInventoryRevision(baseRevision);
                     cloneBaseInventoryStmt.setString(1, targetRevision);
-                    cloneBaseInventoryStmt.setString(2, baseRevision);
+                    cloneBaseInventoryStmt.setString(2, resolvedBase);
                     cloneBaseInventoryStmt.executeUpdate();
+                }
+                case "alias_base" -> {
+                    String newRevision = InventoryCodec.text(in);
+                    String baseRevision = InventoryCodec.text(in);
+                    String expectedDigest = InventoryCodec.text(in);
+                    String repository = InventoryCodec.text(in);
+                    String selection = InventoryCodec.text(in);
+                    long sealedAtMs = in.readLong();
+                    String resolvedTarget = resolveInventoryRevision(baseRevision);
+                    long entriesCount, filesCount, bytesCount, excludedCount;
+                    String v1snapshot, v1content;
+                    getSealStmt.setString(1, baseRevision);
+                    try (var r = getSealStmt.executeQuery()) {
+                        if (!r.next() || !expectedDigest.equals(r.getString("digest"))) {
+                            throw new IOException("BASE_REVISION_MISSING");
+                        }
+                        entriesCount = r.getLong("entries");
+                        filesCount = r.getLong("files");
+                        bytesCount = r.getLong("bytes");
+                        excludedCount = r.getLong("excluded");
+                        v1snapshot = r.getString("v1snapshot");
+                        v1content = r.getString("v1content");
+                    }
+                    upsertAliasStmt.setString(1, newRevision);
+                    upsertAliasStmt.setString(2, resolvedTarget);
+                    upsertAliasStmt.executeUpdate();
+                    aliasCache.put(newRevision, resolvedTarget);
+                    var p = insertSealStmt;
+                    p.setString(1, newRevision); p.setString(2, repository); p.setString(3, selection); p.setString(4, expectedDigest);
+                    p.setLong(5, entriesCount); p.setLong(6, filesCount); p.setLong(7, bytesCount); p.setLong(8, excludedCount);
+                    p.setString(9, v1snapshot); p.setString(10, v1content); p.executeUpdate();
+                    var rh = upsertRepoHeadStmt;
+                    rh.setString(1, newRevision); rh.setString(2, repository); rh.setString(3, selection);
+                    rh.setLong(4, seq); rh.setLong(5, sealedAtMs); rh.setString(6, expectedDigest); rh.setString(7, v1snapshot);
+                    rh.executeUpdate();
                 }
                 case "delete_entry" -> {
                     String revision = InventoryCodec.text(in);
@@ -546,6 +593,75 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
         commit(bytes.toByteArray());
     }
 
+    /**
+     * Atomically aliases {@code newRevision} to an already-sealed identical {@code baseHead}
+     * in a single tiny journal commit instead of cloning thousands of inventory rows (B1).
+     */
+    public synchronized InventoryManifest aliasSealedRevision(
+            String newRevision,
+            SealedHead baseHead,
+            RepositoryIdentity repository,
+            ContentDigest selection) throws IOException {
+        Objects.requireNonNull(newRevision, "newRevision");
+        Objects.requireNonNull(baseHead, "baseHead");
+        Objects.requireNonNull(repository, "repository");
+        Objects.requireNonNull(selection, "selection");
+        if (manifest(newRevision).isPresent()) throw new IOException("INVENTORY_ALREADY_SEALED");
+        var baseManifest = manifest(baseHead.revision()).orElseThrow(() -> new IOException("BASE_REVISION_MISSING"));
+        if (!baseManifest.inventory().equals(baseHead.inventory())) {
+            throw new IOException("BASE_REVISION_MISSING");
+        }
+        var bytes = new ByteArrayOutputStream(256);
+        try (var out = new DataOutputStream(bytes)) {
+            InventoryCodec.text(out, "alias_base");
+            InventoryCodec.text(out, newRevision);
+            InventoryCodec.text(out, baseHead.revision());
+            InventoryCodec.text(out, baseHead.inventory().value());
+            InventoryCodec.text(out, repository.value());
+            InventoryCodec.text(out, selection.value());
+            out.writeLong(System.currentTimeMillis());
+        }
+        commit(bytes.toByteArray());
+        return manifest(newRevision).orElseThrow(() -> new IOException("ALIAS_SEAL_MISSING"));
+    }
+
+    private String resolveInventoryRevision(String revision) throws IOException {
+        String cached = aliasCache.get(revision);
+        if (cached != null) return cached;
+        String current = revision;
+        var seen = new HashSet<String>(4);
+        for (int hop = 0; hop < 32; hop++) {
+            if (!seen.add(current)) throw new IOException("INVENTORY_ALIAS_CYCLE");
+            String next = null;
+            try {
+                if (resolveAliasStmt != null) {
+                    resolveAliasStmt.setString(1, current);
+                    try (var r = resolveAliasStmt.executeQuery()) {
+                        if (r.next()) next = r.getString(1);
+                    }
+                } else if (db != null) {
+                    try (var p = db.prepareStatement("SELECT target_revision FROM revision_aliases WHERE revision=?")) {
+                        p.setString(1, current);
+                        try (var r = p.executeQuery()) {
+                            if (r.next()) next = r.getString(1);
+                        }
+                    }
+                }
+            } catch (SQLException failure) {
+                if (readOnly && String.valueOf(failure.getMessage()).contains("no such table")) {
+                    break;
+                }
+                throw new IOException("INVENTORY_UNAVAILABLE", failure);
+            }
+            if (next == null || next.equals(current)) {
+                break;
+            }
+            current = next;
+        }
+        aliasCache.put(revision, current);
+        return current;
+    }
+
     public synchronized Optional<SealedHead> latestSealed(RepositoryIdentity repository, ContentDigest selection) throws IOException {
         try (var p = db.prepareStatement("SELECT revision,repository,selection,digest,sealed_at_ms,v1snapshot FROM repo_heads WHERE repository=? AND selection=? ORDER BY sealed_seq DESC LIMIT 1")) {
             p.setString(1, repository.value());
@@ -598,9 +714,10 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
     }
 
     synchronized Map<String, Observation> loadObservationsByKey(String revision) throws IOException {
+        String invRev = resolveInventoryRevision(revision);
         var map = new HashMap<String, Observation>(2048);
         try (var p = db.prepareStatement("SELECT k,v,stamp FROM inventory WHERE revision=?")) {
-            p.setString(1, revision);
+            p.setString(1, invRev);
             try (var r = p.executeQuery()) {
                 while (r.next()) {
                     map.put(r.getString(1), new Observation(InventoryCodec.entry(r.getBytes(2)), r.getString(3)));
@@ -613,8 +730,9 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
     }
 
     synchronized boolean hasKind(String revision, InventoryEntry.Kind kind) throws IOException {
+        String invRev = resolveInventoryRevision(revision);
         try (var p = db.prepareStatement("SELECT 1 FROM inventory WHERE revision=? AND kind=? LIMIT 1")) {
-            p.setString(1, revision);
+            p.setString(1, invRev);
             p.setString(2, kind.name());
             try (var r = p.executeQuery()) { return r.next(); }
         } catch (SQLException failure) {
@@ -634,8 +752,9 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
     }
 
     public synchronized Optional<Observation> observation(String revision, LogicalPath path) throws IOException {
+        String invRev = resolveInventoryRevision(revision);
         try {
-            observationStmt.setString(1, revision);
+            observationStmt.setString(1, invRev);
             observationStmt.setString(2, path.key());
             try (var r = observationStmt.executeQuery()) {
                 return r.next() ? Optional.of(new Observation(InventoryCodec.entry(r.getBytes(1)), r.getString(2))) : Optional.empty();
@@ -645,14 +764,16 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
 
     /** A seal accounts for gaps too. Result reuse requires captured bytes for every selected entry. */
     public synchronized boolean hasUncapturedEntries(String revision) throws IOException {
+        String invRev = resolveInventoryRevision(revision);
         try {
-            hasUncapturedStmt.setString(1, revision);
+            hasUncapturedStmt.setString(1, invRev);
             try (var result = hasUncapturedStmt.executeQuery()) { return result.next(); }
         } catch (SQLException failure) { throw new IOException("INVENTORY_UNAVAILABLE", failure); }
     }
 
     @Override public synchronized Page page(String revision, int size, Optional<String> cursor) throws IOException {
         if (size < 1 || size > 1000) throw new IllegalArgumentException("Invalid page size");
+        String invRev = resolveInventoryRevision(revision);
         String scope = ContentDigest.sha256Utf8(revision).value().substring(7);
         String after = "";
         if (cursor.isPresent()) {
@@ -662,7 +783,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
             after = parts[1];
         }
         try {
-            pageStmt.setString(1, revision); pageStmt.setString(2, after); pageStmt.setInt(3, size + 1);
+            pageStmt.setString(1, invRev); pageStmt.setString(2, after); pageStmt.setInt(3, size + 1);
             var entries = new ArrayList<InventoryEntry>(Math.min(size, 512));
             String last = after; boolean more = false;
             try (var r = pageStmt.executeQuery()) {
@@ -678,6 +799,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
 
     synchronized ObservationPage observationPage(String revision, int size, Optional<String> cursor) throws IOException {
         if (size < 1 || size > 1000) throw new IllegalArgumentException("Invalid page size");
+        String invRev = resolveInventoryRevision(revision);
         String scope = ContentDigest.sha256Utf8(revision).value().substring(7);
         String after = "";
         if (cursor.isPresent()) {
@@ -687,7 +809,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
             after = parts[1];
         }
         try {
-            observationPageStmt.setString(1, revision); observationPageStmt.setString(2, after); observationPageStmt.setInt(3, size + 1);
+            observationPageStmt.setString(1, invRev); observationPageStmt.setString(2, after); observationPageStmt.setInt(3, size + 1);
             var entries = new ArrayList<Observation>(Math.min(size, 512));
             String last = after; boolean more = false;
             try (var r = observationPageStmt.executeQuery()) {
@@ -751,7 +873,7 @@ public final class SqliteInventoryStore implements InventoryReader, JobJournal,
                 } while (cursor.isPresent());
                 writer.write(']');
                 try (var p = db.prepareStatement("SELECT v FROM inventory WHERE revision=? AND kind='FILE' AND status='ACQUIRED' ORDER BY v1key")) {
-                    p.setString(1, revision); boolean firstV1 = true;
+                    p.setString(1, resolveInventoryRevision(revision)); boolean firstV1 = true;
                     try (var rows = p.executeQuery()) {
                         while (rows.next()) {
                             var entry = InventoryCodec.entry(rows.getBytes(1));
