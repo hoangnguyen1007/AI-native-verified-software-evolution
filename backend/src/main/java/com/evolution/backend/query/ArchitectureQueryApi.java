@@ -2933,7 +2933,7 @@ public final class ArchitectureQueryApi {
             long deadline = System.nanoTime() + limits.queryTimeoutMillis() * 1_000_000L;
             var guard = ArchitectureQueryService.operationalGuard(cancelled, deadline, 8_000_000);
             var gateResult = com.evolution.backend.query.repair.PreEditConfigGate.evaluate(
-                    graph, contextId, taskPrompt, citedPaths, targetEntityId, guard);
+                    graph, contextId, taskPrompt, citedPaths, targetEntityId, searchIndex, guard);
             return com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(gateResult.toView());
         }
         if (parts.length == 7 && parts[5].equals("queries") && OPERATIONS.contains(parts[6])) {
@@ -3326,7 +3326,8 @@ public final class ArchitectureQueryApi {
         try {
             if (input.agentic() && !model.settings().jsonMode()) {
                 var agentResult = ArchitectureAgent.run(model, input, context, queries, reports,
-                        Optional.ofNullable(jobs), Optional.ofNullable(searchIndex), guard, listener);
+                        Optional.ofNullable(jobs), Optional.ofNullable(searchIndex),
+                        Optional.ofNullable(tacitMemoryStore), guard, listener);
                 if ("OUT_OF_SCOPE".equals(agentResult.status()))
                     return ArchitectureChat.Result.offTopic(context.pin(), input.question(), agentResult.model());
                 return agentResult;

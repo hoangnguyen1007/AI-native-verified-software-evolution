@@ -366,10 +366,10 @@ class Moonshot4TraceAndSliceApiTest {
         var store = saveGraph(tempDir, fx.graph());
         String graphId = fx.graph().identity().value();
 
-        // 1. ArchitectureAgent tool schema counts: 22 tools with includeSource=true, 18 with includeSource=false
+        // 1. ArchitectureAgent tool schema counts: 27 tools with includeSource=true, 22 with includeSource=false
         var schemasWithSource = ArchitectureAgent.toolSchemas(true);
-        assertEquals(22, schemasWithSource.size(), "ArchitectureAgent should expose 22 tools with includeSource=true");
-        assertEquals(18, ArchitectureAgent.toolSchemas(false).size(), "ArchitectureAgent should expose 18 tools with includeSource=false");
+        assertEquals(27, schemasWithSource.size(), "ArchitectureAgent should expose 27 tools with includeSource=true");
+        assertEquals(22, ArchitectureAgent.toolSchemas(false).size(), "ArchitectureAgent should expose 22 tools with includeSource=false");
         var schemaNames = schemasWithSource.stream()
                 .map(s -> GraphJson.string(GraphJson.object(s.get("function")).get("name")))
                 .collect(java.util.stream.Collectors.toSet());

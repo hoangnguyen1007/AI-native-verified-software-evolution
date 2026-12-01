@@ -304,9 +304,9 @@ class SaltContextCompressionAndSchedulingTest {
             }
         }
 
-        // Preserve Moonshot4 tool schema count contract (18 without source, 22 with source)
-        assertEquals(18, ArchitectureAgent.toolSchemas(false).size());
-        assertEquals(22, ArchitectureAgent.toolSchemas(true).size());
+        // Preserve tool schema count contract (22 without source, 27 with source)
+        assertEquals(22, ArchitectureAgent.toolSchemas(false).size());
+        assertEquals(27, ArchitectureAgent.toolSchemas(true).size());
     }
 
     @Test

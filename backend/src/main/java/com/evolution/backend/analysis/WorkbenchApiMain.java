@@ -334,7 +334,7 @@ public final class WorkbenchApiMain {
                 var previewStore = new WorkbenchPreviewStore();
                 var initialSetups = localRunner.map(r -> List.of(r.registration("local"))).orElseGet(List::of);
                 try (var jobs = new AnalysisJobs(initialSetups, store, reports,
-                        AnalysisJobs.Limits.defaults(), disk, previewStore)) {
+                        AnalysisJobs.Limits.fromEnvironment(), disk, previewStore)) {
                     var history = jobs.history(1, Optional.empty()).items();
                     if (!history.isEmpty()) {
                         history.getFirst().result().flatMap(AnalysisJobs.Result::graph).ifPresent(store::warm);
@@ -504,13 +504,18 @@ public final class WorkbenchApiMain {
      * The canonical snapshot is authoritative; the raw page tree is a rebuildable
      * query index.
      */
-    private static final class LazyGraphPages implements AutoCloseable {
+    public static final class LazyGraphPages implements AutoCloseable {
+        private static final int INDEX_WORKERS = Math.max(2,
+                Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
         private final Path snapshots;
         private final PartitionedGraphStore pages;
         private final java.util.function.Function<ContentDigest, Optional<KnowledgeGraph>> cached;
-        private final ExecutorService worker = Executors
-                .newSingleThreadExecutor(task -> new Thread(task, "workbench-graph-index"));
-        private ContentDigest preparing;
+        private final ExecutorService worker = Executors.newFixedThreadPool(INDEX_WORKERS, task -> {
+            var thread = new Thread(task, "workbench-graph-index");
+            thread.setDaemon(true);
+            return thread;
+        });
+        private final Set<ContentDigest> preparing = new HashSet<>();
         private final Map<ContentDigest, IOException> failures = new LinkedHashMap<>(16, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<ContentDigest, IOException> eldest) {
@@ -518,7 +523,7 @@ public final class WorkbenchApiMain {
             }
         };
 
-        LazyGraphPages(Path snapshots, PartitionedGraphStore pages,
+        public LazyGraphPages(Path snapshots, PartitionedGraphStore pages,
                 java.util.function.Function<ContentDigest, Optional<KnowledgeGraph>> cached) {
             this.snapshots = snapshots;
             this.pages = pages;
@@ -533,15 +538,17 @@ public final class WorkbenchApiMain {
             var failure = failures.remove(id);
             if (failure != null)
                 throw failure;
-            if (preparing != null)
-                throw new PartitionedGraphReader.IndexPending(!preparing.equals(id));
+            if (preparing.contains(id))
+                throw new PartitionedGraphReader.IndexPending(false);
+            if (preparing.size() >= INDEX_WORKERS)
+                throw new PartitionedGraphReader.IndexPending(true);
             var source = snapshots.resolve(id.value().substring(7) + ".graph.json");
             boolean existingIndex = pages.hasIndex(id);
             if (!existingIndex && !Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS))
                 throw new IOException("GRAPH_NOT_FOUND");
             if (worker.isShutdown())
                 throw new CancellationException();
-            preparing = id;
+            preparing.add(id);
             worker.execute(() -> prepare(id, source, existingIndex));
             throw new PartitionedGraphReader.IndexPending(false);
         }
@@ -567,7 +574,7 @@ public final class WorkbenchApiMain {
                 synchronized (this) {
                     if (failure != null)
                         failures.put(id, failure);
-                    preparing = null;
+                    preparing.remove(id);
                     notifyAll();
                 }
             }
@@ -614,7 +621,7 @@ public final class WorkbenchApiMain {
             }
         }
 
-        PartitionedGraphReader reader(BooleanSupplier cancelled) {
+        public PartitionedGraphReader reader(BooleanSupplier cancelled) {
             var delegate = pages.reader(cancelled);
             return new PartitionedGraphReader() {
                 public Page<Partition> partitions(ContentDigest graph, int size, Optional<String> cursor)
@@ -638,11 +645,11 @@ public final class WorkbenchApiMain {
         }
     }
 
-    static WorkbenchGraphs createWorkbenchGraphStore(Path directory, PartitionedGraphStore pages) {
+    public static WorkbenchGraphs createWorkbenchGraphStore(Path directory, PartitionedGraphStore pages) {
         return new WorkbenchGraphs(directory, pages);
     }
 
-    static final class WorkbenchGraphs implements GraphStore, ArchitectureQueryApi.GraphStorageLocation, AutoCloseable {
+    public static final class WorkbenchGraphs implements GraphStore, ArchitectureQueryApi.GraphStorageLocation, AutoCloseable {
         private record FailedLoad(long size, long modifiedMillis, GraphStoreException.Reason reason) {
         }
 
@@ -651,12 +658,31 @@ public final class WorkbenchApiMain {
         private final FileGraphStore legacy;
         private final java.util.concurrent.atomic.AtomicReference<ContentDigest> lastMerkleId =
                 new java.util.concurrent.atomic.AtomicReference<>();
-        // Keep 2 hot graphs (enabling fast before/after snapshot & PR comparisons) and 32 manifests.
+        public static final int DEFAULT_GRAPH_CACHE_SIZE = 8;
+
+        private static int graphCacheCapacityFromEnvironment() {
+            String raw = System.getProperty("evo.graph.cacheSize");
+            if (raw == null || raw.isBlank()) {
+                raw = System.getenv("EVO_GRAPH_CACHE_SIZE");
+            }
+            if (raw == null || raw.isBlank()) {
+                return DEFAULT_GRAPH_CACHE_SIZE;
+            }
+            try {
+                int parsed = Integer.parseInt(raw.strip());
+                return Math.max(2, Math.min(32, parsed));
+            } catch (NumberFormatException ignored) {
+                return DEFAULT_GRAPH_CACHE_SIZE;
+            }
+        }
+
+        private final int graphCacheCapacity = graphCacheCapacityFromEnvironment();
+        // Keep 8 hot graphs by default (multi-user & PR comparisons) and 32 manifests.
         private final Map<ContentDigest, KnowledgeGraph> cache = Collections
-                .synchronizedMap(new LinkedHashMap<>(4, 0.75f, true) {
+                .synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
                     @Override
                     protected boolean removeEldestEntry(Map.Entry<ContentDigest, KnowledgeGraph> eldest) {
-                        return size() > 2;
+                        return size() > graphCacheCapacity;
                     }
                 });
         private final Map<ContentDigest, GraphManifest> manifestCache = Collections
@@ -666,7 +692,7 @@ public final class WorkbenchApiMain {
                         return size() > 32;
                     }
                 });
-        private final ExecutorService loader = Executors.newFixedThreadPool(2, task -> {
+        private final ExecutorService loader = Executors.newFixedThreadPool(4, task -> {
             var thread = new Thread(task, "workbench-graph-loader");
             thread.setDaemon(true);
             return thread;
@@ -697,7 +723,7 @@ public final class WorkbenchApiMain {
             return Boolean.getBoolean("evo.graph.materializeJsonOnSave");
         }
 
-        Optional<KnowledgeGraph> cached(ContentDigest id) {
+        public Optional<KnowledgeGraph> cached(ContentDigest id) {
             return Optional.ofNullable(cache.get(id));
         }
 
@@ -905,6 +931,22 @@ public final class WorkbenchApiMain {
         }
     }
 
+    static int httpConcurrentRequestsFromEnvironment() {
+        String raw = System.getProperty("evo.http.concurrentRequests");
+        if (raw == null || raw.isBlank()) {
+            raw = System.getenv("EVO_HTTP_CONCURRENT_REQUESTS");
+        }
+        if (raw == null || raw.isBlank()) {
+            return 32;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.strip());
+            return Math.max(4, Math.min(64, parsed));
+        } catch (NumberFormatException ignored) {
+            return 32;
+        }
+    }
+
     static ArchitectureQueryApi createWorkbenchQueryApi(
             GraphStore store,
             PublishedReports reports,
@@ -913,7 +955,8 @@ public final class WorkbenchApiMain {
             java.util.function.Function<BooleanSupplier, PartitionedGraphReader> partitionReaders,
             WorkbenchPreviewStore previewStore) {
         var base = new ArchitectureQueryApi(store, reports,
-                new ApiLimits(65_536, 16_777_216, 32, 100_000, 8, 300_000), jobs, connections);
+                new ApiLimits(65_536, 16_777_216, 32, 100_000, httpConcurrentRequestsFromEnvironment(), 300_000),
+                jobs, connections);
         var withPartitions = partitionReaders != null
                 ? ArchitectureQueryApi.withPartitionedGraphs(base, partitionReaders)
                 : base;

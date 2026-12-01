@@ -10,6 +10,7 @@ import com.evolution.backend.query.CapturedFileIndex;
 import com.evolution.backend.query.advisory.AdvisoryOverlay;
 import com.evolution.backend.query.advisory.AdvisoryOverlayService;
 import com.evolution.backend.query.llm.LlmTransport;
+import com.evolution.backend.query.search.CapturedSearchIndex;
 
 import java.math.BigDecimal;
 import java.math.RoundingMode;
@@ -226,6 +227,22 @@ public final class PreEditConfigGate {
             Collection<String> citedPaths,
             String targetEntityId,
             Supplier<StopReason> stop) {
+        return evaluate(graph, context, taskPrompt, citedPaths, targetEntityId, null, stop);
+    }
+
+    /**
+     * Evaluates whether {@code taskPrompt} can be resolved purely via an existing configuration
+     * property, Spring profile, feature flag, or environment variable in {@code graph}, optionally
+     * accelerating source-binding discovery across large repositories via {@link CapturedSearchIndex}.
+     */
+    public static GateResult evaluate(
+            KnowledgeGraph graph,
+            String context,
+            String taskPrompt,
+            Collection<String> citedPaths,
+            String targetEntityId,
+            CapturedSearchIndex searchIndex,
+            Supplier<StopReason> stop) {
         if (graph == null || taskPrompt == null || taskPrompt.isBlank()) {
             return GateResult.ALLOW;
         }
@@ -238,14 +255,14 @@ public final class PreEditConfigGate {
         var inspectedSources = new LinkedHashSet<String>();
         var propertyLineIndex = new HashMap<String, List<FileLineLocation>>();
 
-        // 1. Inspect captured application*.yml/yaml/properties, bootstrap*, config/*, .env* files
+        // 1. Inspect captured config files (YAML, .properties, .env*, Spring XML, Python settings)
         inspectCapturedConfigFiles(graph, fileIndex, candidates, inspectedSources, propertyLineIndex, stop);
 
         // 2. Inspect canonical ConfigDataIngestion graph evidence (spring.config-data, source.configuration, spring.space, spring.condition)
         inspectGraphConfigEvidence(graph, candidates, inspectedSources, propertyLineIndex, stop);
 
-        // 3. Inspect @ConfigurationProperties, @ConditionalOnProperty, @Profile, @Value, and env lookups in captured source
-        inspectCodeConfigBindings(graph, fileIndex, candidates, inspectedSources, stop);
+        // 3. Inspect @ConfigurationProperties, @ConditionalOnProperty, @Profile, @Value, and env lookups across ALL captured source files (I6)
+        inspectCodeConfigBindings(graph, fileIndex, searchIndex, candidates, inspectedSources, stop);
 
         // 4. Inspect ADR / README / Markdown config flags (quarantined ADVISORY_UNVERIFIED)
         inspectMarkdownAndAdvisoryFlags(graph, fileIndex, candidates, inspectedSources, stop);
@@ -577,6 +594,118 @@ public final class PreEditConfigGate {
                 parsePropertiesLines(path, redactedDoc.lines(), fileProfile, isEnvFileName(low), out, propertyLineIndex);
             } else if (low.endsWith(".yml") || low.endsWith(".yaml")) {
                 parseYamlLines(path, redactedDoc.lines(), fileProfile, out, propertyLineIndex);
+            } else if (isSpringXmlConfigFile(low)) {
+                parseSpringXmlConfigLines(path, redactedDoc.lines(), fileProfile, out, propertyLineIndex);
+            } else if (isPythonSettingsFile(low)) {
+                parsePythonSettingsLines(path, redactedDoc.lines(), out, propertyLineIndex);
+            }
+        }
+    }
+
+    private static final Pattern XML_BEANS_PROFILE_RE = Pattern.compile(
+            "<beans[^>]*\\bprofile\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
+    private static final Pattern XML_PROPERTY_RE = Pattern.compile(
+            "<property[^>]*\\bname\\s*=\\s*[\"']([^\"']+)[\"'][^>]*\\bvalue\\s*=\\s*[\"']([^\"']*)[\"']",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern XML_ENTRY_RE = Pattern.compile(
+            "<entry[^>]*\\bkey\\s*=\\s*[\"']([^\"']+)[\"'][^>]*\\bvalue\\s*=\\s*[\"']([^\"']*)[\"']",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern XML_PLACEHOLDER_RE = Pattern.compile(
+            "\\$\\{([A-Za-z0-9_.-]+)(?::([^}]*))?\\}");
+    private static final Pattern PY_SETTING_ASSIGN_RE = Pattern.compile(
+            "^\\s*([A-Z][A-Z0-9_]{2,})\\s*=\\s*(.+?)\\s*$");
+
+    private static void parseSpringXmlConfigLines(
+            String path,
+            List<String> lines,
+            String fileProfile,
+            Map<String, ConfigCandidate> out,
+            Map<String, List<FileLineLocation>> propertyLineIndex) {
+        String activeProfile = fileProfile;
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            int lineNo = i + 1;
+            Matcher bm = XML_BEANS_PROFILE_RE.matcher(line);
+            if (bm.find()) {
+                for (String prof : bm.group(1).split("[,\\s]+")) {
+                    String p = prof.strip().replaceFirst("^!", "");
+                    if (!p.isBlank()) {
+                        activeProfile = p;
+                        addCandidate(out, new ConfigCandidate(
+                                "spring.profiles.active", p, path, lineNo, lineNo,
+                                ConfigSourceKind.SPRING_PROFILE_OR_CONDITION, "DECLARATIVE_CONFIG", p, "Spring XML <beans profile>"));
+                    }
+                }
+            }
+            Matcher pm = XML_PROPERTY_RE.matcher(line);
+            while (pm.find()) {
+                String key = pm.group(1).strip();
+                String val = sanitizeValue(pm.group(2).strip());
+                addCandidate(out, new ConfigCandidate(
+                        key, val, path, lineNo, lineNo,
+                        ConfigSourceKind.CONFIG_FILE_PROPERTY, "DECLARATIVE_CONFIG", activeProfile, "Spring XML <property>"));
+                propertyLineIndex.computeIfAbsent(normalizeRelaxed(key), k -> new ArrayList<>())
+                        .add(new FileLineLocation(path, lineNo, val));
+            }
+            Matcher em = XML_ENTRY_RE.matcher(line);
+            while (em.find()) {
+                String key = em.group(1).strip();
+                String val = sanitizeValue(em.group(2).strip());
+                addCandidate(out, new ConfigCandidate(
+                        key, val, path, lineNo, lineNo,
+                        ConfigSourceKind.CONFIG_FILE_PROPERTY, "DECLARATIVE_CONFIG", activeProfile, "Spring XML <entry>"));
+                propertyLineIndex.computeIfAbsent(normalizeRelaxed(key), k -> new ArrayList<>())
+                        .add(new FileLineLocation(path, lineNo, val));
+            }
+            Matcher ph = XML_PLACEHOLDER_RE.matcher(line);
+            while (ph.find()) {
+                String key = ph.group(1).strip();
+                String defVal = ph.group(2) == null ? "" : sanitizeValue(ph.group(2).strip());
+                addCandidate(out, new ConfigCandidate(
+                        key, defVal, path, lineNo, lineNo,
+                        ConfigSourceKind.CONFIG_FILE_PROPERTY, "DECLARATIVE_CONFIG", activeProfile, "Spring XML placeholder"));
+                propertyLineIndex.computeIfAbsent(normalizeRelaxed(key), k -> new ArrayList<>())
+                        .add(new FileLineLocation(path, lineNo, defVal));
+            }
+        }
+    }
+
+    private static void parsePythonSettingsLines(
+            String path,
+            List<String> lines,
+            Map<String, ConfigCandidate> out,
+            Map<String, List<FileLineLocation>> propertyLineIndex) {
+        for (int i = 0; i < lines.size(); i++) {
+            String line = lines.get(i);
+            String stripped = line.strip();
+            if (stripped.isEmpty() || stripped.startsWith("#")) continue;
+            int lineNo = i + 1;
+            Matcher env = ENV_LOOKUP_RE.matcher(line);
+            while (env.find()) {
+                for (int g = 1; g <= env.groupCount(); g++) {
+                    String varName = env.group(g);
+                    if (varName != null && !varName.isBlank()) {
+                        addCandidate(out, new ConfigCandidate(
+                                varName, "", path, lineNo, lineNo,
+                                ConfigSourceKind.ENVIRONMENT_VARIABLE, TrustTier.SOURCE_SYNTAX.name(), "", "Python settings env lookup"));
+                        break;
+                    }
+                }
+            }
+            Matcher am = PY_SETTING_ASSIGN_RE.matcher(line);
+            if (am.find()) {
+                String key = am.group(1).strip();
+                String rawVal = am.group(2);
+                int commentIdx = findInlineComment(rawVal);
+                if (commentIdx >= 0) {
+                    rawVal = rawVal.substring(0, commentIdx).strip();
+                }
+                String val = sanitizeValue(stripQuotes(rawVal));
+                addCandidate(out, new ConfigCandidate(
+                        key, val, path, lineNo, lineNo,
+                        ConfigSourceKind.CONFIG_FILE_PROPERTY, "DECLARATIVE_CONFIG", "", "Python settings module"));
+                propertyLineIndex.computeIfAbsent(normalizeRelaxed(key), k -> new ArrayList<>())
+                        .add(new FileLineLocation(path, lineNo, val));
             }
         }
     }
@@ -777,21 +906,89 @@ public final class PreEditConfigGate {
     // 3. @ConfigurationProperties / @ConditionalOnProperty / @Profile / @Value / Env vars
     // -------------------------------------------------------------------------
 
+    private static final List<String> CODE_CONFIG_LANGUAGES = List.of(
+            "java", "kotlin", "typescript", "tsx", "javascript", "python", "go", "rust");
+    private static final Set<String> CODE_CONFIG_LANGUAGE_SET = Set.copyOf(CODE_CONFIG_LANGUAGES);
+
     private static void inspectCodeConfigBindings(
             KnowledgeGraph graph,
             CapturedFileIndex fileIndex,
+            CapturedSearchIndex searchIndex,
             Map<String, ConfigCandidate> out,
             Set<String> inspectedSources,
             Supplier<StopReason> stop) {
-        int scannedFiles = 0;
-        for (var entry : fileIndex.entries()) {
+        // 3a. Inspect SKG spring.candidate / spring.condition evidence directly
+        for (var ev : graph.evidence()) {
+            if (stop != null && stop.get() != StopReason.NONE) break;
+            if (!"spring.candidate".equals(ev.family()) && !"spring.condition".equals(ev.family())) {
+                continue;
+            }
+            var obj = readSmall(ev);
+            if (obj.isEmpty()) continue;
+            String rawText = ev.canonicalJson();
+            if (rawText.contains("ConfigurationProperties") || rawText.contains("ConditionalOnProperty")
+                    || rawText.contains("Profile")) {
+                inspectedSources.add("evidence:" + ev.family());
+                Matcher cond = CONDITIONAL_PROP_RE.matcher(rawText);
+                while (cond.find()) {
+                    String body = cond.group(1);
+                    String prefix = extractAnnotationAttr(body, "prefix");
+                    String name = extractAnnotationAttr(body, "name");
+                    if (name.isBlank()) name = extractAnnotationAttr(body, "value");
+                    String having = extractAnnotationAttr(body, "havingValue");
+                    if (!name.isBlank()) {
+                        String fullKey = prefix.isBlank() ? name : (prefix + "." + name);
+                        addCandidate(out, new ConfigCandidate(
+                                fullKey, having, "", 1, 1,
+                                ConfigSourceKind.SPRING_PROFILE_OR_CONDITION,
+                                TrustTier.SPRING_SAT.name(), "", "@ConditionalOnProperty (SKG)"));
+                    }
+                }
+            }
+        }
+
+        // 3b. Use CapturedSearchIndex FTS5 when ready & complete to narrow candidate files without any 400-file ceiling (I6)
+        List<CapturedFileIndex.Entry> targetEntries = null;
+        if (searchIndex != null) {
+            var matchedPaths = new LinkedHashSet<String>();
+            boolean ftsComplete = true;
+            for (String ftsQuery : List.of(
+                    "ConfigurationProperties", "ConditionalOnProperty", "Profile", "Value",
+                    "getenv", "environ", "process env")) {
+                if (stop != null && stop.get() != StopReason.NONE) break;
+                var resOpt = searchIndex.codeSearch(
+                        graph, ftsQuery, CODE_CONFIG_LANGUAGES, "", false, 100, 0, stop);
+                if (resOpt.isEmpty()) {
+                    ftsComplete = false;
+                    break;
+                }
+                var res = resOpt.orElseThrow();
+                if (res.truncated() || res.totalHits() > 100) {
+                    ftsComplete = false;
+                    break;
+                }
+                for (var hit : res.items()) {
+                    matchedPaths.add(hit.path());
+                }
+            }
+            if (ftsComplete) {
+                var narrowed = new ArrayList<CapturedFileIndex.Entry>(matchedPaths.size());
+                for (String p : matchedPaths) {
+                    fileIndex.findExact(p).filter(CapturedFileIndex.Entry::readable).ifPresent(narrowed::add);
+                }
+                targetEntries = narrowed;
+                inspectedSources.add("search:fts5-config-bindings");
+            }
+        }
+
+        Iterable<CapturedFileIndex.Entry> entriesToScan = targetEntries != null ? targetEntries : fileIndex.entries();
+        for (var entry : entriesToScan) {
             if (stop != null && stop.get() != StopReason.NONE) break;
             if (!entry.readable()) continue;
             String lang = entry.language().toLowerCase(Locale.ROOT);
-            if (!Set.of("java", "kotlin", "typescript", "tsx", "javascript", "python", "go", "rust").contains(lang)) {
+            if (!CODE_CONFIG_LANGUAGE_SET.contains(lang)) {
                 continue;
             }
-            if (++scannedFiles > 400) break;
 
             var textOpt = fileIndex.readText(graph, entry);
             if (textOpt.isEmpty()) continue;
@@ -1060,19 +1257,52 @@ public final class PreEditConfigGate {
 
     static boolean isConfigFilePath(String path) {
         String low = path.toLowerCase(Locale.ROOT);
+        if (low.startsWith(".github/workflows/")) {
+            return false;
+        }
         String name = low.substring(low.lastIndexOf('/') + 1);
         if (name.startsWith("application") || name.startsWith("bootstrap")) {
-            return name.endsWith(".yml") || name.endsWith(".yaml") || name.endsWith(".properties");
+            return name.endsWith(".yml") || name.endsWith(".yaml") || name.endsWith(".properties")
+                    || isSpringXmlConfigFile(low);
         }
-        if (low.contains("/config/") || low.startsWith("config/")) {
-            return name.endsWith(".yml") || name.endsWith(".yaml") || name.endsWith(".properties");
+        if (low.contains("/config/") || low.startsWith("config/")
+                || low.contains("/conf/") || low.startsWith("conf/")
+                || low.contains("/etc/") || low.startsWith("etc/")
+                || low.contains("/resources/") || low.startsWith("resources/")) {
+            if (name.endsWith(".yml") || name.endsWith(".yaml") || name.endsWith(".properties")) {
+                return true;
+            }
         }
-        return isEnvFileName(low);
+        if ((name.startsWith("config") || name.startsWith("settings")
+                || name.startsWith("feature") || name.startsWith("flags"))
+                && (name.endsWith(".yml") || name.endsWith(".yaml") || name.endsWith(".properties"))) {
+            return true;
+        }
+        return isEnvFileName(low) || isSpringXmlConfigFile(low) || isPythonSettingsFile(low);
     }
 
     private static boolean isEnvFileName(String lowPath) {
         String name = lowPath.substring(lowPath.lastIndexOf('/') + 1);
-        return name.equals(".env") || name.startsWith(".env.");
+        return name.equals(".env") || name.startsWith(".env.") || name.endsWith(".env");
+    }
+
+    private static boolean isSpringXmlConfigFile(String lowPath) {
+        if (!lowPath.endsWith(".xml")) return false;
+        String name = lowPath.substring(lowPath.lastIndexOf('/') + 1);
+        if (name.equals("pom.xml") || name.equals("logback.xml") || name.equals("logback-spring.xml")) {
+            return false;
+        }
+        return name.startsWith("applicationcontext")
+                || name.endsWith("-context.xml")
+                || name.endsWith("-servlet.xml")
+                || name.startsWith("beans")
+                || lowPath.contains("/spring/") && name.endsWith(".xml");
+    }
+
+    private static boolean isPythonSettingsFile(String lowPath) {
+        if (!lowPath.endsWith(".py")) return false;
+        String name = lowPath.substring(lowPath.lastIndexOf('/') + 1);
+        return name.equals("settings.py") || name.equals("config.py") || lowPath.contains("/settings/");
     }
 
     private static Optional<String> extractProfileFromFilename(String path) {

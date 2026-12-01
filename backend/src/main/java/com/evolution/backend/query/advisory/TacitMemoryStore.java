@@ -85,12 +85,18 @@ public final class TacitMemoryStore implements AutoCloseable {
             "PROXIED_BY_ASPECT",
             "PUBLISHES_EVENT",
             "graph.calls",
+            "graph.depends-on",
             "java.calls",
+            "java.extends",
             "java.implements",
             "spring.declares-injection",
             "spring.injects",
             "spring.produces-candidate",
-            "spring.source-type-candidate"
+            "spring.selected-binding",
+            "spring.source-type-candidate",
+            "syntax.calls",
+            "syntax.implements",
+            "syntax.injects"
     )));
 
     /**
@@ -1180,18 +1186,43 @@ public final class TacitMemoryStore implements AutoCloseable {
             Map<String, Integer> minDistanceByEntity,
             Map<String, Set<String>> edgeKindsByEntity) {}
 
-    private static PropagationNeighborhood traverseBidirectional(
-            KnowledgeGraph graph, Collection<String> seedEntities, int maxHops) {
-        var adjacency = new HashMap<String, TreeSet<NeighborStep>>();
+    private static final int ADJACENCY_CACHE_CAPACITY = 8;
+    private static final Map<ContentDigest, Map<String, List<NeighborStep>>> ADJACENCY_CACHE =
+            Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<ContentDigest, Map<String, List<NeighborStep>>> eldest) {
+                    return size() > ADJACENCY_CACHE_CAPACITY;
+                }
+            });
+
+    private static Map<String, List<NeighborStep>> cachedAdjacency(KnowledgeGraph graph) {
+        ContentDigest graphId = graph.identity();
+        Map<String, List<NeighborStep>> cached = ADJACENCY_CACHE.get(graphId);
+        if (cached != null) {
+            return cached;
+        }
+        var raw = new HashMap<String, TreeSet<NeighborStep>>();
         for (var edge : graph.edges()) {
             if (!isPropagationEdgeKind(edge.kind())) continue;
             String src = edge.source();
             for (String dst : edge.target().identities()) {
                 if (src.equals(dst)) continue;
-                adjacency.computeIfAbsent(src, k -> new TreeSet<>()).add(new NeighborStep(dst, edge.kind()));
-                adjacency.computeIfAbsent(dst, k -> new TreeSet<>()).add(new NeighborStep(src, edge.kind()));
+                raw.computeIfAbsent(src, k -> new TreeSet<>()).add(new NeighborStep(dst, edge.kind()));
+                raw.computeIfAbsent(dst, k -> new TreeSet<>()).add(new NeighborStep(src, edge.kind()));
             }
         }
+        var frozen = new HashMap<String, List<NeighborStep>>(Math.max(4, (int) (raw.size() / 0.75f) + 1));
+        for (var e : raw.entrySet()) {
+            frozen.put(e.getKey(), List.copyOf(e.getValue()));
+        }
+        Map<String, List<NeighborStep>> immutable = Collections.unmodifiableMap(frozen);
+        ADJACENCY_CACHE.put(graphId, immutable);
+        return immutable;
+    }
+
+    private static PropagationNeighborhood traverseBidirectional(
+            KnowledgeGraph graph, Collection<String> seedEntities, int maxHops) {
+        Map<String, List<NeighborStep>> adjacency = cachedAdjacency(graph);
 
         var minDist = new LinkedHashMap<String, Integer>();
         var edgeKinds = new HashMap<String, TreeSet<String>>();

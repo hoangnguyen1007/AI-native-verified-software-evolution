@@ -80,9 +80,11 @@ public final class AuthHttpApi {
     private final ApiLimits limits;
     private final BooleanSupplier webhookConfiguredSupplier;
     private final OidcSsoConfig oidcConfig;
+    private final AuthRateLimiter rateLimiter;
 
     public AuthHttpApi(GitHubOAuthService oauthService, GitHubRestClient restClient, ApiLimits limits) {
-        this(oauthService, restClient, limits, () -> false, OidcSsoConfig.fromEnvironment());
+        this(oauthService, restClient, limits, () -> false, OidcSsoConfig.fromEnvironment(),
+                AuthRateLimiter.fromEnvironment());
     }
 
     public AuthHttpApi(
@@ -90,7 +92,8 @@ public final class AuthHttpApi {
             GitHubRestClient restClient,
             ApiLimits limits,
             BooleanSupplier webhookConfiguredSupplier) {
-        this(oauthService, restClient, limits, webhookConfiguredSupplier, OidcSsoConfig.fromEnvironment());
+        this(oauthService, restClient, limits, webhookConfiguredSupplier, OidcSsoConfig.fromEnvironment(),
+                AuthRateLimiter.fromEnvironment());
     }
 
     public AuthHttpApi(
@@ -99,11 +102,27 @@ public final class AuthHttpApi {
             ApiLimits limits,
             BooleanSupplier webhookConfiguredSupplier,
             OidcSsoConfig oidcConfig) {
+        this(oauthService, restClient, limits, webhookConfiguredSupplier, oidcConfig,
+                AuthRateLimiter.fromEnvironment());
+    }
+
+    public AuthHttpApi(
+            GitHubOAuthService oauthService,
+            GitHubRestClient restClient,
+            ApiLimits limits,
+            BooleanSupplier webhookConfiguredSupplier,
+            OidcSsoConfig oidcConfig,
+            AuthRateLimiter rateLimiter) {
         this.oauthService = Objects.requireNonNull(oauthService, "oauthService");
         this.restClient = restClient;
         this.limits = Objects.requireNonNull(limits, "limits");
         this.webhookConfiguredSupplier = webhookConfiguredSupplier == null ? () -> false : webhookConfiguredSupplier;
         this.oidcConfig = oidcConfig == null ? OidcSsoConfig.fromEnvironment() : oidcConfig;
+        this.rateLimiter = rateLimiter == null ? AuthRateLimiter.fromEnvironment() : rateLimiter;
+    }
+
+    public AuthRateLimiter rateLimiter() {
+        return rateLimiter;
     }
 
     public OidcSsoConfig oidcConfig() {
@@ -422,6 +441,10 @@ public final class AuthHttpApi {
                 Optional<String> username = optionalText(input, "username");
                 Optional<String> displayName = optionalText(input, "displayName");
                 String passwordStr = requiredRawSecret(input, "password");
+                var acctLimit = rateLimiter.checkAccount("register:" + email);
+                if (!acctLimit.allowed()) {
+                    return rateLimitExceeded(acctLimit);
+                }
                 UserAccountStore.Account created = accounts.register(email, username, displayName, passwordStr.toCharArray());
                 var session = createLocalPasswordSession(created);
                 return ok(201, Map.of(
@@ -438,6 +461,10 @@ public final class AuthHttpApi {
                 checkKeys(input, "identifier", "password");
                 String identifier = requiredText(input, "identifier");
                 String passwordStr = requiredRawSecret(input, "password");
+                var acctLimit = rateLimiter.checkAccount("login:" + identifier);
+                if (!acctLimit.allowed()) {
+                    return rateLimitExceeded(acctLimit);
+                }
                 UserAccountStore.Account acc = accounts.authenticate(identifier, passwordStr.toCharArray());
                 var session = createLocalPasswordSession(acc);
                 return ok(200, Map.of(
@@ -451,6 +478,10 @@ public final class AuthHttpApi {
                 requireMethod(method, "POST");
                 AuthenticatedUser caller = requireAuthenticatedUser(active);
                 requireWriteScopeIfPat(caller);
+                var acctLimit = rateLimiter.checkAccount("profile:" + caller.userId());
+                if (!acctLimit.allowed()) {
+                    return rateLimitExceeded(acctLimit);
+                }
                 UserAccountStore accounts = requireAccountStore();
                 var input = decode(body, contentType);
                 checkKeys(input, "displayName", "currentPassword", "newPassword");
@@ -821,6 +852,20 @@ public final class AuthHttpApi {
                 "resultIdentity", ContentDigest.sha256(canonicalData),
                 "data", data), limits.responseBytes());
         return new ArchitectureQueryApi.Response(status, envelope, extraHeaders);
+    }
+
+    private ArchitectureQueryApi.Response rateLimitExceeded(AuthRateLimiter.Decision decision) {
+        var errObj = new LinkedHashMap<String, Object>();
+        errObj.put("code", "RATE_LIMITED");
+        errObj.put("message", "Too many authentication attempts. Please retry later.");
+        errObj.put("retryAfterSeconds", decision.retryAfterSeconds());
+        return new ArchitectureQueryApi.Response(
+                429,
+                BoundedJson.encode(Map.of(
+                        "apiVersion", ArchitectureQueryApi.VERSION,
+                        "queryVersion", ArchitectureQuery.VERSION,
+                        "error", errObj), limits.responseBytes()),
+                Map.of("Retry-After", List.of(Long.toString(Math.max(1L, decision.retryAfterSeconds())))));
     }
 
     private ArchitectureQueryApi.Response error(int status, String code, String message) {

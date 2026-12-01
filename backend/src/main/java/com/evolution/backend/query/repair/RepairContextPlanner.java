@@ -273,7 +273,7 @@ public final class RepairContextPlanner {
             List<String> advisoryTacitNotes) {
         var sanitizedTacitNotes = sanitizeTacitNotes(advisoryTacitNotes);
         var configGate = (taskPrompt != null && !taskPrompt.isBlank())
-                ? PreEditConfigGate.evaluate(graph, primaryContext, taskPrompt, citedPaths, targetEntityId, stop)
+                ? PreEditConfigGate.evaluate(graph, primaryContext, taskPrompt, citedPaths, targetEntityId, searchIndex, stop)
                 : PreEditConfigGate.GateResult.ALLOW;
 
         var planned = new LinkedHashMap<String, PlannedFile>();

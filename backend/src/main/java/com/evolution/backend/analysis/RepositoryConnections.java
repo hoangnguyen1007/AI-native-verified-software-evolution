@@ -84,8 +84,8 @@ public final class RepositoryConnections {
         try (var catalog = new ConnectionCatalog(directory.resolve("connections"))) {
             for (var saved : catalog.load()) {
                 try {
-                    connect(saved.source(), saved.policy(), false);
-                } catch (IllegalArgumentException | IllegalStateException | SecurityException badEntry) {
+                    connectForOwner(saved.source(), saved.policy(), saved.ownerUserId(), false);
+                } catch (IllegalArgumentException | IllegalStateException | SecurityException | AnalysisJobs.Rejected badEntry) {
                     LOG.log(System.Logger.Level.WARNING, "Skipping invalid saved connection entry ({0})",
                             badEntry.getClass().getSimpleName());
                 }
@@ -239,10 +239,14 @@ public final class RepositoryConnections {
     }
 
     public Connection connect(String source, Optional<String> policyText) {
-        return connect(source, policyText, true);
+        return connectForOwner(source, policyText, com.evolution.backend.auth.RequestContext.currentUserId(), true);
     }
 
-    private Connection connect(String source, Optional<String> policyText, boolean persist) {
+    private Connection connectForOwner(
+            String source,
+            Optional<String> policyText,
+            String explicitOwnerUserId,
+            boolean persist) {
         if (source == null || source.isBlank() || source.length() > 4096 || source.indexOf('\n') >= 0
                 || source.indexOf('\r') >= 0)
             throw new IllegalArgumentException("Invalid source");
@@ -315,9 +319,9 @@ public final class RepositoryConnections {
 
         synchronized (this) {
             policy.ifPresent(p -> policies.put(ContentDigest.sha256(p.bytes()), p));
-            String ownerUserId = persist
-                    ? com.evolution.backend.auth.RequestContext.currentUserId()
-                    : com.evolution.backend.auth.AuthenticatedUser.LOCAL_USER_ID;
+            String ownerUserId = (explicitOwnerUserId == null || explicitOwnerUserId.isBlank())
+                    ? com.evolution.backend.auth.AuthenticatedUser.LOCAL_USER_ID
+                    : explicitOwnerUserId;
             boolean userScoped = !com.evolution.backend.auth.AuthenticatedUser.LOCAL_USER_ID.equals(ownerUserId);
             String policyHash = policy.map(p -> ContentDigest.sha256(p.bytes()).value()).orElse("none");
             String id = "repo-" + ContentDigest
@@ -337,12 +341,10 @@ public final class RepositoryConnections {
                     : new LocalAnalysisRunner(input(sourcePath, repository, Optional.empty(), true, policy),
                             directory.resolve("acquisition"), artifactPolicy,
                             LocalAnalysisRunner.NativeExecutionConfig.fromEnvironment(), Optional.of(directory));
-            jobs.register(new AnalysisJobs.Registration(setup, runner));
-            // Only persist local/single-operator connections to the shared catalog; per-user remote
-            // connections remain tenant-isolated in RAM to avoid disclosing private repo URLs across users.
-            if (persist && !userScoped) {
+            jobs.register(new AnalysisJobs.Registration(setup, runner), ownerUserId);
+            if (persist) {
                 try (var catalog = new ConnectionCatalog(directory.resolve("connections"))) {
-                    catalog.save(id, catalogSource, policyText);
+                    catalog.save(id, ownerUserId, catalogSource, policyText);
                 } catch (IOException unavailable) {
                     try {
                         jobs.unregister(id);

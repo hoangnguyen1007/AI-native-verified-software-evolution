@@ -12,9 +12,12 @@ import com.evolution.analysis.javaparser.slice.JavaMethodSlicer;
 import com.evolution.analysis.policy.PolicyEvaluation;
 import com.evolution.analysis.query.ArchitectureQuery.*;
 import com.evolution.analysis.query.ArchitectureQueryService;
+import com.evolution.analysis.query.GraphComposeQuery;
+import com.evolution.analysis.query.SymbolEgoGraphExtractor;
 import com.evolution.analysis.query.trace.MethodSliceResult;
 import com.evolution.analysis.query.trace.VerticalTraceEngine;
 import com.evolution.backend.query.advisory.AdvisoryOverlayService;
+import com.evolution.backend.query.advisory.TacitMemoryStore;
 import com.evolution.backend.query.llm.LlmProviderAdapter;
 import com.evolution.backend.query.llm.LlmTransport;
 import com.evolution.backend.query.repair.PreEditConfigGate;
@@ -109,6 +112,20 @@ public final class ArchitectureAgent {
             Optional<CapturedSearchIndex> searchIndex,
             Supplier<StopReason> stop,
             ProgressListener listener) {
+        return run(model, input, initialContext, queries, reports, jobs, searchIndex, Optional.empty(), stop, listener);
+    }
+
+    static ArchitectureChat.Result run(
+            ArchitectureChatModel model,
+            ArchitectureChat.Input input,
+            ArchitectureChat.Context initialContext,
+            ArchitectureQueryService queries,
+            PublishedReports reports,
+            Optional<AnalysisJobApi> jobs,
+            Optional<CapturedSearchIndex> searchIndex,
+            Optional<TacitMemoryStore> tacitMemoryStore,
+            Supplier<StopReason> stop,
+            ProgressListener listener) {
         var progress = listener == null ? ProgressListener.noop() : listener;
         var graph = queries.graph();
         var evidence = new ArrayList<>(initialContext.evidence());
@@ -158,7 +175,12 @@ public final class ArchitectureAgent {
                     if (content != null && !content.isBlank()) {
                         var currentContext = new ArchitectureChat.Context(initialContext.pin(), List.copyOf(evidence), List.copyOf(limitations), sources);
                         var completion = model.decodeAdapterResponse(currentContext, initPacket, adapterResp, initLimits,
-                                input.reviewer(), true, List.copyOf(toolSources.values()), deltaConsumer);
+                                input.reviewer(), true, List.copyOf(toolSources.values()), null);
+                        completion = verifyAndSelfRepairCitations(model, graph, currentContext, offeredFiles,
+                                initLimits, input.reviewer(), toolSources, completion, stop);
+                        if (deltaConsumer != null && !completion.answer().isEmpty()) {
+                            deltaConsumer.accept(completion.answer());
+                        }
                         return ArchitectureChat.Result.adviceWithTrace(currentContext, completion, trace);
                     }
                     break;
@@ -189,6 +211,7 @@ public final class ArchitectureAgent {
                         } else {
                             outcome = executeTool(toolName, parsedArgs.args(), input, initialContext.pin(), queries, reports, jobs,
                                     searchIndex == null ? Optional.empty() : searchIndex,
+                                    tacitMemoryStore == null ? Optional.empty() : tacitMemoryStore,
                                     evidence, toolSources, graphIndex, stop);
                         }
                     }
@@ -207,11 +230,59 @@ public final class ArchitectureAgent {
             compactToolMessages(messages, compactionBudget);
             var finalContext = new ArchitectureChat.Context(initialContext.pin(), List.copyOf(evidence), List.copyOf(limitations), sources);
             var completion = model.completeMessages(finalContext, messages, offeredFiles, initLimits,
-                    input.reviewer(), true, List.copyOf(toolSources.values()), stop, deltaConsumer);
+                    input.reviewer(), true, List.copyOf(toolSources.values()), stop, null);
+            completion = verifyAndSelfRepairCitations(model, graph, finalContext, offeredFiles,
+                    initLimits, input.reviewer(), toolSources, completion, stop);
+            if (deltaConsumer != null && !completion.answer().isEmpty()) {
+                deltaConsumer.accept(completion.answer());
+            }
             return ArchitectureChat.Result.adviceWithTrace(finalContext, completion, trace);
         } finally {
             model.clearRunTelemetry();
         }
+    }
+
+    private static ArchitectureChatModel.Completion verifyAndSelfRepairCitations(
+            ArchitectureChatModel model,
+            KnowledgeGraph graph,
+            ArchitectureChat.Context context,
+            List<RepairSource.File> offeredFiles,
+            List<String> initLimits,
+            boolean reviewer,
+            Map<String, ArchitectureChatModel.SourceUse> toolSources,
+            ArchitectureChatModel.Completion draft,
+            Supplier<StopReason> stop) {
+        if (draft == null || draft.answer().isBlank() || (stop != null && stop.get() != StopReason.NONE)) {
+            return draft;
+        }
+        var verification = ArchitectureChatModel.verifyCitationsForChat(graph, context.evidence(), draft.answer());
+        if (verification.unverifiedCitations().isEmpty()) {
+            return draft;
+        }
+        var issues = new StringBuilder();
+        for (var u : verification.unverifiedCitations()) {
+            issues.append("- ").append(u.citationRef()).append(" [").append(u.reason()).append("]: ")
+                    .append(u.detail()).append('\n');
+        }
+        var repairPrompt = "Your previous answer contained unverified or mismatched citations:\n"
+                + issues
+                + "\nRewrite your answer preserving all accurate facts, using ONLY verified [E#] evidence IDs "
+                + "and verified file:line spans where the referenced symbol actually appears, or remove ungrounded spans.";
+        var repairMessages = List.<Map<String, Object>>of(
+                Map.of("role", "system", "content", model.instructions(reviewer, false, !reviewer)),
+                Map.of("role", "assistant", "content", draft.answer()),
+                Map.of("role", "user", "content", repairPrompt));
+        try {
+            var repaired = model.completeMessages(context, repairMessages, offeredFiles, initLimits,
+                    reviewer, true, List.copyOf(toolSources.values()), stop, null);
+            var repairedVer = ArchitectureChatModel.verifyCitationsForChat(graph, context.evidence(), repaired.answer());
+            if (repairedVer.unverifiedCount() < verification.unverifiedCount()) {
+                return repaired;
+            }
+        } catch (RuntimeException ignored) {
+            // Preserve the draft completion when self-repair hits a provider/resource bound.
+        }
+        return draft;
     }
 
     private static Map<String, Object> buildAssistantToolMessage(String content, List<com.evolution.backend.query.llm.LlmProviderAdapter.ToolCall> toolCalls) {
@@ -417,6 +488,24 @@ public final class ArchitectureAgent {
             PublishedReports reports,
             Optional<AnalysisJobApi> jobs,
             Optional<CapturedSearchIndex> searchIndex,
+            List<ArchitectureChat.Evidence> evidence,
+            Map<String, ArchitectureChatModel.SourceUse> toolSources,
+            GraphLookupIndex index,
+            Supplier<StopReason> stop) {
+        return executeTool(name, args, input, pin, queries, reports, jobs, searchIndex,
+                Optional.empty(), evidence, toolSources, index, stop);
+    }
+
+    private static ToolOutcome executeTool(
+            String name,
+            Map<String, Object> args,
+            ArchitectureChat.Input input,
+            ArchitectureChat.Pin pin,
+            ArchitectureQueryService queries,
+            PublishedReports reports,
+            Optional<AnalysisJobApi> jobs,
+            Optional<CapturedSearchIndex> searchIndex,
+            Optional<TacitMemoryStore> tacitMemoryStore,
             List<ArchitectureChat.Evidence> evidence,
             Map<String, ArchitectureChatModel.SourceUse> toolSources,
             GraphLookupIndex index,
@@ -853,6 +942,11 @@ public final class ArchitectureAgent {
                 case "inspect_codeowners" -> executeInspectCodeowners(args, pin, queries, evidence, createdIds, index);
                 case "vertical_trace" -> executeVerticalTrace(args, pin, queries, evidence, createdIds);
                 case "trace_slice" -> executeTraceSlice(args, input, pin, queries, evidence, createdIds, toolSources);
+                case "symbol_ego_graph" -> executeSymbolEgoGraph(args, input, pin, queries, evidence, createdIds);
+                case "graph_compose_query" -> executeGraphComposeQuery(args, pin, queries, evidence, createdIds);
+                case "pre_edit_config_gate" -> executePreEditConfigGate(args, pin, queries, searchIndex, evidence, createdIds, stop);
+                case "tacit_memory_query" -> executeTacitMemoryQuery(args, pin, queries, tacitMemoryStore, evidence, createdIds);
+                case "search_captured_fts" -> executeSearchCapturedFts(args, input, pin, queries, searchIndex, evidence, createdIds, toolSources, stop);
                 default -> Map.of("error", "Unknown read-only tool: " + name);
             };
             String json = boundedJson(payload);
@@ -1691,6 +1785,17 @@ public final class ArchitectureAgent {
                     ? "Code slice withheld (metadata-only mode)"
                     : "Sliced " + payload.getOrDefault("path", "source")
                             + " at L" + payload.getOrDefault("seedLine", 0);
+            case "symbol_ego_graph" -> Boolean.TRUE.equals(payload.get("found"))
+                    ? "Extracted symbol ego-graph (" + payload.getOrDefault("mode", "1-hop") + ")"
+                    : "Symbol ego-graph: center not found";
+            case "graph_compose_query" -> payload.containsKey("error")
+                    ? "Graph compose query validation error"
+                    : "Graph compose query matched " + payload.getOrDefault("totalMatched", 0) + " tuple(s)";
+            case "pre_edit_config_gate" -> "Pre-edit config gate: " + payload.getOrDefault("decision", "ALLOW_CODE_EDIT");
+            case "tacit_memory_query" -> "Queried quarantined tacit memory (ADVISORY_TACIT)";
+            case "search_captured_fts" -> Boolean.TRUE.equals(payload.get("withheld"))
+                    ? "FTS5 source search withheld (metadata-only mode)"
+                    : "FTS5 BM25 search found " + payload.getOrDefault("totalHits", 0) + " hit(s)";
             default -> "Completed " + name;
         };
     }
@@ -1808,7 +1913,8 @@ public final class ArchitectureAgent {
         list.add(fn("get_repo_map", "Compute a deterministic Personalized PageRank (PPR) repository map ranking the most structurally central files, declarations, endpoints, and gaps.",
                 Map.of("seeds", Map.of("type", "array", "items", Map.of("type", "string")),
                         "maxFiles", Map.of("type", "integer"),
-                        "maxTokens", Map.of("type", "integer")),
+                        "maxTokens", Map.of("type", "integer"),
+                        "compactHints", Map.of("type", "boolean", "description", "When true, uses SALT Signature(n) compression plus <=30-token static evidence hints.")),
                 List.of()));
         list.add(fn("list_findings", "List published architecture policy violations and MUST/MAY/UNKNOWN classifications.",
                 Map.of(), List.of()));
@@ -1846,11 +1952,46 @@ public final class ArchitectureAgent {
                         "maxHops", Map.of("type", "integer"),
                         "includeAdvisory", Map.of("type", "boolean", "description", "Include quarantined ADVISORY_UNVERIFIED SQL and Terraform hops (default true).")),
                 List.of("seed")));
+        list.add(fn("symbol_ego_graph", "Extract a deterministic k=1 flattened Symbol Ego-Graph (<= 2,500 tokens, preserving Spring/framework wiring; k>=2 switches to SIGNATURE_COMPRESSED_2HOP).",
+                Map.of("symbolId", Map.of("type", "string", "description", "Optional exact SKG node identity."),
+                        "searchTerm", Map.of("type", "string", "description", "Optional symbol name or FQN search term."),
+                        "context", Map.of("type", "string"),
+                        "hops", Map.of("type", "integer"),
+                        "maxTokens", Map.of("type", "integer"),
+                        "includeStdlib", Map.of("type", "boolean")),
+                List.of()));
+        list.add(fn("graph_compose_query", "Execute a strict typed JSON-AST compositional multi-hop SKG query (1..4 hops, OUT/IN/BOTH, pointer-indexed results).",
+                Map.of("context", Map.of("type", "string"),
+                        "matchNodes", Map.of("type", "array", "items", Map.of("type", "object")),
+                        "matchEdges", Map.of("type", "array", "items", Map.of("type", "object")),
+                        "filters", Map.of("type", "array", "items", Map.of("type", "object")),
+                        "returnFields", Map.of("type", "array", "items", Map.of("type", "string")),
+                        "limit", Map.of("type", "integer")),
+                List.of("matchNodes")));
+        list.add(fn("pre_edit_config_gate", "Check whether a proposed repair or configuration task resolves purely via existing config properties, profiles, or env vars (CONFIG_ONLY_RESOLUTION).",
+                Map.of("taskPrompt", Map.of("type", "string", "description", "Task or issue description to evaluate against captured configuration."),
+                        "citedPaths", Map.of("type", "array", "items", Map.of("type", "string")),
+                        "targetEntityId", Map.of("type", "string")),
+                List.of("taskPrompt")));
+        list.add(fn("tacit_memory_query", "Query quarantined graph-grounded tacit memory (ADVISORY_TACIT, <=4 SKG hops, Noisy-OR). Advisory only; never overrides canonical facts.",
+                Map.of("targetEntityId", Map.of("type", "string", "description", "Primary SKG entity identity for task-init retrieval."),
+                        "entityIds", Map.of("type", "array", "items", Map.of("type", "string"), "description", "Entity IDs for interaction-triggered retrieval."),
+                        "maxHops", Map.of("type", "integer"),
+                        "threshold", Map.of("type", "number")),
+                List.of()));
         if (includeSource) {
             list.add(fn("search_captured_source", "Bounded regex or substring grep across all captured text files returning file:line snippets.",
                     Map.of("query", Map.of("type", "string"), "regex", Map.of("type", "boolean"),
                             "pathFilter", Map.of("type", "string"), "language", Map.of("type", "string"),
                             "maxMatches", Map.of("type", "integer")),
+                    List.of("query")));
+            list.add(fn("search_captured_fts", "Pre-redacted SQLite FTS5 BM25 code search with camelCase/snake_case/property splitting and overlapping chunk snippets.",
+                    Map.of("query", Map.of("type", "string"),
+                            "languages", Map.of("type", "array", "items", Map.of("type", "string")),
+                            "pathFilter", Map.of("type", "string"),
+                            "includeAdvisory", Map.of("type", "boolean"),
+                            "limit", Map.of("type", "integer"),
+                            "offset", Map.of("type", "integer")),
                     List.of("query")));
             list.add(fn("read_captured_source", "Read up to 250 line-numbered captured source lines from any verified snapshot file across Java and polyglot languages.",
                     Map.of("path", Map.of("type", "string"), "startLine", Map.of("type", "integer"), "endLine", Map.of("type", "integer")),
@@ -2329,6 +2470,239 @@ public final class ArchitectureAgent {
         createdIds.add(eid);
         safeView.put("evidenceId", eid);
         return Collections.unmodifiableMap(safeView);
+    }
+
+    private static Map<String, Object> executeSymbolEgoGraph(
+            Map<String, Object> args,
+            ArchitectureChat.Input input,
+            ArchitectureChat.Pin pin,
+            ArchitectureQueryService queries,
+            List<ArchitectureChat.Evidence> evidence,
+            List<String> createdIds) {
+        String symbolId = stringArg(args, "symbolId", "");
+        String searchTerm = stringArg(args, "searchTerm", "");
+        if (symbolId.isBlank() && searchTerm.isBlank()) {
+            return Map.of("error", "symbolId or searchTerm is required");
+        }
+        String ctx = stringArg(args, "context", pin.context());
+        int requestedHops = intArg(args, "hops", SymbolEgoGraphExtractor.DEFAULT_HOPS);
+        int effectiveHops = input.includeSource() ? Math.max(1, requestedHops) : Math.max(2, requestedHops);
+        int maxTokens = intArg(args, "maxTokens", SymbolEgoGraphExtractor.DEFAULT_MAX_TOKENS);
+        boolean includeStdlib = Boolean.TRUE.equals(args.get("includeStdlib"));
+
+        var req = new SymbolEgoGraphExtractor.Request(
+                ctx.isBlank() ? Optional.empty() : Optional.of(ctx),
+                symbolId.isBlank() ? Optional.empty() : Optional.of(symbolId),
+                searchTerm.isBlank() ? Optional.empty() : Optional.of(searchTerm),
+                effectiveHops,
+                maxTokens,
+                includeStdlib);
+        var result = queries.symbolEgoGraph(req);
+        var safeView = new LinkedHashMap<String, Object>(neutralizeMapForLlm(result.toMap()));
+        String label = "Symbol ego-graph: " + LlmTransport.neutralizeInjectionSentinels(
+                symbolId.isBlank() ? searchTerm : symbolId);
+        String eid = ArchitectureChat.addEvidence(evidence, ArchitectureChat.Kind.STRUCTURE,
+                label, result.graphIdentity().value(), Collections.unmodifiableMap(new LinkedHashMap<>(safeView)));
+        createdIds.add(eid);
+        safeView.put("evidenceId", eid);
+        return Collections.unmodifiableMap(safeView);
+    }
+
+    private static Map<String, Object> executeGraphComposeQuery(
+            Map<String, Object> args,
+            ArchitectureChat.Pin pin,
+            ArchitectureQueryService queries,
+            List<ArchitectureChat.Evidence> evidence,
+            List<String> createdIds) {
+        GraphComposeQuery parsed;
+        try {
+            var copy = new LinkedHashMap<String, Object>(args);
+            if (!copy.containsKey("context") && pin.context() != null && !pin.context().isBlank()
+                    && !pin.context().equals(pin.snapshot())) {
+                copy.put("context", pin.context());
+            }
+            parsed = GraphComposeQuery.fromMap(copy);
+        } catch (GraphComposeQuery.ValidationException invalid) {
+            return neutralizeMapForLlm(invalid.toErrorView());
+        }
+        var result = queries.composeQuery(parsed);
+        var safeView = new LinkedHashMap<String, Object>(neutralizeMapForLlm(result.toView()));
+        String eid = ArchitectureChat.addEvidence(evidence, ArchitectureChat.Kind.STRUCTURE,
+                "Compositional SKG query (" + result.totalMatched() + " matched)",
+                result.graphDigest().value(),
+                Collections.unmodifiableMap(new LinkedHashMap<>(safeView)));
+        createdIds.add(eid);
+        safeView.put("evidenceId", eid);
+        return Collections.unmodifiableMap(safeView);
+    }
+
+    private static Map<String, Object> executePreEditConfigGate(
+            Map<String, Object> args,
+            ArchitectureChat.Pin pin,
+            ArchitectureQueryService queries,
+            Optional<CapturedSearchIndex> searchIndex,
+            List<ArchitectureChat.Evidence> evidence,
+            List<String> createdIds,
+            Supplier<StopReason> stop) {
+        String taskPrompt = stringArg(args, "taskPrompt", "");
+        if (taskPrompt.isBlank()) {
+            return Map.of("error", "taskPrompt is required");
+        }
+        var citedPaths = stringListArg(args, "citedPaths");
+        String targetEntityId = stringArg(args, "targetEntityId", "");
+        var gateResult = PreEditConfigGate.evaluate(
+                queries.graph(), pin.context(), taskPrompt, citedPaths, targetEntityId,
+                searchIndex.orElse(null), stop);
+        var safeView = new LinkedHashMap<String, Object>(neutralizeMapForLlm(gateResult.toView()));
+        String eid = ArchitectureChat.addEvidence(evidence, ArchitectureChat.Kind.STRUCTURE,
+                "Pre-Edit Config Gate (" + gateResult.decision().name() + ")",
+                pin.context(),
+                Collections.unmodifiableMap(new LinkedHashMap<>(safeView)));
+        createdIds.add(eid);
+        safeView.put("evidenceId", eid);
+        return Collections.unmodifiableMap(safeView);
+    }
+
+    private static Map<String, Object> executeTacitMemoryQuery(
+            Map<String, Object> args,
+            ArchitectureChat.Pin pin,
+            ArchitectureQueryService queries,
+            Optional<TacitMemoryStore> tacitMemoryStore,
+            List<ArchitectureChat.Evidence> evidence,
+            List<String> createdIds) {
+        var out = new LinkedHashMap<String, Object>();
+        out.put("schema", TacitMemoryStore.SCHEMA);
+        out.put("trustTier", TacitMemoryStore.TRUST_TIER);
+        out.put("quarantined", true);
+        out.put("header", TacitMemoryStore.HEADER_BANNER);
+        if (tacitMemoryStore == null || tacitMemoryStore.isEmpty()) {
+            out.put("available", false);
+            out.put("units", List.of());
+            String eid = ArchitectureChat.addEvidence(evidence, ArchitectureChat.Kind.STRUCTURE,
+                    "Quarantined tacit memory (unavailable)", pin.snapshot(), Collections.unmodifiableMap(new LinkedHashMap<>(out)));
+            createdIds.add(eid);
+            out.put("evidenceId", eid);
+            return Collections.unmodifiableMap(out);
+        }
+        TacitMemoryStore store = tacitMemoryStore.orElseThrow();
+        String targetEntityId = stringArg(args, "targetEntityId", "");
+        var entityIds = stringListArg(args, "entityIds");
+        int maxHops = Math.max(0, Math.min(TacitMemoryStore.MAX_PROPAGATION_HOPS,
+                intArg(args, "maxHops", TacitMemoryStore.MAX_PROPAGATION_HOPS)));
+        double threshold = args.get("threshold") instanceof Number n
+                ? n.doubleValue()
+                : TacitMemoryStore.INJECTION_THRESHOLD;
+
+        if (!targetEntityId.isBlank()) {
+            var taskRes = store.retrieveTaskInit(queries.graph(), targetEntityId, maxHops, threshold);
+            out.put("available", true);
+            out.putAll(neutralizeMapForLlm(taskRes.toView()));
+        } else {
+            var interRes = store.retrieveInteractionTriggered(queries.graph(), entityIds, maxHops, threshold);
+            out.put("available", true);
+            out.putAll(neutralizeMapForLlm(interRes.toView()));
+        }
+        String eid = ArchitectureChat.addEvidence(evidence, ArchitectureChat.Kind.STRUCTURE,
+                "Quarantined tacit memory (ADVISORY_TACIT)", pin.snapshot(),
+                Collections.unmodifiableMap(new LinkedHashMap<>(out)));
+        createdIds.add(eid);
+        out.put("evidenceId", eid);
+        return Collections.unmodifiableMap(out);
+    }
+
+    private static Map<String, Object> executeSearchCapturedFts(
+            Map<String, Object> args,
+            ArchitectureChat.Input input,
+            ArchitectureChat.Pin pin,
+            ArchitectureQueryService queries,
+            Optional<CapturedSearchIndex> searchIndex,
+            List<ArchitectureChat.Evidence> evidence,
+            List<String> createdIds,
+            Map<String, ArchitectureChatModel.SourceUse> toolSources,
+            Supplier<StopReason> stop) {
+        if (!input.includeSource()) {
+            return Map.of("withheld", true,
+                    "reason", "Source disclosure is disabled by the user for this turn. Rely on structural metadata.");
+        }
+        String query = stringArg(args, "query", "");
+        if (query.isBlank()) {
+            return Map.of("error", "query is required");
+        }
+        var languages = stringListArg(args, "languages");
+        String pathFilter = stringArg(args, "pathFilter", "");
+        boolean includeAdvisory = Boolean.TRUE.equals(args.get("includeAdvisory"));
+        int limit = Math.max(1, Math.min(50, intArg(args, "limit", 20)));
+        int offset = Math.max(0, intArg(args, "offset", 0));
+
+        Optional<CapturedSearchIndex.CodeSearchResult> ftsOpt = (searchIndex != null && searchIndex.isPresent())
+                ? searchIndex.orElseThrow().codeSearch(
+                        queries.graph(), query, languages, pathFilter, includeAdvisory, limit, offset, stop)
+                : Optional.empty();
+        if (ftsOpt.isPresent()) {
+            var res = ftsOpt.orElseThrow();
+            var hitViews = res.items().stream().map(CapturedSearchIndex.CodeSearchHit::toView).toList();
+            var llmHits = res.items().stream().map(h -> {
+                var row = new LinkedHashMap<String, Object>();
+                row.put("path", LlmTransport.neutralizeInjectionSentinels(h.path()));
+                row.put("startLine", h.startLine());
+                row.put("endLine", h.endLine());
+                row.put("score", h.score());
+                row.put("language", h.language());
+                row.put("trustTier", h.trustTier().name());
+                row.put("isAdvisory", h.isAdvisory());
+                row.put("snippet", LlmTransport.wrapPreRedactedUntrustedSource(h.path(), h.contentSha256(), h.snippet()));
+                return Collections.unmodifiableMap(row);
+            }).toList();
+            var fileIndex = CapturedFileIndex.forGraph(queries.graph());
+            for (var h : res.items()) {
+                fileIndex.findExact(h.path()).flatMap(CapturedFileIndex.Entry::digest).ifPresent(dig -> {
+                    var su = new ArchitectureChatModel.SourceUse(h.path(), dig, false);
+                    toolSources.putIfAbsent(su.path() + "|" + dig.value(), su);
+                });
+            }
+            var evPayload = new LinkedHashMap<String, Object>();
+            evPayload.put("engine", res.engine());
+            evPayload.put("totalHits", res.totalHits());
+            evPayload.put("truncated", res.truncated());
+            evPayload.put("omittedFiles", res.omittedFiles());
+            evPayload.put("items", hitViews);
+            String eid = ArchitectureChat.addEvidence(evidence, ArchitectureChat.Kind.SOURCE,
+                    "FTS5 BM25 search: " + LlmTransport.neutralizeInjectionSentinels(query),
+                    pin.snapshot(), Collections.unmodifiableMap(evPayload));
+            createdIds.add(eid);
+            var toolOut = new LinkedHashMap<String, Object>();
+            toolOut.put("evidenceId", eid);
+            toolOut.put("engine", res.engine());
+            toolOut.put("totalHits", res.totalHits());
+            toolOut.put("truncated", res.truncated());
+            toolOut.put("omittedFiles", res.omittedFiles());
+            toolOut.put("items", llmHits);
+            return Collections.unmodifiableMap(toolOut);
+        }
+
+        // Streaming fallback when FTS5 index is absent/read-only-unindexed
+        var fallbackRes = CapturedFileIndex.forGraph(queries.graph()).search(
+                queries.graph(), query, false, pathFilter,
+                languages.isEmpty() ? "" : languages.getFirst(), limit, stop, null);
+        for (var su : fallbackRes.readSources()) {
+            toolSources.putIfAbsent(su.path() + "|" + su.digest().value(), su);
+        }
+        var items = fallbackRes.matches().stream().map(m -> {
+            String sha = m.digest().map(ContentDigest::value).orElse("");
+            var row = new LinkedHashMap<String, Object>();
+            row.put("path", LlmTransport.neutralizeInjectionSentinels(m.path()));
+            row.put("startLine", m.line());
+            row.put("endLine", m.line());
+            row.put("language", m.language());
+            row.put("snippet", LlmTransport.wrapPreRedactedUntrustedSource(m.path(), sha, m.text()));
+            return Collections.unmodifiableMap(row);
+        }).toList();
+        String eid = ArchitectureChat.addEvidence(evidence, ArchitectureChat.Kind.SOURCE,
+                "Captured search (" + fallbackRes.engine() + "): " + LlmTransport.neutralizeInjectionSentinels(query),
+                pin.snapshot(), Map.of("engine", fallbackRes.engine(), "totalHits", items.size(), "items", items));
+        createdIds.add(eid);
+        return Map.of("evidenceId", eid, "engine", fallbackRes.engine(),
+                "totalHits", items.size(), "truncated", fallbackRes.truncated(), "items", items);
     }
 
     @SuppressWarnings("unchecked")
@@ -2836,6 +3210,12 @@ public final class ArchitectureAgent {
                 var finalContext = new ArchitectureChat.Context(seededContext.pin(), List.copyOf(evidence), List.copyOf(limitations), sources);
                 completion = model.completeMessages(finalContext, messages, offeredFiles, initLimits,
                         false, true, List.copyOf(toolSources.values()), stop, null);
+                completion = verifyAndSelfRepairCitations(model, graph, finalContext, offeredFiles,
+                        initLimits, false, toolSources, completion, stop);
+            } else {
+                var finalContext = new ArchitectureChat.Context(seededContext.pin(), List.copyOf(evidence), List.copyOf(limitations), sources);
+                completion = verifyAndSelfRepairCitations(model, graph, finalContext, offeredFiles,
+                        initLimits, false, toolSources, completion, stop);
             }
 
             var verification = ArchitectureChatModel.verifyCitationsForChat(graph, evidence, completion.answer());

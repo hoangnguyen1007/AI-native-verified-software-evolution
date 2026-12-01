@@ -16,7 +16,30 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Read-only local HTTP server, owned and closed by its embedding application. */
 public final class ArchitectureHttpServer implements AutoCloseable {
     public static final String DEFAULT_BIND_HOST = "127.0.0.1";
+    public static final int DEFAULT_HTTP_BACKLOG = 128;
     public static final int DEFAULT_MAX_SSE_CLIENTS = 64;
+
+    public static int httpBacklogFromEnvironment() {
+        return httpBacklogFromEnvironment(System::getenv, System::getProperty);
+    }
+
+    public static int httpBacklogFromEnvironment(
+            java.util.function.Function<String, String> env,
+            java.util.function.Function<String, String> props) {
+        String raw = props.apply("evo.http.backlog");
+        if (raw == null || raw.isBlank()) {
+            raw = env.apply("EVO_HTTP_BACKLOG");
+        }
+        if (raw == null || raw.isBlank()) {
+            return DEFAULT_HTTP_BACKLOG;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.strip());
+            return Math.max(16, Math.min(1024, parsed));
+        } catch (NumberFormatException ignored) {
+            return DEFAULT_HTTP_BACKLOG;
+        }
+    }
     public static final int DEFAULT_MAX_CHAT_SSE_CLIENTS = 32;
     private static final long DEFAULT_SSE_HEARTBEAT_MILLIS = 15_000L;
     private static final long SSE_MAX_DURATION_MILLIS = TimeUnit.HOURS.toMillis(2);
@@ -126,7 +149,7 @@ public final class ArchitectureHttpServer implements AutoCloseable {
         this.bindHost = resolvedHost;
         this.trustProxyHeaders = trustProxyHeaders;
         this.sseHeartbeatMillis = sseHeartbeatMillis;
-        server=HttpServer.create(new InetSocketAddress(InetAddress.getByName(this.bindHost),port),16);
+        server=HttpServer.create(new InetSocketAddress(InetAddress.getByName(this.bindHost),port),httpBacklogFromEnvironment());
         int workers=api.limits().concurrentRequests();
         int graphWorkers=workers >= 4 ? workers - 2 : workers;
         slots=new Semaphore(workers);
@@ -236,6 +259,13 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                 String suppliedCsrf = exchange.getRequestHeaders().getFirst(com.evolution.backend.auth.AuthHttpApi.CSRF_HEADER);
                 if (!com.evolution.backend.auth.AuthHttpApi.isCsrfValid(activeReq.user().csrfToken(), suppliedCsrf)) {
                     sendJsonResponse(exchange, api.error(403, "CSRF_TOKEN_INVALID"));
+                    return;
+                }
+            }
+            if (authApi != null && isRateLimitedAuthRoute(method, rawPath)) {
+                var ipDecision = authApi.rateLimiter().checkIp(resolveClientIp(exchange));
+                if (!ipDecision.allowed()) {
+                    sendJsonResponse(exchange, rateLimitedResponse(ipDecision));
                     return;
                 }
             }
@@ -1038,6 +1068,49 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                 writeEvent("error", CanonicalJson.write(Map.of("code", code, "message", message)));
             }
         });
+    }
+
+    private static boolean isRateLimitedAuthRoute(String method, String rawPath) {
+        return "POST".equals(method)
+                && ("/api/v1/auth/login".equals(rawPath)
+                        || "/api/v1/auth/register".equals(rawPath)
+                        || "/api/v1/auth/profile".equals(rawPath));
+    }
+
+    private String resolveClientIp(HttpExchange exchange) {
+        if (trustProxyHeaders) {
+            String cfIp = exchange.getRequestHeaders().getFirst("CF-Connecting-IP");
+            if (cfIp != null && !cfIp.isBlank()) {
+                return cfIp.strip();
+            }
+            String xff = exchange.getRequestHeaders().getFirst("X-Forwarded-For");
+            if (xff != null && !xff.isBlank()) {
+                int comma = xff.indexOf(',');
+                String first = (comma >= 0 ? xff.substring(0, comma) : xff).strip();
+                if (!first.isEmpty()) {
+                    return first;
+                }
+            }
+        }
+        var remote = exchange.getRemoteAddress();
+        if (remote != null && remote.getAddress() != null) {
+            return remote.getAddress().getHostAddress();
+        }
+        return "unknown";
+    }
+
+    private ArchitectureQueryApi.Response rateLimitedResponse(
+            com.evolution.backend.auth.AuthRateLimiter.Decision decision) {
+        var errObj = new LinkedHashMap<String, Object>();
+        errObj.put("code", "RATE_LIMITED");
+        errObj.put("message", "Too many authentication requests from this IP. Please retry later.");
+        errObj.put("retryAfterSeconds", decision.retryAfterSeconds());
+        byte[] body = BoundedJson.encode(Map.of(
+                "apiVersion", ArchitectureQueryApi.VERSION,
+                "queryVersion", com.evolution.analysis.query.ArchitectureQuery.VERSION,
+                "error", errObj), api.limits().responseBytes());
+        return new ArchitectureQueryApi.Response(429, body,
+                Map.of("Retry-After", List.of(Long.toString(Math.max(1L, decision.retryAfterSeconds())))));
     }
 
     private void sendJsonResponse(HttpExchange exchange, ArchitectureQueryApi.Response response) throws IOException {

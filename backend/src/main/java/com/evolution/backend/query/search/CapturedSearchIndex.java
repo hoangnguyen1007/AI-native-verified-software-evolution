@@ -47,16 +47,30 @@ import java.util.function.Supplier;
  */
 public final class CapturedSearchIndex implements AutoCloseable {
     public static final String SCHEMA_VERSION = "1";
-    public static final String TOKENIZER_VERSION = "camel-snake-unicode61:v1";
+    public static final String TOKENIZER_VERSION = "camel-snake-unicode61:v2";
     public static final String ENGINE_SQLITE_FTS5 = "SQLITE_FTS5_BM25";
     public static final String ENGINE_STREAMING_FALLBACK = "STREAMING_FALLBACK";
     public static final long MAX_INDEXABLE_FILE_BYTES = 2L * 1024 * 1024;
     public static final int MAX_MATCH_ROWS = 1000;
     public static final int MAX_RANK_FILES_CAP = 5_000;
     static final int CHUNK_LINES = 80;
+    static final int CHUNK_OVERLAP_LINES = 16;
+    static final int CHUNK_STRIDE_LINES = CHUNK_LINES - CHUNK_OVERLAP_LINES;
     private static final int MAX_SNIPPET_CHARS = 600;
     private static final int MAX_QUERY_TERMS = 16;
     private static final int CHUNK_BATCH_SIZE = 256;
+    private static final Set<String> SEARCH_STOP_WORDS = Set.of(
+            "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does",
+            "for", "from", "had", "has", "have", "how", "if", "in", "into", "is", "it",
+            "its", "not", "of", "on", "or", "should", "that", "the", "their", "them",
+            "then", "there", "these", "this", "to", "was", "were", "what", "when",
+            "where", "which", "who", "why", "will", "with", "would",
+            "abstract", "boolean", "break", "case", "catch", "char", "class", "const",
+            "continue", "default", "double", "else", "enum", "extends", "false", "final",
+            "finally", "float", "implements", "import", "instanceof", "int", "interface",
+            "long", "native", "new", "null", "package", "private", "protected", "public",
+            "return", "short", "static", "super", "switch", "synchronized", "throw",
+            "throws", "transient", "true", "try", "var", "void", "volatile", "while");
     private static final Set<String> ADVISORY_LANGUAGES = Set.of("markdown", "sql", "terraform");
     private static final GraphJson.Limits SMALL_EVIDENCE = new GraphJson.Limits(131_072, 32, 8_192);
 
@@ -811,8 +825,8 @@ public final class CapturedSearchIndex implements AutoCloseable {
                 : expandSplitTokens(LlmTransport.redactForPath(path, rawSymbols, false).text());
 
         int chunks = 0;
-        // Slice strictly from redactedDoc.lines(), preserving exact 1-based start_line..end_line
-        for (int startIdx = 0; startIdx < lineCount; startIdx += CHUNK_LINES) {
+        // Slice strictly from redactedDoc.lines() with 16-line overlap across 80-line chunks, preserving 1-based lines
+        for (int startIdx = 0; startIdx < lineCount; startIdx += CHUNK_STRIDE_LINES) {
             int endIdx = Math.min(lineCount, startIdx + CHUNK_LINES);
             var chunkText = new StringBuilder();
             for (int li = startIdx; li < endIdx; li++) {
@@ -836,6 +850,9 @@ public final class CapturedSearchIndex implements AutoCloseable {
                 pendingChunkBatch[0] = 0;
             }
             chunks++;
+            if (endIdx >= lineCount) {
+                break;
+            }
         }
         return new int[]{chunks, docRedactedCount};
     }
@@ -1013,6 +1030,7 @@ public final class CapturedSearchIndex implements AutoCloseable {
                            bm25(code_chunks_fts, 2.5, 2.0, 1.0) AS rank_score
                     """ + baseFrom + where + " ORDER BY rank_score ASC, c.path ASC, c.start_line ASC LIMIT " + (MAX_MATCH_ROWS + 1);
             var matched = new ArrayList<CodeSearchHit>();
+            var seenSpans = new HashSet<String>();
             int scannedRows = 0;
             boolean hitCeiling = false;
             try (PreparedStatement ps = connection.prepareStatement(sql)) {
@@ -1026,7 +1044,10 @@ public final class CapturedSearchIndex implements AutoCloseable {
                         }
                         String p = rs.getString(1);
                         if (!pathGlob.matcher(p).matches()) continue;
-                        matched.add(rowToHit(rs, queryTerms));
+                        var hit = rowToHit(rs, queryTerms);
+                        if (seenSpans.add(hit.path() + ":" + hit.startLine() + "-" + hit.endLine())) {
+                            matched.add(hit);
+                        }
                     }
                 }
             }
@@ -1060,13 +1081,17 @@ public final class CapturedSearchIndex implements AutoCloseable {
                        bm25(code_chunks_fts, 2.5, 2.0, 1.0) AS rank_score
                 """ + baseFrom + where + " ORDER BY rank_score ASC, c.path ASC, c.start_line ASC LIMIT ? OFFSET ?";
         var items = new ArrayList<CodeSearchHit>();
+        var seenSpans = new HashSet<String>();
         try (PreparedStatement ps = connection.prepareStatement(selectSql)) {
             int idx = bindCommonParams(ps, ftsMatchExpr, stats.graphDigest(), normLangs, hasPathFilter ? pathSubLower : null);
             ps.setInt(idx++, effectiveLimit);
             ps.setInt(idx, offset);
             try (ResultSet rs = ps.executeQuery()) {
                 while (rs.next()) {
-                    items.add(rowToHit(rs, queryTerms));
+                    var hit = rowToHit(rs, queryTerms);
+                    if (seenSpans.add(hit.path() + ":" + hit.startLine() + "-" + hit.endLine())) {
+                        items.add(hit);
+                    }
                 }
             }
         }
@@ -1198,26 +1223,58 @@ public final class CapturedSearchIndex implements AutoCloseable {
                 continue;
             }
             int start = i;
-            while (i < len && (Character.isLetterOrDigit(redactedText.charAt(i)) || redactedText.charAt(i) == '_')) {
-                i++;
-            }
-            String word = redactedText.substring(start, i);
-            if (!out.isEmpty()) out.append(' ');
-            out.append(word.toLowerCase(Locale.ROOT));
-
-            // Split on underscores and camelCase/digit boundaries
-            boolean hasUnderscore = word.indexOf('_') >= 0;
-            String[] segments = hasUnderscore ? word.split("_+") : new String[]{word};
-            for (String seg : segments) {
-                if (seg.isEmpty()) continue;
-                String segLow = seg.toLowerCase(Locale.ROOT);
-                if (hasUnderscore && !segLow.equals(word.toLowerCase(Locale.ROOT))) {
-                    out.append(' ').append(segLow);
+            boolean hasSep = false;
+            int sepCount = 0;
+            while (i < len) {
+                char cur = redactedText.charAt(i);
+                if (Character.isLetterOrDigit(cur) || cur == '_') {
+                    i++;
+                } else if ((cur == '.' || cur == '-') && i + 1 < len && Character.isLetterOrDigit(redactedText.charAt(i + 1))) {
+                    hasSep = true;
+                    sepCount++;
+                    i++;
+                } else {
+                    break;
                 }
-                appendCamelSplit(seg, segLow, out);
+            }
+            String rawSpan = redactedText.substring(start, i);
+            if (hasSep && sepCount >= 1 && sepCount <= 8) {
+                String compact = compactCompoundAlnum(rawSpan);
+                if (compact.length() >= 4 && compact.length() <= 80) {
+                    if (!out.isEmpty()) out.append(' ');
+                    out.append(compact);
+                }
+            }
+            for (String word : rawSpan.split("[.-]+")) {
+                if (word.isEmpty()) continue;
+                if (!out.isEmpty()) out.append(' ');
+                out.append(word.toLowerCase(Locale.ROOT));
+
+                // Split on underscores and camelCase/digit boundaries
+                boolean hasUnderscore = word.indexOf('_') >= 0;
+                String[] segments = hasUnderscore ? word.split("_+") : new String[]{word};
+                for (String seg : segments) {
+                    if (seg.isEmpty()) continue;
+                    String segLow = seg.toLowerCase(Locale.ROOT);
+                    if (hasUnderscore && !segLow.equals(word.toLowerCase(Locale.ROOT))) {
+                        out.append(' ').append(segLow);
+                    }
+                    appendCamelSplit(seg, segLow, out);
+                }
             }
         }
         return out.toString();
+    }
+
+    private static String compactCompoundAlnum(String raw) {
+        var sb = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char ch = raw.charAt(i);
+            if (Character.isLetterOrDigit(ch)) {
+                sb.append(Character.toLowerCase(ch));
+            }
+        }
+        return sb.toString();
     }
 
     private static void appendCamelSplit(String seg, String segLow, StringBuilder out) {
@@ -1252,37 +1309,71 @@ public final class CapturedSearchIndex implements AutoCloseable {
     }
 
     /**
-     * Extracts strictly safe alphanumeric terms (plus camelCase/snake_case splits) from arbitrary
-     * user queries so FTS5 syntax metacharacters ({@code " * - : OR NOT NEAR ( ) /}) can NEVER
-     * trigger SQLite FTS5 syntax errors.
+     * Extracts strictly safe alphanumeric terms (preserving compound CamelCase/dotted-property tokens
+     * alongside split sub-tokens, filtering stop-words BEFORE the 16-term cap) so FTS5 syntax
+     * metacharacters can NEVER trigger SQLite FTS5 syntax errors.
      */
     public static List<String> extractSafeTerms(String rawQuery) {
         if (rawQuery == null || rawQuery.isBlank()) return List.of();
-        var terms = new LinkedHashSet<String>();
+        var filtered = new LinkedHashSet<String>();
+        var fallback = new LinkedHashSet<String>();
         int len = rawQuery.length();
         int i = 0;
-        while (i < len && terms.size() < MAX_QUERY_TERMS) {
+        while (i < len && filtered.size() < MAX_QUERY_TERMS) {
             char c = rawQuery.charAt(i);
-            if (!Character.isLetterOrDigit(c)) {
+            if (!Character.isLetterOrDigit(c) && c != '_') {
                 i++;
                 continue;
             }
             int start = i;
-            while (i < len && Character.isLetterOrDigit(rawQuery.charAt(i))) {
-                i++;
-            }
-            String token = rawQuery.substring(start, i);
-            List<String> subparts = splitCamelOnly(token);
-            if (subparts.size() > 1) {
-                for (String sp : subparts) {
-                    if (terms.size() >= MAX_QUERY_TERMS) break;
-                    terms.add(sp);
+            boolean hasSep = false;
+            int sepCount = 0;
+            while (i < len) {
+                char cur = rawQuery.charAt(i);
+                if (Character.isLetterOrDigit(cur) || cur == '_') {
+                    i++;
+                } else if ((cur == '.' || cur == '-') && i + 1 < len && Character.isLetterOrDigit(rawQuery.charAt(i + 1))) {
+                    hasSep = true;
+                    sepCount++;
+                    i++;
+                } else {
+                    break;
                 }
-            } else {
-                terms.add(token.toLowerCase(Locale.ROOT));
+            }
+            String rawSpan = rawQuery.substring(start, i);
+            if (hasSep && sepCount >= 1 && sepCount <= 8) {
+                String compact = compactCompoundAlnum(rawSpan);
+                if (compact.length() >= 4 && compact.length() <= 80) {
+                    if (fallback.size() < MAX_QUERY_TERMS) fallback.add(compact);
+                    if (!SEARCH_STOP_WORDS.contains(compact)) {
+                        filtered.add(compact);
+                    }
+                }
+            }
+            for (String token : rawSpan.split("[._-]+")) {
+                if (token.isEmpty()) continue;
+                String lowToken = token.toLowerCase(Locale.ROOT);
+                List<String> subparts = splitCamelOnly(token);
+                if (subparts.size() > 1) {
+                    if (fallback.size() < MAX_QUERY_TERMS) fallback.add(lowToken);
+                    if (filtered.size() < MAX_QUERY_TERMS && !SEARCH_STOP_WORDS.contains(lowToken)) {
+                        filtered.add(lowToken);
+                    }
+                    for (String sp : subparts) {
+                        if (fallback.size() < MAX_QUERY_TERMS) fallback.add(sp);
+                        if (filtered.size() < MAX_QUERY_TERMS && !SEARCH_STOP_WORDS.contains(sp)) {
+                            filtered.add(sp);
+                        }
+                    }
+                } else {
+                    if (fallback.size() < MAX_QUERY_TERMS) fallback.add(lowToken);
+                    if (filtered.size() < MAX_QUERY_TERMS && !SEARCH_STOP_WORDS.contains(lowToken)) {
+                        filtered.add(lowToken);
+                    }
+                }
             }
         }
-        return List.copyOf(terms);
+        return List.copyOf(filtered.isEmpty() ? fallback : filtered);
     }
 
     private static List<String> splitCamelOnly(String part) {

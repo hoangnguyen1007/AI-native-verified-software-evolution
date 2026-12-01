@@ -360,15 +360,21 @@ public final class UserAccountStore implements AutoCloseable {
     public Account register(String rawEmail, Optional<String> rawUsernameOpt,
             Optional<String> rawDisplayName, char[] password) {
         Objects.requireNonNull(password, "password");
-        rwLock.writeLock().lock();
+        String hashB64;
+        String saltB64;
+        String email;
+        Optional<String> explicitUsername;
+        Optional<String> explicitDisplayName;
+        String userId;
+        long now;
         try {
-            String email = validateEmail(rawEmail);
-            Optional<String> explicitUsername = rawUsernameOpt == null
+            email = validateEmail(rawEmail);
+            explicitUsername = rawUsernameOpt == null
                     ? Optional.empty()
                     : rawUsernameOpt.map(String::strip)
                             .filter(s -> !s.isEmpty())
                             .map(UserAccountStore::validateUsername);
-            Optional<String> explicitDisplayName = rawDisplayName == null
+            explicitDisplayName = rawDisplayName == null
                     ? Optional.empty()
                     : rawDisplayName.map(String::strip)
                             .filter(s -> !s.isEmpty())
@@ -378,71 +384,74 @@ public final class UserAccountStore implements AutoCloseable {
             byte[] salt = new byte[SALT_BYTES];
             random.nextBytes(salt);
             byte[] hash = derivePbkdf2(password, salt, PBKDF2_ITERATIONS);
-            String saltB64 = Base64.getEncoder().encodeToString(salt);
-            String hashB64 = Base64.getEncoder().encodeToString(hash);
+            saltB64 = Base64.getEncoder().encodeToString(salt);
+            hashB64 = Base64.getEncoder().encodeToString(hash);
             Arrays.fill(hash, (byte) 0);
+            Arrays.fill(salt, (byte) 0);
 
-            long now = System.currentTimeMillis();
-            String userId = "usr_" + randomHex(16);
+            now = System.currentTimeMillis();
+            userId = "usr_" + randomHex(16);
+        } finally {
+            Arrays.fill(password, '\0');
+        }
 
-            boolean startedTx = false;
-            try {
-                execute("BEGIN IMMEDIATE");
-                startedTx = true;
-                if (existsEmail(email.toLowerCase(Locale.ROOT))) {
+        rwLock.writeLock().lock();
+        boolean startedTx = false;
+        try {
+            execute("BEGIN IMMEDIATE");
+            startedTx = true;
+            if (existsEmail(email.toLowerCase(Locale.ROOT))) {
+                execute("ROLLBACK");
+                startedTx = false;
+                throw new AccountException(409, "ACCOUNT_ALREADY_EXISTS",
+                        "An account with that email or username already exists.");
+            }
+            String username;
+            if (explicitUsername.isPresent()) {
+                username = explicitUsername.orElseThrow();
+                if (existsUsername(username.toLowerCase(Locale.ROOT))) {
                     execute("ROLLBACK");
                     startedTx = false;
                     throw new AccountException(409, "ACCOUNT_ALREADY_EXISTS",
                             "An account with that email or username already exists.");
                 }
-                String username;
-                if (explicitUsername.isPresent()) {
-                    username = explicitUsername.orElseThrow();
-                    if (existsUsername(username.toLowerCase(Locale.ROOT))) {
-                        execute("ROLLBACK");
-                        startedTx = false;
-                        throw new AccountException(409, "ACCOUNT_ALREADY_EXISTS",
-                                "An account with that email or username already exists.");
-                    }
-                } else {
-                    username = allocateSequentialUsername(deriveUsernameBaseFromEmail(email));
-                }
-                String displayName = explicitDisplayName.orElse(username);
-                String role = countTotalUsers() == 0 ? ROLE_ADMIN : ROLE_MEMBER;
-                try (PreparedStatement ps = connection.prepareStatement(
-                        "INSERT INTO user_accounts (user_id, username, username_lower, email, email_lower, "
-                                + "display_name, password_hash, password_salt, password_iterations, role, "
-                                + "github_user_id, github_login, github_avatar_url, disabled, created_at_ms, updated_at_ms) "
-                                + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', '', 0, ?, ?)")) {
-                    ps.setString(1, userId);
-                    ps.setString(2, username);
-                    ps.setString(3, username.toLowerCase(Locale.ROOT));
-                    ps.setString(4, email);
-                    ps.setString(5, email.toLowerCase(Locale.ROOT));
-                    ps.setString(6, displayName);
-                    ps.setString(7, hashB64);
-                    ps.setString(8, saltB64);
-                    ps.setInt(9, PBKDF2_ITERATIONS);
-                    ps.setString(10, role);
-                    ps.setLong(11, now);
-                    ps.setLong(12, now);
-                    ps.executeUpdate();
-                }
-                execute("COMMIT");
-                startedTx = false;
-                return new Account(userId, username, displayName, email, role, false, "", "", "", false, true, now, now);
-            } catch (SQLException err) {
-                if (startedTx) {
-                    rollbackQuietly();
-                }
-                if (err.getMessage() != null && err.getMessage().toLowerCase(Locale.ROOT).contains("unique")) {
-                    throw new AccountException(409, "ACCOUNT_ALREADY_EXISTS",
-                            "An account with that email or username already exists.");
-                }
-                throw new IllegalStateException("Failed to register account", err);
+            } else {
+                username = allocateSequentialUsername(deriveUsernameBaseFromEmail(email));
             }
+            String displayName = explicitDisplayName.orElse(username);
+            String role = countTotalUsers() == 0 ? ROLE_ADMIN : ROLE_MEMBER;
+            try (PreparedStatement ps = connection.prepareStatement(
+                    "INSERT INTO user_accounts (user_id, username, username_lower, email, email_lower, "
+                            + "display_name, password_hash, password_salt, password_iterations, role, "
+                            + "github_user_id, github_login, github_avatar_url, disabled, created_at_ms, updated_at_ms) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, '', '', 0, ?, ?)")) {
+                ps.setString(1, userId);
+                ps.setString(2, username);
+                ps.setString(3, username.toLowerCase(Locale.ROOT));
+                ps.setString(4, email);
+                ps.setString(5, email.toLowerCase(Locale.ROOT));
+                ps.setString(6, displayName);
+                ps.setString(7, hashB64);
+                ps.setString(8, saltB64);
+                ps.setInt(9, PBKDF2_ITERATIONS);
+                ps.setString(10, role);
+                ps.setLong(11, now);
+                ps.setLong(12, now);
+                ps.executeUpdate();
+            }
+            execute("COMMIT");
+            startedTx = false;
+            return new Account(userId, username, displayName, email, role, false, "", "", "", false, true, now, now);
+        } catch (SQLException err) {
+            if (startedTx) {
+                rollbackQuietly();
+            }
+            if (err.getMessage() != null && err.getMessage().toLowerCase(Locale.ROOT).contains("unique")) {
+                throw new AccountException(409, "ACCOUNT_ALREADY_EXISTS",
+                        "An account with that email or username already exists.");
+            }
+            throw new IllegalStateException("Failed to register account", err);
         } finally {
-            Arrays.fill(password, '\0');
             rwLock.writeLock().unlock();
         }
     }
@@ -453,10 +462,10 @@ public final class UserAccountStore implements AutoCloseable {
      */
     public Account authenticate(String rawIdentifier, char[] password) {
         Objects.requireNonNull(password, "password");
-        rwLock.readLock().lock();
         try {
             if (rawIdentifier == null || rawIdentifier.isBlank() || password.length == 0 || password.length > 128) {
-                derivePbkdf2(password.length == 0 ? new char[]{'x'} : password, dummySalt, PBKDF2_ITERATIONS);
+                byte[] dummy = derivePbkdf2(password.length == 0 ? new char[]{'x'} : password, dummySalt, PBKDF2_ITERATIONS);
+                Arrays.fill(dummy, (byte) 0);
                 throw new AccountException(401, "INVALID_CREDENTIALS", "Invalid email/username or password.");
             }
             String lookup = rawIdentifier.strip().toLowerCase(Locale.ROOT);
@@ -464,6 +473,7 @@ public final class UserAccountStore implements AutoCloseable {
             String hashB64 = "";
             String saltB64 = "";
             int iterations = PBKDF2_ITERATIONS;
+            rwLock.readLock().lock();
             try (PreparedStatement ps = readConnection().prepareStatement(
                     "SELECT user_id, username, display_name, email, role, github_user_id, github_login, "
                             + "github_avatar_url, disabled, password_hash, password_salt, password_iterations, "
@@ -481,6 +491,8 @@ public final class UserAccountStore implements AutoCloseable {
                 }
             } catch (SQLException err) {
                 throw new IllegalStateException("Authentication lookup failed", err);
+            } finally {
+                rwLock.readLock().unlock();
             }
 
             if (account == null || hashB64 == null || hashB64.isBlank() || saltB64 == null || saltB64.isBlank()) {
@@ -494,6 +506,7 @@ public final class UserAccountStore implements AutoCloseable {
             byte[] expectedHash = Base64.getDecoder().decode(hashB64);
             byte[] candidateHash = derivePbkdf2(password, salt, Math.max(10_000, iterations));
             boolean matches = MessageDigest.isEqual(expectedHash, candidateHash);
+            Arrays.fill(salt, (byte) 0);
             Arrays.fill(expectedHash, (byte) 0);
             Arrays.fill(candidateHash, (byte) 0);
 
@@ -506,7 +519,6 @@ public final class UserAccountStore implements AutoCloseable {
             return account;
         } finally {
             Arrays.fill(password, '\0');
-            rwLock.readLock().unlock();
         }
     }
 
@@ -516,10 +528,32 @@ public final class UserAccountStore implements AutoCloseable {
             Optional<String> rawDisplayName,
             Optional<char[]> currentPassword,
             Optional<char[]> newPassword) {
-        rwLock.writeLock().lock();
         try {
-            Account existing = findById(userId)
-                    .orElseThrow(() -> new AccountException(404, "ACCOUNT_NOT_FOUND", "User account not found."));
+            Account existing;
+            String oldHashB64 = "";
+            String oldSaltB64 = "";
+            int oldIterations = PBKDF2_ITERATIONS;
+            rwLock.readLock().lock();
+            try (PreparedStatement ps = readConnection().prepareStatement(
+                    "SELECT user_id, username, display_name, email, role, github_user_id, github_login, "
+                            + "github_avatar_url, disabled, password_hash, password_salt, password_iterations, "
+                            + "created_at_ms, updated_at_ms FROM user_accounts WHERE user_id = ? LIMIT 1")) {
+                ps.setString(1, userId);
+                try (ResultSet rs = ps.executeQuery()) {
+                    if (!rs.next()) {
+                        throw new AccountException(404, "ACCOUNT_NOT_FOUND", "User account not found.");
+                    }
+                    existing = readAccount(rs);
+                    oldHashB64 = rs.getString("password_hash");
+                    oldSaltB64 = rs.getString("password_salt");
+                    oldIterations = rs.getInt("password_iterations");
+                }
+            } catch (SQLException err) {
+                throw new IllegalStateException("Failed to load user profile", err);
+            } finally {
+                rwLock.readLock().unlock();
+            }
+
             String nextDisplayName = rawDisplayName.isPresent()
                     ? validateDisplayName(rawDisplayName.orElseThrow())
                     : existing.displayName();
@@ -534,7 +568,7 @@ public final class UserAccountStore implements AutoCloseable {
                         throw new AccountException(400, "CURRENT_PASSWORD_REQUIRED",
                                 "Current password is required to change your password.");
                     }
-                    verifyStoredPassword(userId, currentPassword.orElseThrow());
+                    verifyHashMatch(currentPassword.orElseThrow(), oldHashB64, oldSaltB64, oldIterations);
                 }
                 byte[] salt = new byte[SALT_BYTES];
                 random.nextBytes(salt);
@@ -542,33 +576,52 @@ public final class UserAccountStore implements AutoCloseable {
                 nextSalt = Base64.getEncoder().encodeToString(salt);
                 nextHash = Base64.getEncoder().encodeToString(hash);
                 Arrays.fill(hash, (byte) 0);
+                Arrays.fill(salt, (byte) 0);
             }
 
-            long now = System.currentTimeMillis();
-            if (nextHash != null) {
-                try (PreparedStatement ps = connection.prepareStatement(
-                        "UPDATE user_accounts SET display_name = ?, password_hash = ?, password_salt = ?, "
-                                + "password_iterations = ?, updated_at_ms = ? WHERE user_id = ?")) {
-                    ps.setString(1, nextDisplayName);
-                    ps.setString(2, nextHash);
-                    ps.setString(3, nextSalt);
-                    ps.setInt(4, PBKDF2_ITERATIONS);
-                    ps.setLong(5, now);
-                    ps.setString(6, existing.userId());
-                    ps.executeUpdate();
+            rwLock.writeLock().lock();
+            try {
+                Account latest = findById(userId)
+                        .orElseThrow(() -> new AccountException(404, "ACCOUNT_NOT_FOUND", "User account not found."));
+                if (nextHash != null && latest.hasPassword()) {
+                    String currentStoredHash = readStoredPasswordHash(userId);
+                    if (!Objects.equals(oldHashB64, currentStoredHash)) {
+                        if (currentPassword == null || currentPassword.isEmpty()
+                                || currentPassword.orElseThrow().length == 0) {
+                            throw new AccountException(400, "CURRENT_PASSWORD_REQUIRED",
+                                    "Current password is required to change your password.");
+                        }
+                        verifyStoredPassword(userId, currentPassword.orElseThrow());
+                    }
                 }
-            } else {
-                try (PreparedStatement ps = connection.prepareStatement(
-                        "UPDATE user_accounts SET display_name = ?, updated_at_ms = ? WHERE user_id = ?")) {
-                    ps.setString(1, nextDisplayName);
-                    ps.setLong(2, now);
-                    ps.setString(3, existing.userId());
-                    ps.executeUpdate();
+                long now = System.currentTimeMillis();
+                if (nextHash != null) {
+                    try (PreparedStatement ps = connection.prepareStatement(
+                            "UPDATE user_accounts SET display_name = ?, password_hash = ?, password_salt = ?, "
+                                    + "password_iterations = ?, updated_at_ms = ? WHERE user_id = ?")) {
+                        ps.setString(1, nextDisplayName);
+                        ps.setString(2, nextHash);
+                        ps.setString(3, nextSalt);
+                        ps.setInt(4, PBKDF2_ITERATIONS);
+                        ps.setLong(5, now);
+                        ps.setString(6, latest.userId());
+                        ps.executeUpdate();
+                    }
+                } else {
+                    try (PreparedStatement ps = connection.prepareStatement(
+                            "UPDATE user_accounts SET display_name = ?, updated_at_ms = ? WHERE user_id = ?")) {
+                        ps.setString(1, nextDisplayName);
+                        ps.setLong(2, now);
+                        ps.setString(3, latest.userId());
+                        ps.executeUpdate();
+                    }
                 }
+                return findById(latest.userId()).orElseThrow();
+            } catch (SQLException err) {
+                throw new IllegalStateException("Failed to update user profile", err);
+            } finally {
+                rwLock.writeLock().unlock();
             }
-            return findById(existing.userId()).orElseThrow();
-        } catch (SQLException err) {
-            throw new IllegalStateException("Failed to update user profile", err);
         } finally {
             if (currentPassword != null && currentPassword.isPresent()) {
                 Arrays.fill(currentPassword.orElseThrow(), '\0');
@@ -576,7 +629,6 @@ public final class UserAccountStore implements AutoCloseable {
             if (newPassword != null && newPassword.isPresent()) {
                 Arrays.fill(newPassword.orElseThrow(), '\0');
             }
-            rwLock.writeLock().unlock();
         }
     }
 
@@ -803,6 +855,32 @@ public final class UserAccountStore implements AutoCloseable {
         }
     }
 
+    private static void verifyHashMatch(char[] candidate, String hashB64, String saltB64, int iterations) {
+        if (hashB64 == null || hashB64.isBlank() || saltB64 == null || saltB64.isBlank()) {
+            throw new AccountException(401, "INVALID_CREDENTIALS", "Current password is incorrect.");
+        }
+        byte[] salt = Base64.getDecoder().decode(saltB64);
+        byte[] expected = Base64.getDecoder().decode(hashB64);
+        byte[] actual = derivePbkdf2(candidate, salt, Math.max(10_000, iterations));
+        boolean ok = MessageDigest.isEqual(expected, actual);
+        Arrays.fill(salt, (byte) 0);
+        Arrays.fill(expected, (byte) 0);
+        Arrays.fill(actual, (byte) 0);
+        if (!ok) {
+            throw new AccountException(401, "INVALID_CREDENTIALS", "Current password is incorrect.");
+        }
+    }
+
+    private String readStoredPasswordHash(String userId) throws SQLException {
+        try (PreparedStatement ps = connection.prepareStatement(
+                "SELECT password_hash FROM user_accounts WHERE user_id = ? LIMIT 1")) {
+            ps.setString(1, userId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? rs.getString("password_hash") : null;
+            }
+        }
+    }
+
     private void verifyStoredPassword(String userId, char[] candidate) throws SQLException {
         String hashB64 = "";
         String saltB64 = "";
@@ -818,17 +896,7 @@ public final class UserAccountStore implements AutoCloseable {
                 }
             }
         }
-        if (hashB64 == null || hashB64.isBlank() || saltB64 == null || saltB64.isBlank()) {
-            throw new AccountException(401, "INVALID_CREDENTIALS", "Current password is incorrect.");
-        }
-        byte[] expected = Base64.getDecoder().decode(hashB64);
-        byte[] actual = derivePbkdf2(candidate, Base64.getDecoder().decode(saltB64), Math.max(10_000, iterations));
-        boolean ok = MessageDigest.isEqual(expected, actual);
-        Arrays.fill(expected, (byte) 0);
-        Arrays.fill(actual, (byte) 0);
-        if (!ok) {
-            throw new AccountException(401, "INVALID_CREDENTIALS", "Current password is incorrect.");
-        }
+        verifyHashMatch(candidate, hashB64, saltB64, iterations);
     }
 
     private Optional<Account> findByGitHubUserId(String ghId) throws SQLException {

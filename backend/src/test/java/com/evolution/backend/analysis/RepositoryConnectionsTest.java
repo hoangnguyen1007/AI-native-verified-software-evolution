@@ -15,7 +15,7 @@ class RepositoryConnectionsTest {
         var repo=com.evolution.analysis.contract.identity.RepositoryIdentity.fromCanonicalCoordinate("https://example.test/captured.git");
         var blocker=new AnalysisJobs.Registration(new AnalysisJobs.Setup("held",repo,21,false,Optional.empty(),Optional.empty()),control->{held.countDown();release.await(30,java.util.concurrent.TimeUnit.SECONDS);return new AnalysisJobs.Outcome(AnalysisJobs.Completion.EMPTY,Optional.empty(),List.of(),List.of(),Optional.empty(),Optional.empty());});
         var graphs=new InMemoryGraphStore();
-        try(var jobs=new AnalysisJobs(List.of(blocker),graphs,new PublishedReports(),AnalysisJobs.Limits.defaults())){
+        try(var jobs=new AnalysisJobs(List.of(blocker),graphs,new PublishedReports(),new AnalysisJobs.Limits(1,4,64,0,1_000))){
             jobs.submit("held","block");assertTrue(held.await(5,java.util.concurrent.TimeUnit.SECONDS));
             var connections=new RepositoryConnections(jobs,Path.of(System.getProperty("java.home")),21,root,root,Optional.empty(),root.resolve("missing-git").toString());
             var selection=connections.connect("https://example.test/captured.git",Optional.empty());var job=jobs.submit(selection.setup(),"remote").job();

@@ -957,6 +957,259 @@ public final class ArchitectureQueryService {
                 GraphComposeQuery.LAZY_READ_TOOL);
     }
 
+    private record ComposeIndexKey(ContentDigest graphIdentity, String scopeContext) {}
+
+    private record IndexedBucket(List<ComposeNodeMeta> nodes, Set<String> idSet) {
+        static final IndexedBucket EMPTY = new IndexedBucket(List.of(), Set.of());
+
+        static IndexedBucket of(List<ComposeNodeMeta> nodes) {
+            if (nodes.isEmpty()) {
+                return EMPTY;
+            }
+            var ids = new HashSet<String>(Math.max(4, (int) (nodes.size() / 0.75f) + 1));
+            for (var n : nodes) {
+                ids.add(n.id());
+            }
+            return new IndexedBucket(List.copyOf(nodes), Collections.unmodifiableSet(ids));
+        }
+    }
+
+    private record ComposeGraphIndex(
+            Map<String, ComposeNodeMeta> nodeMetaById,
+            IndexedBucket allBucket,
+            Map<String, IndexedBucket> byKindUpper,
+            Map<String, IndexedBucket> byExactFqnLower,
+            Map<String, IndexedBucket> byExactSimpleNameLower,
+            Map<String, IndexedBucket> bySourcePathLower,
+            Map<TrustTier, IndexedBucket> byTrustTier,
+            Map<String, List<ComposeAdj>> outgoingAdj,
+            Map<String, List<ComposeAdj>> incomingAdj,
+            Map<String, List<ComposeAdj>> bothAdj
+    ) {}
+
+    private static final int COMPOSE_INDEX_CACHE_CAPACITY = 8;
+    private static final Map<ComposeIndexKey, ComposeGraphIndex> COMPOSE_INDEX_CACHE =
+            Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<ComposeIndexKey, ComposeGraphIndex> eldest) {
+                    return size() > COMPOSE_INDEX_CACHE_CAPACITY;
+                }
+            });
+
+    private ComposeGraphIndex getOrBuildComposeIndex(
+            KnowledgeGraph targetGraph,
+            Optional<String> scopeContext,
+            ComposeExecutionGuard execGuard) {
+        var key = new ComposeIndexKey(targetGraph.identity(), scopeContext.orElse(""));
+        ComposeGraphIndex cached = COMPOSE_INDEX_CACHE.get(key);
+        if (cached != null) {
+            return cached;
+        }
+        ComposeGraphIndex built = buildComposeIndex(targetGraph, scopeContext, execGuard);
+        if (built != null && execGuard.stopReason() == StopReason.NONE) {
+            COMPOSE_INDEX_CACHE.put(key, built);
+        }
+        return built;
+    }
+
+    private ComposeGraphIndex buildComposeIndex(
+            KnowledgeGraph targetGraph,
+            Optional<String> scopeContext,
+            ComposeExecutionGuard execGuard) {
+        var docs = new HashMap<String, ComposeDocMeta>();
+        int ops = 0;
+        for (var node : targetGraph.nodes()) {
+            if ((++ops & 0x3FF) == 0 && !execGuard.checkExternal()) {
+                return null;
+            }
+            if ("SOURCE_DOCUMENT".equals(node.kind())) {
+                extractComposeDocMeta(targetGraph, node).ifPresent(dm -> docs.putIfAbsent(node.identity(), dm));
+            }
+        }
+
+        List<KnowledgeGraph.Node> scopedNodes = scopeContext.isPresent()
+                ? targetGraph.nodes(scopeContext.orElseThrow())
+                : targetGraph.nodes();
+        List<KnowledgeGraph.Edge> scopedEdges = scopeContext.isPresent()
+                ? targetGraph.edges(scopeContext.orElseThrow())
+                : targetGraph.edges();
+
+        var degreeByNode = new HashMap<String, Integer>();
+        var outgoing = new HashMap<String, List<ComposeAdj>>();
+        var incoming = new HashMap<String, List<ComposeAdj>>();
+        var both = new HashMap<String, List<ComposeAdj>>();
+        for (var edge : scopedEdges) {
+            if ((++ops & 0x3FF) == 0 && !execGuard.checkExternal()) {
+                return null;
+            }
+            if (edge.target().identities().isEmpty()) {
+                continue;
+            }
+            for (String tgt : edge.target().identities()) {
+                degreeByNode.merge(edge.source(), 1, Integer::sum);
+                degreeByNode.merge(tgt, 1, Integer::sum);
+                var fwd = new ComposeAdj(tgt, edge.kind(), edge.identity());
+                var rev = new ComposeAdj(edge.source(), edge.kind(), edge.identity());
+                outgoing.computeIfAbsent(edge.source(), k -> new ArrayList<>()).add(fwd);
+                incoming.computeIfAbsent(tgt, k -> new ArrayList<>()).add(rev);
+                both.computeIfAbsent(edge.source(), k -> new ArrayList<>()).add(fwd);
+                both.computeIfAbsent(tgt, k -> new ArrayList<>()).add(rev);
+            }
+        }
+        Comparator<ComposeAdj> adjOrder = Comparator.comparing(ComposeAdj::neighborId)
+                .thenComparing(ComposeAdj::edgeKind)
+                .thenComparing(ComposeAdj::edgeId);
+        outgoing.values().forEach(list -> list.sort(adjOrder));
+        incoming.values().forEach(list -> list.sort(adjOrder));
+        both.values().forEach(list -> list.sort(adjOrder));
+
+        var nodeMetaById = new TreeMap<String, ComposeNodeMeta>();
+        for (var node : scopedNodes) {
+            if ((++ops & 0x3FF) == 0 && !execGuard.checkExternal()) {
+                return null;
+            }
+            int deg = degreeByNode.getOrDefault(node.identity(), 0);
+            var meta = extractComposeNodeMeta(targetGraph, node, docs, deg);
+            var existing = nodeMetaById.get(node.identity());
+            if (existing == null || (existing.sourcePath().isEmpty() && meta.sourcePath().isPresent())) {
+                nodeMetaById.put(node.identity(), meta);
+            }
+        }
+
+        var allNodesList = new ArrayList<ComposeNodeMeta>(nodeMetaById.values());
+        var kindGroups = new HashMap<String, List<ComposeNodeMeta>>();
+        var fqnGroups = new HashMap<String, List<ComposeNodeMeta>>();
+        var simpleGroups = new HashMap<String, List<ComposeNodeMeta>>();
+        var pathGroups = new HashMap<String, List<ComposeNodeMeta>>();
+        var tierGroups = new EnumMap<TrustTier, List<ComposeNodeMeta>>(TrustTier.class);
+
+        for (var meta : allNodesList) {
+            kindGroups.computeIfAbsent(meta.kind().toUpperCase(Locale.ROOT), k -> new ArrayList<>()).add(meta);
+            if (!meta.fqn().isEmpty()) {
+                fqnGroups.computeIfAbsent(meta.fqn().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(meta);
+            }
+            if (!meta.simpleName().isEmpty()) {
+                simpleGroups.computeIfAbsent(meta.simpleName().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(meta);
+            }
+            meta.sourcePath().ifPresent(p ->
+                    pathGroups.computeIfAbsent(p.toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(meta));
+            tierGroups.computeIfAbsent(meta.trustTier(), k -> new ArrayList<>()).add(meta);
+        }
+
+        return new ComposeGraphIndex(
+                Collections.unmodifiableMap(nodeMetaById),
+                IndexedBucket.of(allNodesList),
+                freezeBuckets(kindGroups),
+                freezeBuckets(fqnGroups),
+                freezeBuckets(simpleGroups),
+                freezeBuckets(pathGroups),
+                freezeTierBuckets(tierGroups),
+                freezeAdj(outgoing),
+                freezeAdj(incoming),
+                freezeAdj(both));
+    }
+
+    private static Map<String, IndexedBucket> freezeBuckets(Map<String, List<ComposeNodeMeta>> raw) {
+        var out = new HashMap<String, IndexedBucket>(Math.max(4, (int) (raw.size() / 0.75f) + 1));
+        for (var e : raw.entrySet()) {
+            out.put(e.getKey(), IndexedBucket.of(e.getValue()));
+        }
+        return Collections.unmodifiableMap(out);
+    }
+
+    private static Map<TrustTier, IndexedBucket> freezeTierBuckets(Map<TrustTier, List<ComposeNodeMeta>> raw) {
+        var out = new EnumMap<TrustTier, IndexedBucket>(TrustTier.class);
+        for (var e : raw.entrySet()) {
+            out.put(e.getKey(), IndexedBucket.of(e.getValue()));
+        }
+        return Collections.unmodifiableMap(out);
+    }
+
+    private static Map<String, List<ComposeAdj>> freezeAdj(Map<String, List<ComposeAdj>> raw) {
+        var out = new HashMap<String, List<ComposeAdj>>(Math.max(4, (int) (raw.size() / 0.75f) + 1));
+        for (var e : raw.entrySet()) {
+            out.put(e.getKey(), List.copyOf(e.getValue()));
+        }
+        return Collections.unmodifiableMap(out);
+    }
+
+    private record CandidateSelection(IndexedBucket bucket, boolean exactMatchAlreadySatisfied) {}
+
+    private static CandidateSelection selectIndexedBucket(
+            ComposeGraphIndex idx,
+            GraphComposeQuery.NodePattern np,
+            List<GraphComposeQuery.FilterClause> aliasFilters) {
+        IndexedBucket best = idx.allBucket();
+        boolean exactKindCovered = np.kind().isEmpty();
+        boolean exactTierCovered = np.trustTier().isEmpty();
+        boolean noOtherPredicates = np.namePattern().isEmpty() && aliasFilters.isEmpty();
+
+        // Check exact EQ filters first for O(1) lookup
+        for (var fc : aliasFilters) {
+            if (fc.op() != GraphComposeQuery.FilterOp.EQ || fc.value().isEmpty()) {
+                continue;
+            }
+            String val = fc.value().orElseThrow();
+            IndexedBucket candidate = switch (fc.field()) {
+                case "id" -> {
+                    var single = idx.nodeMetaById().get(val);
+                    yield single == null ? IndexedBucket.EMPTY : IndexedBucket.of(List.of(single));
+                }
+                case "fqn" -> idx.byExactFqnLower().getOrDefault(val.toLowerCase(Locale.ROOT), IndexedBucket.EMPTY);
+                case "path", "sourcePath" ->
+                        idx.bySourcePathLower().getOrDefault(val.toLowerCase(Locale.ROOT), IndexedBucket.EMPTY);
+                case "kind" -> idx.byKindUpper().getOrDefault(val.toUpperCase(Locale.ROOT), IndexedBucket.EMPTY);
+                case "trustTier" -> {
+                    try {
+                        yield idx.byTrustTier().getOrDefault(
+                                TrustTier.valueOf(val.strip().toUpperCase(Locale.ROOT)), IndexedBucket.EMPTY);
+                    } catch (IllegalArgumentException ignored) {
+                        yield IndexedBucket.EMPTY;
+                    }
+                }
+                default -> null;
+            };
+            if (candidate != null && candidate.nodes().size() < best.nodes().size()) {
+                best = candidate;
+                if (best.nodes().isEmpty()) {
+                    return new CandidateSelection(IndexedBucket.EMPTY, true);
+                }
+            }
+        }
+
+        if (np.kind().isPresent()) {
+            IndexedBucket kindBucket = idx.byKindUpper()
+                    .getOrDefault(np.kind().orElseThrow().toUpperCase(Locale.ROOT), IndexedBucket.EMPTY);
+            if (kindBucket.nodes().size() <= best.nodes().size()) {
+                best = kindBucket;
+                if (noOtherPredicates && exactTierCovered) {
+                    return new CandidateSelection(best, true);
+                }
+            }
+        }
+        if (np.trustTier().isPresent()) {
+            IndexedBucket tierBucket = idx.byTrustTier().getOrDefault(np.trustTier().orElseThrow(), IndexedBucket.EMPTY);
+            if (tierBucket.nodes().size() < best.nodes().size()) {
+                best = tierBucket;
+                if (noOtherPredicates && exactKindCovered) {
+                    return new CandidateSelection(best, true);
+                }
+            }
+        }
+        if (np.namePattern().isPresent()) {
+            String pat = np.namePattern().orElseThrow();
+            if (pat.indexOf('*') < 0 && pat.indexOf('?') < 0) {
+                IndexedBucket fqnHit = idx.byExactFqnLower().get(pat.toLowerCase(Locale.ROOT));
+                if (fqnHit != null && fqnHit.nodes().size() < best.nodes().size()) {
+                    // Only narrow if we know it can't miss substring matches (exact FQN match only narrows safely
+                    // if simpleName doesn't match other nodes; so keep substring scan on `best` unless exact).
+                }
+            }
+        }
+        boolean fullyCovered = noOtherPredicates && exactKindCovered && exactTierCovered && best == idx.allBucket();
+        return new CandidateSelection(best, fullyCovered);
+    }
+
     private GraphComposeQuery.ComposeResult executeComposeQuery(
             KnowledgeGraph targetGraph,
             GraphComposeQuery query,
@@ -988,17 +1241,9 @@ public final class ArchitectureQueryService {
             }
         }
 
-        // 1. Collect validated document path & content SHA-256 index across all contexts
-        var docs = new HashMap<String, ComposeDocMeta>();
-        for (var node : targetGraph.nodes()) {
-            if (!execGuard.step()) {
-                break;
-            }
-            if ("SOURCE_DOCUMENT".equals(node.kind())) {
-                extractComposeDocMeta(targetGraph, node).ifPresent(dm -> docs.putIfAbsent(node.identity(), dm));
-            }
-        }
-        if (execGuard.stopReason() != StopReason.NONE) {
+        // 1-3. Acquire cached ComposeGraphIndex (O(1) on warm graph; never burns maxVisitedStates on full-graph scan)
+        ComposeGraphIndex index = getOrBuildComposeIndex(targetGraph, query.context(), execGuard);
+        if (index == null || execGuard.stopReason() != StopReason.NONE) {
             gaps.add(composeGap(targetGraph, query.context(), queryDigest, stopReasonGapCode(execGuard.stopReason())));
             return new GraphComposeQuery.ComposeResult(
                     GraphComposeQuery.SCHEMA_VERSION, targetGraph.identity(), query.context(),
@@ -1006,71 +1251,10 @@ public final class ArchitectureQueryService {
                     0, execGuard.visitedStates(), query.returnFields(), List.of(), gaps);
         }
 
-        // 2. Scope nodes & edges + compute incident degree and sorted adjacency lists
-        List<KnowledgeGraph.Node> scopedNodes = query.context().isPresent()
-                ? targetGraph.nodes(query.context().orElseThrow())
-                : targetGraph.nodes();
-        List<KnowledgeGraph.Edge> scopedEdges = query.context().isPresent()
-                ? targetGraph.edges(query.context().orElseThrow())
-                : targetGraph.edges();
-
-        var degreeByNode = new HashMap<String, Integer>();
-        var outgoingAdj = new HashMap<String, List<ComposeAdj>>();
-        var incomingAdj = new HashMap<String, List<ComposeAdj>>();
-        boolean needsEdges = !query.matchEdges().isEmpty();
-        for (var edge : scopedEdges) {
-            if (!execGuard.step()) {
-                break;
-            }
-            if (edge.target().identities().isEmpty()) {
-                continue;
-            }
-            for (String tgt : edge.target().identities()) {
-                degreeByNode.merge(edge.source(), 1, Integer::sum);
-                degreeByNode.merge(tgt, 1, Integer::sum);
-                if (needsEdges) {
-                    outgoingAdj.computeIfAbsent(edge.source(), k -> new ArrayList<>())
-                            .add(new ComposeAdj(tgt, edge.kind(), edge.identity()));
-                    incomingAdj.computeIfAbsent(tgt, k -> new ArrayList<>())
-                            .add(new ComposeAdj(edge.source(), edge.kind(), edge.identity()));
-                }
-            }
-        }
-        if (execGuard.stopReason() != StopReason.NONE) {
-            gaps.add(composeGap(targetGraph, query.context(), queryDigest, stopReasonGapCode(execGuard.stopReason())));
-            return new GraphComposeQuery.ComposeResult(
-                    GraphComposeQuery.SCHEMA_VERSION, targetGraph.identity(), query.context(),
-                    AssessmentStatus.PARTIAL, execGuard.stopReason(), true, query.limit(),
-                    0, execGuard.visitedStates(), query.returnFields(), List.of(), gaps);
-        }
-        if (needsEdges) {
-            Comparator<ComposeAdj> adjOrder = Comparator.comparing(ComposeAdj::neighborId)
-                    .thenComparing(ComposeAdj::edgeKind)
-                    .thenComparing(ComposeAdj::edgeId);
-            outgoingAdj.values().forEach(list -> list.sort(adjOrder));
-            incomingAdj.values().forEach(list -> list.sort(adjOrder));
-        }
-
-        // 3. Extract compact pointer-indexed metadata per node (deduplicated deterministically by node id)
-        var nodeMetaById = new TreeMap<String, ComposeNodeMeta>();
-        for (var node : scopedNodes) {
-            if (!execGuard.step()) {
-                break;
-            }
-            int deg = degreeByNode.getOrDefault(node.identity(), 0);
-            var meta = extractComposeNodeMeta(targetGraph, node, docs, deg);
-            var existing = nodeMetaById.get(node.identity());
-            if (existing == null || (existing.sourcePath().isEmpty() && meta.sourcePath().isPresent())) {
-                nodeMetaById.put(node.identity(), meta);
-            }
-        }
-        if (execGuard.stopReason() != StopReason.NONE) {
-            gaps.add(composeGap(targetGraph, query.context(), queryDigest, stopReasonGapCode(execGuard.stopReason())));
-            return new GraphComposeQuery.ComposeResult(
-                    GraphComposeQuery.SCHEMA_VERSION, targetGraph.identity(), query.context(),
-                    AssessmentStatus.PARTIAL, execGuard.stopReason(), true, query.limit(),
-                    0, execGuard.visitedStates(), query.returnFields(), List.of(), gaps);
-        }
+        var nodeMetaById = index.nodeMetaById();
+        var outgoingAdj = index.outgoingAdj();
+        var incomingAdj = index.incomingAdj();
+        var bothAdj = index.bothAdj();
 
         // 4. Pre-compile validated REGEX_BOUNDED filters & group filters by alias
         var filtersByAlias = new HashMap<String, List<GraphComposeQuery.FilterClause>>();
@@ -1083,20 +1267,33 @@ public final class ArchitectureQueryService {
             }
         }
 
-        // 5. Filter candidate nodes per alias in deterministic ID order
+        // 5. Filter candidate nodes per alias using indexed buckets (counting only real matched steps)
         var patternByAlias = new LinkedHashMap<String, GraphComposeQuery.NodePattern>();
         var candidatesByAlias = new LinkedHashMap<String, List<ComposeNodeMeta>>();
         var candidateIdSets = new LinkedHashMap<String, Set<String>>();
         for (var np : query.matchNodes()) {
             patternByAlias.put(np.alias(), np);
             var aliasFilters = filtersByAlias.getOrDefault(np.alias(), List.of());
-            var cands = new ArrayList<ComposeNodeMeta>();
-            var candIds = new HashSet<String>();
-            for (var meta : nodeMetaById.values()) {
+            CandidateSelection selection = selectIndexedBucket(index, np, aliasFilters);
+            if (selection.exactMatchAlreadySatisfied()) {
                 if (!execGuard.step()) {
                     break;
                 }
+                candidatesByAlias.put(np.alias(), selection.bucket().nodes());
+                candidateIdSets.put(np.alias(), selection.bucket().idSet());
+                continue;
+            }
+            var cands = new ArrayList<ComposeNodeMeta>();
+            var candIds = new HashSet<String>();
+            int scanned = 0;
+            for (var meta : selection.bucket().nodes()) {
+                if ((++scanned & 0xFFF) == 0 && !execGuard.checkExternal()) {
+                    break;
+                }
                 if (matchesNodePattern(np, meta) && matchesAllFilters(aliasFilters, compiledRegexes, meta)) {
+                    if (!execGuard.step()) {
+                        break;
+                    }
                     cands.add(meta);
                     candIds.add(meta.id());
                 }
@@ -1155,7 +1352,7 @@ public final class ArchitectureQueryService {
             var satisfiedEdges = new LinkedHashMap<Integer, GraphComposeQuery.MatchedEdge>();
             backtrackComposeJoin(
                     0, aliasOrder, query, patternByAlias, candidatesByAlias, candidateIdSets,
-                    nodeMetaById, outgoingAdj, incomingAdj, boundAssignment, satisfiedEdges,
+                    nodeMetaById, outgoingAdj, incomingAdj, bothAdj, boundAssignment, satisfiedEdges,
                     anchorAlias, seenBindingKeys, collected, poolCap, poolTruncated, execGuard);
         }
 
@@ -1198,6 +1395,29 @@ public final class ArchitectureQueryService {
                 gaps);
     }
 
+    private static Map<String, List<ComposeAdj>> selectEdgeAdjacency(
+            GraphComposeQuery.EdgeDirection direction,
+            boolean forwardFromSource,
+            Map<String, List<ComposeAdj>> outgoingAdj,
+            Map<String, List<ComposeAdj>> incomingAdj,
+            Map<String, List<ComposeAdj>> bothAdj) {
+        return switch (direction) {
+            case OUT -> forwardFromSource ? outgoingAdj : incomingAdj;
+            case IN -> forwardFromSource ? incomingAdj : outgoingAdj;
+            case BOTH -> bothAdj;
+        };
+    }
+
+    private static boolean shouldReversePathKinds(
+            GraphComposeQuery.EdgeDirection direction,
+            boolean forwardFromSource) {
+        return switch (direction) {
+            case OUT -> !forwardFromSource;
+            case IN -> forwardFromSource;
+            case BOTH -> false;
+        };
+    }
+
     private void backtrackComposeJoin(
             int depth,
             List<String> aliasOrder,
@@ -1208,6 +1428,7 @@ public final class ArchitectureQueryService {
             Map<String, ComposeNodeMeta> nodeMetaById,
             Map<String, List<ComposeAdj>> outgoingAdj,
             Map<String, List<ComposeAdj>> incomingAdj,
+            Map<String, List<ComposeAdj>> bothAdj,
             Map<String, ComposeNodeMeta> bound,
             Map<Integer, GraphComposeQuery.MatchedEdge> satisfiedEdges,
             String anchorAlias,
@@ -1228,8 +1449,10 @@ public final class ArchitectureQueryService {
                     var ep = query.matchEdges().get(i);
                     String fromId = bound.get(ep.from()).id();
                     String toId = bound.get(ep.to()).id();
+                    var adj = selectEdgeAdjacency(ep.direction(), true, outgoingAdj, incomingAdj, bothAdj);
+                    boolean revKinds = shouldReversePathKinds(ep.direction(), true);
                     var reached = boundedMultiHopSearch(fromId, ep.edgeKinds(), ep.minHops(), ep.maxHops(),
-                            outgoingAdj, Set.of(toId), false, execGuard);
+                            adj, Set.of(toId), revKinds, execGuard);
                     if (execGuard.stopReason() != StopReason.NONE) {
                         return;
                     }
@@ -1303,9 +1526,10 @@ public final class ArchitectureQueryService {
         if (drivingEdgeIdx >= 0) {
             var ep = query.matchEdges().get(drivingEdgeIdx);
             String startId = bound.get(drivingForward ? ep.from() : ep.to()).id();
-            var adj = drivingForward ? outgoingAdj : incomingAdj;
+            var adj = selectEdgeAdjacency(ep.direction(), drivingForward, outgoingAdj, incomingAdj, bothAdj);
+            boolean revKinds = shouldReversePathKinds(ep.direction(), drivingForward);
             drivingWitnesses = boundedMultiHopSearch(startId, ep.edgeKinds(), ep.minHops(), ep.maxHops(),
-                    adj, candidateIdSets.get(nextAlias), !drivingForward, execGuard);
+                    adj, candidateIdSets.get(nextAlias), revKinds, execGuard);
             if (execGuard.stopReason() != StopReason.NONE || drivingWitnesses.isEmpty()) {
                 return;
             }
@@ -1344,8 +1568,10 @@ public final class ArchitectureQueryService {
                 if (bound.containsKey(ep.from()) && bound.containsKey(ep.to())) {
                     String fromId = bound.get(ep.from()).id();
                     String toId = bound.get(ep.to()).id();
+                    var adj = selectEdgeAdjacency(ep.direction(), true, outgoingAdj, incomingAdj, bothAdj);
+                    boolean revKinds = shouldReversePathKinds(ep.direction(), true);
                     var reached = boundedMultiHopSearch(fromId, ep.edgeKinds(), ep.minHops(), ep.maxHops(),
-                            outgoingAdj, Set.of(toId), false, execGuard);
+                            adj, Set.of(toId), revKinds, execGuard);
                     if (execGuard.stopReason() != StopReason.NONE) {
                         edgesConsistent = false;
                         break;
@@ -1364,7 +1590,7 @@ public final class ArchitectureQueryService {
             if (edgesConsistent && execGuard.stopReason() == StopReason.NONE) {
                 backtrackComposeJoin(
                         depth + 1, aliasOrder, query, patternByAlias, candidatesByAlias, candidateIdSets,
-                        nodeMetaById, outgoingAdj, incomingAdj, bound, satisfiedEdges,
+                        nodeMetaById, outgoingAdj, incomingAdj, bothAdj, bound, satisfiedEdges,
                         anchorAlias, seenBindingKeys, collected, poolCap, poolTruncated, execGuard);
             }
             for (int idx : addedEdgeIndices) {

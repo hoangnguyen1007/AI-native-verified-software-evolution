@@ -47,6 +47,7 @@ public final class ArchitectureChatModel {
         UNOFFERED_EVIDENCE_ID,
         MISSING_CAPTURED_FILE,
         LINE_OUT_OF_BOUNDS,
+        SYMBOL_NOT_ON_CITED_LINE,
         MISSING_GRAPH_NODE,
         HALLUCINATED_PATH
     }
@@ -785,7 +786,7 @@ public final class ArchitectureChatModel {
             }
         }
         var fileIndex = graph == null ? null : CapturedFileIndex.forGraph(graph);
-        var lineCountCache = new HashMap<String, Integer>();
+        var linesCache = new HashMap<String, List<String>>();
         var digestCache = new HashMap<String, Optional<String>>();
         Set<String> graphNodeIds = null;
 
@@ -808,7 +809,7 @@ public final class ArchitectureChatModel {
             }
             if (anchor.path().isPresent() && fileIndex != null) {
                 String rawPath = anchor.path().orElseThrow();
-                var resolved = resolveCapturedFileMeta(graph, fileIndex, rawPath, lineCountCache, digestCache);
+                var resolved = resolveCapturedFileMeta(graph, fileIndex, rawPath, linesCache, digestCache);
                 if (!resolved.found()) {
                     addUnverified(unverified, seenUnverifiedKeys, new UnverifiedCitation(
                             "[" + eid + "] " + rawPath,
@@ -896,7 +897,7 @@ public final class ArchitectureChatModel {
                     continue;
                 }
                 String ref = rawPath + ":" + startLine + (endLine != startLine ? "-" + endLine : "");
-                var resolved = resolveCapturedFileMeta(graph, fileIndex, rawPath, lineCountCache, digestCache);
+                var resolved = resolveCapturedFileMeta(graph, fileIndex, rawPath, linesCache, digestCache);
                 if (!resolved.found()) {
                     addUnverified(unverified, seenUnverifiedKeys, new UnverifiedCitation(
                             ref,
@@ -911,6 +912,22 @@ public final class ArchitectureChatModel {
                             "Line span " + startLine + ".." + endLine + " is out of bounds for '" + resolved.path()
                                     + "' (totalLines=" + resolved.totalLines() + ")."));
                 } else {
+                    String expectedSym = extractClauseBoundSymbol(text, matchStart, pm.end(), resolved.path());
+                    if (expectedSym != null && !resolved.lines().isEmpty()
+                            && !symbolAppearsNearLines(resolved.lines(), expectedSym, startLine, endLine)) {
+                        int hintedLine = findFirstSymbolLine(resolved.lines(), expectedSym);
+                        String hintMsg = hintedLine > 0
+                                ? (" Nearest occurrence of '" + expectedSym + "' is at line " + hintedLine + ".")
+                                : "";
+                        addUnverified(unverified, seenUnverifiedKeys, new UnverifiedCitation(
+                                ref,
+                                "SYMBOL_NOT_ON_CITED_LINE",
+                                CitationStatus.SYMBOL_NOT_ON_CITED_LINE,
+                                "Referenced symbol '" + expectedSym + "' does not appear near "
+                                        + resolved.path() + ":" + startLine
+                                        + (endLine != startLine ? "-" + endLine : "") + "." + hintMsg));
+                        continue;
+                    }
                     addVerified(verified, seenVerifiedKeys, new VerifiedCitationSpan(
                             ref,
                             "PATH_LINE",
@@ -961,16 +978,104 @@ public final class ArchitectureChatModel {
         return verifyCitations(graph, anchors, answerText);
     }
 
-    private record CapturedFileMeta(boolean found, String path, int totalLines, Optional<String> sha256) {}
+    private static final Pattern BACKTICK_SYMBOL_RE = Pattern.compile("`([A-Za-z_][A-Za-z0-9_$.()]{1,80})`");
+
+    private static String extractClauseBoundSymbol(String text, int matchStart, int matchEnd, String citedPath) {
+        int clauseStart = Math.max(0, matchStart - 120);
+        for (int i = matchStart - 1; i >= clauseStart; i--) {
+            char c = text.charAt(i);
+            if (c == '\n' || c == ';' || (c == '.' && i + 1 < text.length() && Character.isWhitespace(text.charAt(i + 1)))) {
+                clauseStart = i + 1;
+                break;
+            }
+        }
+        String before = text.substring(clauseStart, matchStart);
+        var mBefore = BACKTICK_SYMBOL_RE.matcher(before);
+        String lastSym = null;
+        while (mBefore.find()) {
+            String cand = normalizeBoundSymbol(mBefore.group(1), citedPath);
+            if (cand != null) lastSym = cand;
+        }
+        if (lastSym != null) return lastSym;
+
+        int clauseEnd = Math.min(text.length(), matchEnd + 48);
+        for (int i = matchEnd; i < clauseEnd; i++) {
+            char c = text.charAt(i);
+            if (c == '\n' || c == ';' || c == '.') {
+                clauseEnd = i;
+                break;
+            }
+        }
+        String after = text.substring(matchEnd, clauseEnd);
+        var mAfter = BACKTICK_SYMBOL_RE.matcher(after);
+        if (mAfter.find()) {
+            return normalizeBoundSymbol(mAfter.group(1), citedPath);
+        }
+        return null;
+    }
+
+    private static String normalizeBoundSymbol(String raw, String citedPath) {
+        if (raw == null || raw.isBlank() || raw.contains("/")) return null;
+        String stripped = raw.strip();
+        if (stripped.endsWith("()")) stripped = stripped.substring(0, stripped.length() - 2);
+        int paren = stripped.indexOf('(');
+        if (paren > 0) stripped = stripped.substring(0, paren);
+        if (citedPath.endsWith("/" + stripped) || citedPath.equals(stripped)) return null;
+        if (stripped.contains(".")) {
+            // Skip config keys like foo.bar.baz or file names like OrderService.java
+            String tail = stripped.substring(stripped.lastIndexOf('.') + 1);
+            if (tail.isEmpty() || Set.of("java", "kt", "py", "ts", "js", "go", "yml", "yaml", "properties", "xml", "env")
+                    .contains(tail.toLowerCase(Locale.ROOT))) {
+                return null;
+            }
+            return tail;
+        }
+        return stripped.length() >= 3 ? stripped : null;
+    }
+
+    private static boolean symbolAppearsNearLines(List<String> lines, String symbol, int startLine, int endLine) {
+        int from = Math.max(1, startLine - 2);
+        int to = Math.min(lines.size(), endLine + 2);
+        for (int ln = from; ln <= to; ln++) {
+            if (containsIdentifier(lines.get(ln - 1), symbol)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int findFirstSymbolLine(List<String> lines, String symbol) {
+        for (int i = 0; i < lines.size(); i++) {
+            if (containsIdentifier(lines.get(i), symbol)) {
+                return i + 1;
+            }
+        }
+        return -1;
+    }
+
+    private static boolean containsIdentifier(String line, String symbol) {
+        if (line == null || line.isEmpty() || symbol == null || symbol.isEmpty()) return false;
+        int idx = line.indexOf(symbol);
+        while (idx >= 0) {
+            boolean leftOk = idx == 0 || !Character.isJavaIdentifierPart(line.charAt(idx - 1));
+            int end = idx + symbol.length();
+            boolean rightOk = end == line.length() || !Character.isJavaIdentifierPart(line.charAt(end));
+            if (leftOk && rightOk) return true;
+            idx = line.indexOf(symbol, idx + 1);
+        }
+        return false;
+    }
+
+    private record CapturedFileMeta(boolean found, String path, int totalLines, List<String> lines, Optional<String> sha256) {}
 
     private static CapturedFileMeta resolveCapturedFileMeta(
             KnowledgeGraph graph,
             CapturedFileIndex fileIndex,
             String rawPath,
-            Map<String, Integer> lineCountCache,
+            Map<String, List<String>> linesCache,
             Map<String, Optional<String>> digestCache) {
         String norm = CapturedFileIndex.normalizePath(rawPath);
-        if (norm.isEmpty()) return new CapturedFileMeta(false, "", 0, Optional.empty());
+        if (norm.isEmpty()) return new CapturedFileMeta(false, "", 0, List.of(), Optional.empty());
         var entryOpt = fileIndex.findExact(norm);
         CapturedFileIndex.Entry matched = entryOpt.orElse(null);
         if (matched == null) {
@@ -986,19 +1091,22 @@ public final class ArchitectureChatModel {
             }
         }
         if (matched == null) {
-            return new CapturedFileMeta(false, norm, 0, Optional.empty());
+            return new CapturedFileMeta(false, norm, 0, List.of(), Optional.empty());
         }
         String resolvedPath = matched.path();
-        if (!lineCountCache.containsKey(resolvedPath)) {
+        if (!linesCache.containsKey(resolvedPath)) {
             var textOpt = fileIndex.readText(graph, matched);
-            int lines = textOpt.map(t -> t.isEmpty() ? 0 : t.split("\\R", -1).length).orElse(0);
-            lineCountCache.put(resolvedPath, lines);
+            List<String> lines = textOpt.map(t -> t.isEmpty() ? List.<String>of() : List.of(t.split("\\R", -1)))
+                    .orElse(List.of());
+            linesCache.put(resolvedPath, lines);
             digestCache.put(resolvedPath, matched.digest().map(ContentDigest::value));
         }
+        List<String> cachedLines = linesCache.getOrDefault(resolvedPath, List.of());
         return new CapturedFileMeta(
                 true,
                 resolvedPath,
-                lineCountCache.getOrDefault(resolvedPath, 0),
+                cachedLines.size(),
+                cachedLines,
                 digestCache.getOrDefault(resolvedPath, Optional.empty()));
     }
 

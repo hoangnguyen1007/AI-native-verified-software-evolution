@@ -364,11 +364,11 @@ public final class RepoMapBuilder {
             }
         }
 
-        // 1b. Build containment child -> parent index so methods/fields/beans inherit owning file paths
+        // 1b. Build containment child -> parent index across ALL contexts so cross-context members/beans inherit owning file paths
         var parentByChild = new HashMap<String, String>();
-        for (String ctx : targetContexts) {
+        for (var c : graph.contexts()) {
             if (stopped(stop)) break;
-            for (var edge : graph.edges(ctx)) {
+            for (var edge : graph.edges(c.identity())) {
                 if (!CONTAINMENT_EDGES.contains(edge.kind())) continue;
                 for (String targetId : edge.target().identities()) {
                     parentByChild.putIfAbsent(targetId, edge.source());
@@ -381,6 +381,7 @@ public final class RepoMapBuilder {
         var symbolProvById = new HashMap<String, SymbolProv>();
         var fileToSymbolIds = new HashMap<String, TreeSet<String>>();
         var pendingNodes = new ArrayList<PendingNode>();
+        var crossContextPending = new ArrayList<PendingNode>();
         var declsByFile = new TreeMap<String, LinkedHashMap<String, Declaration>>();
         var endpointsByFile = new TreeMap<String, TreeSet<String>>();
         var gapsByFile = new HashMap<String, Integer>();
@@ -388,13 +389,15 @@ public final class RepoMapBuilder {
         boolean hasCapturedFiles = !docIdToPath.isEmpty() || !fileIndex.entries().isEmpty();
         int totalNodes = 0;
 
-        for (String ctx : targetContexts) {
+        for (var c : graph.contexts()) {
             if (stopped(stop)) break;
+            String ctx = c.identity();
+            boolean inTarget = targetContexts.contains(ctx);
             boolean primaryForSymbols = wholeSnapshot || ctx.equals(chosenContext);
             for (var node : graph.nodes(ctx)) {
                 totalNodes++;
                 if ((totalNodes & 1023) == 0 && stopped(stop)) break;
-                if ("CAPABILITY_GAP".equals(node.kind()) || "PROVIDER_CONFLICT".equals(node.kind())) {
+                if (inTarget && ("CAPABILITY_GAP".equals(node.kind()) || "PROVIDER_CONFLICT".equals(node.kind()))) {
                     for (var ref : node.evidence()) {
                         var ev = graph.evidence(ref).orElse(null);
                         if (ev == null || !"evidence.gap".equals(ev.family())) continue;
@@ -413,7 +416,6 @@ public final class RepoMapBuilder {
                     }
                     continue;
                 }
-                if (!primaryForSymbols) continue;
                 String kind = node.kind();
                 if (!SYMBOL_NODE_KINDS.contains(kind)) {
                     continue;
@@ -425,6 +427,15 @@ public final class RepoMapBuilder {
                 String fileKey = (info.path != null && !info.path.isBlank() && !isOpaqueIdentity(info.path))
                         ? info.path
                         : null;
+                if (!primaryForSymbols) {
+                    // Still collect cross-context symbol provenance for bidirectional InterfaceConsumerExpand
+                    if (fileKey != null) {
+                        recordSymbolProvenance(node, info, fileKey, symbolProvById, fileToSymbolIds);
+                    } else {
+                        crossContextPending.add(new PendingNode(node, info));
+                    }
+                    continue;
+                }
                 if (fileKey == null) {
                     pendingNodes.add(new PendingNode(node, info));
                     continue;
@@ -448,6 +459,12 @@ public final class RepoMapBuilder {
                 recordSymbolProvenance(pending.node(), pending.info(), resolved, symbolProvById, fileToSymbolIds);
             }
         }
+        for (var pending : crossContextPending) {
+            String resolved = resolveAncestorFile(pending.node().identity(), parentByChild, docIdToPath, nodeToFile);
+            if (resolved != null && !isOpaqueIdentity(resolved)) {
+                recordSymbolProvenance(pending.node(), pending.info(), resolved, symbolProvById, fileToSymbolIds);
+            }
+        }
 
         // Seed readable captured files (lifted cap: MAX_FILE_SEED_CAP = 5,000; full coverage preserved for I6)
         for (var entry : fileIndex.entries()) {
@@ -468,6 +485,7 @@ public final class RepoMapBuilder {
         for (int i = 0; i < n; i++) edgeDetails.add(new LinkedHashMap<>());
         var hierarchyByConcrete = new HashMap<String, List<HierarchyLink>>();
         var consumersByInterface = new HashMap<String, List<ConsumerLink>>();
+        var interfacesByConsumer = new HashMap<String, List<HierarchyLink>>();
         var dependsOnToCandidates = new HashMap<String, List<ConsumerLink>>();
         var knownInterfaces = new HashSet<String>();
         for (var sp : symbolProvById.values()) {
@@ -478,16 +496,17 @@ public final class RepoMapBuilder {
         int totalEdges = 0;
         var seenPairs = new HashSet<Long>();
 
-        for (String ctx : targetContexts) {
+        for (var c : graph.contexts()) {
             if (stopped(stop)) break;
-            if (!wholeSnapshot && !ctx.equals(chosenContext)) continue;
+            String ctx = c.identity();
+            boolean inPprContext = wholeSnapshot || ctx.equals(chosenContext);
             for (var edge : graph.edges(ctx)) {
                 totalEdges++;
                 if ((totalEdges & 2047) == 0 && stopped(stop)) break;
                 if (CONTAINMENT_EDGES.contains(edge.kind())) continue;
                 String edgeKind = edge.kind();
                 String edgeTrust = inferEdgeTrustTier(graph, edge);
-                // Record FQN-safe hierarchy and consumer relations (lifting member calls to enclosing type)
+                // Record cross-context FQN-safe hierarchy and consumer relations (lifting member calls to enclosing type)
                 if (IMPLEMENTS_EDGE_KINDS.contains(edgeKind) || EXTENDS_EDGE_KINDS.contains(edgeKind)) {
                     String hKind = IMPLEMENTS_EDGE_KINDS.contains(edgeKind) ? "IMPLEMENTS" : "EXTENDS";
                     String concreteId = liftToDeclaringType(edge.source(), parentByChild, symbolProvById);
@@ -499,14 +518,17 @@ public final class RepoMapBuilder {
                             knownInterfaces.add(ifaceId);
                         }
                     }
-                } else if (CONSUMER_INJECT_EDGE_KINDS.contains(edgeKind) || CONSUMER_CALL_EDGE_KINDS.contains(edgeKind)) {
-                    String rel = CONSUMER_INJECT_EDGE_KINDS.contains(edgeKind) ? "INJECTS" : "CALLS";
+                } else if (CONSUMER_INJECT_EDGE_KINDS.contains(edgeKind) || CONSUMER_CALL_EDGE_KINDS.contains(edgeKind)
+                        || "spring.source-type-candidate".equals(edgeKind) || "spring.produces-candidate".equals(edgeKind)) {
+                    String rel = CONSUMER_CALL_EDGE_KINDS.contains(edgeKind) ? "CALLS" : "INJECTS";
                     String consumerId = liftToDeclaringType(edge.source(), parentByChild, symbolProvById);
                     for (String targetId : edge.target().identities()) {
                         String targetTypeId = liftToDeclaringType(targetId, parentByChild, symbolProvById);
                         if (!consumerId.equals(targetTypeId)) {
                             consumersByInterface.computeIfAbsent(targetTypeId, k -> new ArrayList<>())
                                     .add(new ConsumerLink(consumerId, rel, edgeTrust));
+                            interfacesByConsumer.computeIfAbsent(consumerId, k -> new ArrayList<>())
+                                    .add(new HierarchyLink(targetTypeId, rel, edgeTrust));
                         }
                     }
                 } else if ("graph.depends-on".equals(edgeKind)) {
@@ -519,6 +541,7 @@ public final class RepoMapBuilder {
                         }
                     }
                 }
+                if (!inPprContext) continue;
                 String srcFile = nodeToFile.get(edge.source());
                 if (srcFile == null) continue;
                 Integer u = fileIndexMap.get(srcFile);
@@ -550,6 +573,10 @@ public final class RepoMapBuilder {
             var deps = dependsOnToCandidates.get(ifaceId);
             if (deps != null && !deps.isEmpty()) {
                 consumersByInterface.computeIfAbsent(ifaceId, k -> new ArrayList<>()).addAll(deps);
+                for (var dep : deps) {
+                    interfacesByConsumer.computeIfAbsent(dep.consumerId(), k -> new ArrayList<>())
+                            .add(new HierarchyLink(ifaceId, dep.relation(), dep.trustTier()));
+                }
             }
         }
 
@@ -690,11 +717,11 @@ public final class RepoMapBuilder {
                 topKPaths.add(fileList.get(order[pos]));
             }
 
-            // 4b. FQN-Safe InterfaceConsumerExpand(G, v) (Chinthareddy-DKB Alg. 1):
-            // For every concrete class c in top-K with (c --IMPLEMENTS|EXTENDS--> I),
-            // automatically expand Pred_{INJECTS|CALLS}(I) into prioritized context!
+            // 4b. Bidirectional Cross-Context InterfaceConsumerExpand(G, v) (Chinthareddy-DKB Alg. 1):
+            // Forward (Impl -> I <- Consumer), Reverse (Consumer -> I <- Impl), and Interface-seeded (I).
             List<TopologyExpansion> topologyExpansions = computeInterfaceConsumerExpansions(
-                    topKPaths, fileToSymbolIds, symbolProvById, hierarchyByConcrete, consumersByInterface);
+                    topKPaths, fileToSymbolIds, symbolProvById, hierarchyByConcrete,
+                    consumersByInterface, interfacesByConsumer);
 
             var selectedIndices = new ArrayList<Integer>(baseTopK);
             var selectedSet = new LinkedHashSet<Integer>();
@@ -704,20 +731,23 @@ public final class RepoMapBuilder {
                     selectedSet.add(order[pos]);
                 }
             } else {
-                var expandedConsumerIndices = new ArrayList<Integer>();
+                var expandedEndpointIndices = new ArrayList<Integer>();
                 for (var exp : topologyExpansions) {
-                    Integer cIdx = fileIndexMap.get(exp.consumerPath());
-                    if (cIdx != null && !topKPaths.contains(exp.consumerPath())
-                            && !expandedConsumerIndices.contains(cIdx)) {
-                        expandedConsumerIndices.add(cIdx);
+                    for (String expandedPath : List.of(exp.consumerPath(), exp.concretePath(), exp.interfacePath())) {
+                        if (expandedPath == null || expandedPath.isEmpty()) continue;
+                        Integer eIdx = fileIndexMap.get(expandedPath);
+                        if (eIdx != null && !topKPaths.contains(expandedPath)
+                                && !expandedEndpointIndices.contains(eIdx)) {
+                            expandedEndpointIndices.add(eIdx);
+                        }
                     }
                 }
-                int reserve = Math.min(expandedConsumerIndices.size(), Math.max(0, maxFiles - 1));
+                int reserve = Math.min(expandedEndpointIndices.size(), Math.max(0, maxFiles - 1));
                 int baseKeep = Math.min(baseTopK, Math.max(1, maxFiles - reserve));
                 for (int pos = 0; pos < baseKeep; pos++) {
                     if (selectedSet.add(order[pos])) selectedIndices.add(order[pos]);
                 }
-                for (int eIdx : expandedConsumerIndices) {
+                for (int eIdx : expandedEndpointIndices) {
                     if (selectedIndices.size() >= maxFiles) break;
                     if (selectedSet.add(eIdx)) selectedIndices.add(eIdx);
                 }
@@ -882,31 +912,38 @@ public final class RepoMapBuilder {
             Map<String, TreeSet<String>> fileToSymbolIds,
             Map<String, SymbolProv> symbolProvById,
             Map<String, List<HierarchyLink>> hierarchyByConcrete,
-            Map<String, List<ConsumerLink>> consumersByInterface) {
+            Map<String, List<ConsumerLink>> consumersByInterface,
+            Map<String, List<HierarchyLink>> interfacesByConsumer) {
         if (topKPaths.isEmpty() || hierarchyByConcrete.isEmpty() || consumersByInterface.isEmpty()) {
             return List.of();
         }
-        // Index all implementors per interface so a sibling implementor isn't confused with an external consumer
-        var implementorsByIface = new HashMap<String, Set<String>>();
+        // Index all implementors per interface (and sub-types per super-type for reverse Consumer -> I <- Impl)
+        var implementorsByIface = new HashMap<String, List<Map.Entry<String, HierarchyLink>>>();
+        var implementorIdsByIface = new HashMap<String, Set<String>>();
         for (var entry : hierarchyByConcrete.entrySet()) {
             for (var link : entry.getValue()) {
-                implementorsByIface.computeIfAbsent(link.interfaceId(), k -> new HashSet<>()).add(entry.getKey());
+                implementorsByIface.computeIfAbsent(link.interfaceId(), k -> new ArrayList<>())
+                        .add(Map.entry(entry.getKey(), link));
+                implementorIdsByIface.computeIfAbsent(link.interfaceId(), k -> new HashSet<>())
+                        .add(entry.getKey());
             }
         }
         var expansions = new TreeSet<TopologyExpansion>();
+        int maxSuperHops = 2;
         for (String topPath : topKPaths) {
-            for (String concreteId : fileToSymbolIds.getOrDefault(topPath, new TreeSet<>())) {
-                SymbolProv concrete = symbolProvById.get(concreteId);
-                if (concrete == null) continue;
+            for (String seedId : fileToSymbolIds.getOrDefault(topPath, new TreeSet<>())) {
+                SymbolProv seed = symbolProvById.get(seedId);
+                if (seed == null) continue;
+
+                // Direction 1 (Forward): Impl -> I <- Consumer
                 var visitedIfaces = new HashSet<String>();
-                visitedIfaces.add(concreteId);
+                visitedIfaces.add(seedId);
                 var frontier = new ArrayDeque<HierarchyLink>();
-                for (var link : hierarchyByConcrete.getOrDefault(concreteId, List.of())) {
+                for (var link : hierarchyByConcrete.getOrDefault(seedId, List.of())) {
                     if (visitedIfaces.add(link.interfaceId())) {
                         frontier.add(link);
                     }
                 }
-                int maxSuperHops = 2;
                 int hop = 0;
                 while (!frontier.isEmpty() && hop < maxSuperHops) {
                     int levelSize = frontier.size();
@@ -916,11 +953,84 @@ public final class RepoMapBuilder {
                         String ifaceId = hLink.interfaceId();
                         SymbolProv iface = symbolProvById.get(ifaceId);
                         if (iface == null) continue;
-                        var impls = implementorsByIface.getOrDefault(ifaceId, Set.of());
+                        var implIds = implementorIdsByIface.getOrDefault(ifaceId, Set.of());
                         for (var cLink : consumersByInterface.getOrDefault(ifaceId, List.of())) {
                             String consumerId = cLink.consumerId();
-                            if (consumerId.equals(concreteId) || consumerId.equals(ifaceId)
-                                    || impls.contains(consumerId)) {
+                            if (consumerId.equals(seedId) || consumerId.equals(ifaceId)
+                                    || implIds.contains(consumerId)) {
+                                continue;
+                            }
+                            SymbolProv consumer = symbolProvById.get(consumerId);
+                            if (consumer == null || consumer.path().isEmpty()) continue;
+                            String trust = combineTrustTier(hLink.trustTier(), cLink.trustTier());
+                            expansions.add(new TopologyExpansion(
+                                    seed.id(), seed.fqn(), seed.path(), seed.line(),
+                                    hLink.kind(),
+                                    iface.id(), iface.fqn(), iface.path(), iface.line(),
+                                    consumer.id(), consumer.fqn(), consumer.path(), consumer.line(),
+                                    cLink.relation(), trust));
+                        }
+                        for (var superLink : hierarchyByConcrete.getOrDefault(ifaceId, List.of())) {
+                            if (visitedIfaces.add(superLink.interfaceId())) {
+                                frontier.add(superLink);
+                            }
+                        }
+                    }
+                    hop++;
+                }
+
+                // Direction 2 (Reverse): Consumer -> I <- Impl (via INJECTS/CALLS/spring.selected-binding)
+                for (var cLink : interfacesByConsumer.getOrDefault(seedId, List.of())) {
+                    String ifaceId = cLink.interfaceId();
+                    SymbolProv iface = symbolProvById.get(ifaceId);
+                    if (iface == null) continue;
+                    var implIds = implementorIdsByIface.getOrDefault(ifaceId, Set.of());
+                    if (implIds.contains(seedId)) continue;
+                    var subVisited = new HashSet<String>();
+                    var subFrontier = new ArrayDeque<String>();
+                    subVisited.add(ifaceId);
+                    subFrontier.add(ifaceId);
+                    int subHop = 0;
+                    while (!subFrontier.isEmpty() && subHop < maxSuperHops) {
+                        int sz = subFrontier.size();
+                        for (int s = 0; s < sz; s++) {
+                            String curIface = subFrontier.poll();
+                            for (var implEntry : implementorsByIface.getOrDefault(curIface, List.of())) {
+                                String concreteId = implEntry.getKey();
+                                HierarchyLink hLink = implEntry.getValue();
+                                if (concreteId.equals(seedId) || concreteId.equals(ifaceId)) continue;
+                                SymbolProv concrete = symbolProvById.get(concreteId);
+                                if (concrete != null && !concrete.path().isEmpty()) {
+                                    String trust = combineTrustTier(hLink.trustTier(), cLink.trustTier());
+                                    expansions.add(new TopologyExpansion(
+                                            concrete.id(), concrete.fqn(), concrete.path(), concrete.line(),
+                                            hLink.kind(),
+                                            iface.id(), iface.fqn(), iface.path(), iface.line(),
+                                            seed.id(), seed.fqn(), seed.path(), seed.line(),
+                                            cLink.kind(), trust));
+                                }
+                                if (subVisited.add(concreteId)) {
+                                    subFrontier.add(concreteId);
+                                }
+                            }
+                        }
+                        subHop++;
+                    }
+                }
+
+                // Direction 3 (Interface-seeded): I in topK -> pair its implementors with its consumers
+                var seedImpls = implementorsByIface.getOrDefault(seedId, List.of());
+                var seedConsumers = consumersByInterface.getOrDefault(seedId, List.of());
+                if (!seedImpls.isEmpty() && !seedConsumers.isEmpty()) {
+                    var implIds = implementorIdsByIface.getOrDefault(seedId, Set.of());
+                    for (var implEntry : seedImpls) {
+                        SymbolProv concrete = symbolProvById.get(implEntry.getKey());
+                        if (concrete == null || concrete.path().isEmpty()) continue;
+                        HierarchyLink hLink = implEntry.getValue();
+                        for (var cLink : seedConsumers) {
+                            String consumerId = cLink.consumerId();
+                            if (consumerId.equals(concrete.id()) || consumerId.equals(seedId)
+                                    || implIds.contains(consumerId)) {
                                 continue;
                             }
                             SymbolProv consumer = symbolProvById.get(consumerId);
@@ -929,18 +1039,11 @@ public final class RepoMapBuilder {
                             expansions.add(new TopologyExpansion(
                                     concrete.id(), concrete.fqn(), concrete.path(), concrete.line(),
                                     hLink.kind(),
-                                    iface.id(), iface.fqn(), iface.path(), iface.line(),
+                                    seed.id(), seed.fqn(), seed.path(), seed.line(),
                                     consumer.id(), consumer.fqn(), consumer.path(), consumer.line(),
                                     cLink.relation(), trust));
                         }
-                        // Walk super-interfaces (up to 2 hops)
-                        for (var superLink : hierarchyByConcrete.getOrDefault(ifaceId, List.of())) {
-                            if (visitedIfaces.add(superLink.interfaceId())) {
-                                frontier.add(superLink);
-                            }
-                        }
                     }
-                    hop++;
                 }
             }
         }

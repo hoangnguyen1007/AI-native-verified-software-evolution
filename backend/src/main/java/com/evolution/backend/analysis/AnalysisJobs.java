@@ -50,14 +50,81 @@ public final class AnalysisJobs implements AutoCloseable {
 
     public record Limits(int workers, int queued, int history, long timeoutMillis, long shutdownMillis) {
         public Limits {
-            if (workers < 1 || workers > 4 || queued < 1 || queued > 32 || history < workers + queued || history > 256
+            if (workers < 1 || workers > 8 || queued < 1 || queued > 64 || history < workers + queued || history > 512
                     || timeoutMillis < 0 || shutdownMillis < 1 || shutdownMillis > 5_000)
                 throw new IllegalArgumentException("Invalid job limits");
         }
 
         public static Limits defaults() {
-            return new Limits(1, 4, 64, 0, 1_000);
+            int workers = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+            return new Limits(workers, 16, 64, 900_000L, 1_000L);
         }
+
+        public static Limits fromEnvironment() {
+            return fromEnvironment(System::getenv, System::getProperty);
+        }
+
+        public static Limits fromEnvironment(
+                java.util.function.Function<String, String> env,
+                java.util.function.Function<String, String> props) {
+            int defaultWorkers = Math.max(2, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+            int workers = parseIntSetting(env, props, "evo.job.workers", "EVO_JOB_WORKERS", defaultWorkers, 1, 8);
+            int queued = parseIntSetting(env, props, "evo.job.queued", "EVO_JOB_QUEUED", 16, 1, 64);
+            int history = parseIntSetting(env, props, "evo.job.history", "EVO_JOB_HISTORY",
+                    Math.max(64, workers + queued), workers + queued, 512);
+            long timeoutMillis = parseLongSetting(env, props, "evo.job.timeoutMillis", "EVO_JOB_TIMEOUT_MS",
+                    900_000L, 0L, 3_600_000L);
+            long shutdownMillis = parseLongSetting(env, props, "evo.job.shutdownMillis", "EVO_JOB_SHUTDOWN_MS",
+                    1_000L, 1L, 5_000L);
+            return new Limits(workers, queued, history, timeoutMillis, shutdownMillis);
+        }
+    }
+
+    public static final int DEFAULT_MAX_SETUPS_PER_USER = 32;
+    private static final int GLOBAL_MAX_SETUPS = 4_096;
+
+    private static int parseIntSetting(
+            java.util.function.Function<String, String> env,
+            java.util.function.Function<String, String> props,
+            String propKey, String envKey, int defaultVal, int min, int max) {
+        String raw = props.apply(propKey);
+        if (raw == null || raw.isBlank()) {
+            raw = env.apply(envKey);
+        }
+        if (raw == null || raw.isBlank()) {
+            return defaultVal;
+        }
+        try {
+            int parsed = Integer.parseInt(raw.strip());
+            return Math.max(min, Math.min(max, parsed));
+        } catch (NumberFormatException ignored) {
+            return defaultVal;
+        }
+    }
+
+    private static long parseLongSetting(
+            java.util.function.Function<String, String> env,
+            java.util.function.Function<String, String> props,
+            String propKey, String envKey, long defaultVal, long min, long max) {
+        String raw = props.apply(propKey);
+        if (raw == null || raw.isBlank()) {
+            raw = env.apply(envKey);
+        }
+        if (raw == null || raw.isBlank()) {
+            return defaultVal;
+        }
+        try {
+            long parsed = Long.parseLong(raw.strip());
+            return Math.max(min, Math.min(max, parsed));
+        } catch (NumberFormatException ignored) {
+            return defaultVal;
+        }
+    }
+
+    public static int maxSetupsPerUserFromEnvironment() {
+        return parseIntSetting(System::getenv, System::getProperty,
+                "evo.jobs.maxSetupsPerUser", "EVO_MAX_SETUPS_PER_USER",
+                DEFAULT_MAX_SETUPS_PER_USER, 1, GLOBAL_MAX_SETUPS);
     }
 
     /**
@@ -851,6 +918,8 @@ public final class AnalysisJobs implements AutoCloseable {
     }
 
     private final SortedMap<String, Registration> setups = new TreeMap<>();
+    private final Map<String, String> setupOwners = new HashMap<>();
+    private final int maxSetupsPerUser = maxSetupsPerUserFromEnvironment();
     private final LinkedHashMap<UUID, Job> jobs = new LinkedHashMap<>();
     private final Map<UUID, String> jobOwners = new LinkedHashMap<>();
     private final LinkedHashMap<UUID, Telemetry> completedTelemetry = new LinkedHashMap<>(32, 0.75f, true) {
@@ -893,11 +962,13 @@ public final class AnalysisJobs implements AutoCloseable {
         this.limits = Objects.requireNonNull(limits);
         this.disk = disk;
         this.previewStore = previewStore;
-        if (registrations.size() > 32)
+        if (registrations.size() > GLOBAL_MAX_SETUPS)
             throw new IllegalArgumentException("Setup capacity exceeded");
-        for (var registration : registrations)
+        for (var registration : registrations) {
             if (setups.putIfAbsent(registration.setup().id(), registration) != null)
                 throw new IllegalArgumentException("Duplicate setup");
+            setupOwners.put(registration.setup().id(), com.evolution.backend.auth.AuthenticatedUser.LOCAL_USER_ID);
+        }
         executor = new ThreadPoolExecutor(limits.workers(), limits.workers(), 0, TimeUnit.MILLISECONDS,
                 new ArrayBlockingQueue<>(limits.queued()), runnable -> daemon(runnable, "architecture-analysis"),
                 new ThreadPoolExecutor.AbortPolicy());
@@ -1096,12 +1167,23 @@ public final class AnalysisJobs implements AutoCloseable {
      * selections.
      */
     public synchronized void register(Registration registration) {
+        register(registration, com.evolution.backend.auth.RequestContext.currentUserId());
+    }
+
+    public synchronized void register(Registration registration, String ownerUserId) {
         if (closed)
             throw new Rejected("JOBS_CLOSED");
-        if (setups.size() >= 32)
+        String owner = (ownerUserId == null || ownerUserId.isBlank())
+                ? com.evolution.backend.auth.AuthenticatedUser.LOCAL_USER_ID
+                : ownerUserId;
+        if (setups.size() >= GLOBAL_MAX_SETUPS)
+            throw new Rejected("SETUP_CAPACITY");
+        long ownerSetupCount = setupOwners.values().stream().filter(owner::equals).count();
+        if (ownerSetupCount >= maxSetupsPerUser)
             throw new Rejected("SETUP_CAPACITY");
         if (setups.putIfAbsent(registration.setup().id(), registration) != null)
             throw new IllegalArgumentException("Duplicate setup");
+        setupOwners.put(registration.setup().id(), owner);
         if (disk != null) {
             try {
                 disk.recover(registration.setup());
@@ -1128,6 +1210,7 @@ public final class AnalysisJobs implements AutoCloseable {
             }
         }
         setups.remove(setupId);
+        setupOwners.remove(setupId);
         retries.entrySet().removeIf(e -> e.getValue().registration.setup().id().equals(setupId));
     }
 

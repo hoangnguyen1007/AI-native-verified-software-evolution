@@ -80,7 +80,7 @@ public record GraphComposeQuery(
     private static final Set<String> ALLOWED_NODE_KEYS = Set.of(
             "alias", "kind", "namePattern", "trustTier");
     private static final Set<String> ALLOWED_EDGE_KEYS = Set.of(
-            "from", "to", "edgeKinds", "minHops", "maxHops");
+            "from", "to", "edgeKinds", "minHops", "maxHops", "direction");
     private static final Set<String> ALLOWED_FILTER_KEYS = Set.of(
             "alias", "field", "op", "value");
 
@@ -101,6 +101,7 @@ public record GraphComposeQuery(
         INVALID_TRUST_TIER,
         TOO_MANY_MATCH_EDGES,
         INVALID_EDGE_KIND,
+        INVALID_EDGE_DIRECTION,
         INVALID_HOP_BOUNDS,
         SELF_LOOP_EDGE_PATTERN,
         TOO_MANY_FILTERS,
@@ -183,14 +184,31 @@ public record GraphComposeQuery(
         }
     }
 
-    /** Typed multi-hop edge pattern clause: {@code {from, to, edgeKinds[], minHops, maxHops}}. */
+    /** Edge traversal direction for {@link EdgePattern}. */
+    public enum EdgeDirection {
+        OUT,
+        IN,
+        BOTH
+    }
+
+    /** Typed multi-hop edge pattern clause: {@code {from, to, edgeKinds[], minHops, maxHops, direction?}}. */
     public record EdgePattern(
             String from,
             String to,
             List<String> edgeKinds,
             int minHops,
-            int maxHops
+            int maxHops,
+            EdgeDirection direction
     ) {
+        public EdgePattern(
+                String from,
+                String to,
+                List<String> edgeKinds,
+                int minHops,
+                int maxHops) {
+            this(from, to, edgeKinds, minHops, maxHops, EdgeDirection.OUT);
+        }
+
         public EdgePattern {
             if (from == null || !ALIAS_PATTERN.matcher(from).matches()) {
                 throw new ValidationException(ErrorCode.INVALID_ALIAS, "matchEdges.from",
@@ -223,6 +241,7 @@ public record GraphComposeQuery(
                 normalizedKinds.add(ek.strip());
             }
             edgeKinds = List.copyOf(normalizedKinds);
+            direction = direction == null ? EdgeDirection.OUT : direction;
         }
 
         public Map<String, Object> toMap() {
@@ -232,6 +251,9 @@ public record GraphComposeQuery(
             m.put("edgeKinds", edgeKinds);
             m.put("minHops", minHops);
             m.put("maxHops", maxHops);
+            if (direction != EdgeDirection.OUT) {
+                m.put("direction", direction.name());
+            }
             return Collections.unmodifiableMap(m);
         }
     }
@@ -752,7 +774,9 @@ public record GraphComposeQuery(
                         ErrorCode.INVALID_HOP_BOUNDS, "matchEdges[" + i + "].minHops");
                 int maxHops = parseStrictInt(edgeObj.get("maxHops"), Math.max(minHops, MIN_HOPS),
                         ErrorCode.INVALID_HOP_BOUNDS, "matchEdges[" + i + "].maxHops");
-                matchEdges.add(new EdgePattern(from, to, edgeKinds, minHops, maxHops));
+                EdgeDirection direction = parseEdgeDirection(edgeObj.get("direction"),
+                        "matchEdges[" + i + "].direction");
+                matchEdges.add(new EdgePattern(from, to, edgeKinds, minHops, maxHops, direction));
             }
         }
 
@@ -1238,6 +1262,22 @@ public record GraphComposeQuery(
         } catch (IllegalArgumentException invalid) {
             throw new ValidationException(ErrorCode.INVALID_TRUST_TIER, field,
                     "Unknown trustTier '" + s + "'; allowed: " + Arrays.toString(TrustTier.values()));
+        }
+    }
+
+    private static EdgeDirection parseEdgeDirection(Object raw, String field) {
+        if (raw == null) {
+            return EdgeDirection.OUT;
+        }
+        if (!(raw instanceof String s) || s.isBlank()) {
+            throw new ValidationException(ErrorCode.INVALID_EDGE_DIRECTION, field,
+                    "direction must be one of " + Arrays.toString(EdgeDirection.values()));
+        }
+        try {
+            return EdgeDirection.valueOf(s.strip().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException invalid) {
+            throw new ValidationException(ErrorCode.INVALID_EDGE_DIRECTION, field,
+                    "Unknown direction '" + s + "'; allowed: " + Arrays.toString(EdgeDirection.values()));
         }
     }
 

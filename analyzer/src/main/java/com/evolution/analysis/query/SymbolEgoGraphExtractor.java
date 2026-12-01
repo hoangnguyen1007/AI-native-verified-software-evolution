@@ -395,12 +395,18 @@ public final class SymbolEgoGraphExtractor {
             targetContexts.add(snapshotCtx);
         }
 
-        // 1. Index document paths & parent containment
-        var docIdToPath = indexDocumentPaths(graph, targetContexts, guard);
+        var allContextIds = new LinkedHashSet<String>(targetContexts);
+        for (var c : graph.contexts()) {
+            allContextIds.add(c.identity());
+        }
+
+        // 1. Index document paths & parent containment (including cross-context hierarchy/DI wiring)
+        var docIdToPath = indexDocumentPaths(graph, allContextIds, guard);
         var parentByChild = new HashMap<String, String>();
         var rawEdges = new ArrayList<RawEdge>();
-        for (String ctx : targetContexts) {
+        for (String ctx : allContextIds) {
             if (stopped(guard)) break;
+            boolean inTarget = targetContexts.contains(ctx);
             for (var edge : graph.edges(ctx)) {
                 String normKind = normalizeEdgeKind(edge.kind());
                 if ("CONTAINS".equals(normKind)) {
@@ -408,20 +414,25 @@ public final class SymbolEgoGraphExtractor {
                         parentByChild.putIfAbsent(t, edge.source());
                     }
                 }
-                if (normKind != null) {
-                    TrustTier edgeTier = inferEdgeTrustTier(graph, edge);
-                    for (String targetId : edge.target().identities()) {
-                        if (!targetId.equals(edge.source())) {
-                            rawEdges.add(new RawEdge(edge.kind(), normKind, edge.source(), targetId, edgeTier));
-                        }
+                if (normKind == null) continue;
+                boolean crossCtxWiring = "IMPLEMENTS".equals(normKind)
+                        || "EXTENDS".equals(normKind)
+                        || "INJECTS".equals(normKind);
+                if (!inTarget && !crossCtxWiring) {
+                    continue;
+                }
+                TrustTier edgeTier = inferEdgeTrustTier(graph, edge);
+                for (String targetId : edge.target().identities()) {
+                    if (!targetId.equals(edge.source())) {
+                        rawEdges.add(new RawEdge(edge.kind(), normKind, edge.source(), targetId, edgeTier));
                     }
                 }
             }
         }
 
-        // 2. Index symbol nodes across target contexts
+        // 2. Index symbol nodes across contexts (target contexts first, plus cross-context wiring endpoints)
         var nodeMetaById = new LinkedHashMap<String, RawNodeMeta>();
-        for (String ctx : targetContexts) {
+        for (String ctx : allContextIds) {
             if (stopped(guard)) break;
             for (var node : graph.nodes(ctx)) {
                 if (!SYMBOL_NODE_KINDS.contains(node.kind())) continue;
@@ -557,7 +568,7 @@ public final class SymbolEgoGraphExtractor {
         }
         Map<String, List<String>> linesByPath = loadSourceLines(graph, neededPaths);
 
-        // 7. Build deterministic EgoNode list
+        // 7. Build deterministic EgoNode list prioritizing PROJECT-owned nodes before external/framework nodes
         boolean signatureOnlyMode = mode == ExtractionMode.SIGNATURE_COMPRESSED_2HOP;
         var allNodes = new ArrayList<EgoNode>(keptHopById.size());
         for (var entry : keptHopById.entrySet()) {
@@ -575,7 +586,15 @@ public final class SymbolEgoGraphExtractor {
                     m.id(), m.fqn(), m.kind(), m.path(), m.startLine(), m.endLine(),
                     hop, role, m.trustTier(), signature, snippet, signatureOnlyMode));
         }
-        Collections.sort(allNodes);
+        allNodes.sort((a, b) -> {
+            int cmp = Integer.compare(a.hopDistance(), b.hopDistance());
+            if (cmp != 0) return cmp;
+            boolean aProj = isProjectOwned(nodeMetaById.get(a.id()));
+            boolean bProj = isProjectOwned(nodeMetaById.get(b.id()));
+            cmp = Boolean.compare(bProj, aProj);
+            if (cmp != 0) return cmp;
+            return a.compareTo(b);
+        });
 
         // 8. Render deterministically within hard <= tokenBudget (<= 2,500 tokens)
         var rendered = new StringBuilder();
@@ -636,11 +655,21 @@ public final class SymbolEgoGraphExtractor {
             includedNodeIds.add(node.id());
         }
 
-        // Emit edges connecting included nodes while staying strictly within tokenBudget
+        // Emit edges connecting included nodes while staying strictly within tokenBudget (project edges first)
+        var prioritizedEdges = new ArrayList<EgoEdge>(keptEdges);
+        prioritizedEdges.sort((a, b) -> {
+            int aProj = (isProjectOwned(nodeMetaById.get(a.sourceId())) ? 1 : 0)
+                    + (isProjectOwned(nodeMetaById.get(a.targetId())) ? 1 : 0);
+            int bProj = (isProjectOwned(nodeMetaById.get(b.sourceId())) ? 1 : 0)
+                    + (isProjectOwned(nodeMetaById.get(b.targetId())) ? 1 : 0);
+            int cmp = Integer.compare(bProj, aProj);
+            if (cmp != 0) return cmp;
+            return a.compareTo(b);
+        });
         var includedEdges = new ArrayList<EgoEdge>();
         var edgeHeader = "[EGO EDGES]\n";
         boolean wroteEdgeHeader = false;
-        for (var edge : keptEdges) {
+        for (var edge : prioritizedEdges) {
             if (!includedNodeIds.contains(edge.sourceId()) || !includedNodeIds.contains(edge.targetId())) {
                 continue;
             }
@@ -708,6 +737,12 @@ public final class SymbolEgoGraphExtractor {
                 truncated,
                 finalText,
                 canonicalDigest);
+    }
+
+    private static boolean isProjectOwned(RawNodeMeta meta) {
+        if (meta == null) return false;
+        if ("PROJECT".equalsIgnoreCase(meta.origin())) return true;
+        return (meta.origin() == null || meta.origin().isBlank()) && !meta.path().isEmpty();
     }
 
     /** Tier-1 (language stdlib prefixes) + Tier-2 (external non-wiring nodes) filter. */
