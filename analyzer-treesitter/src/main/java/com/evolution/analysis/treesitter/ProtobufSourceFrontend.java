@@ -9,7 +9,7 @@ import java.util.function.BooleanSupplier;
 /** Passive schema declarations, not generated stubs or compiler/typechecker bindings.
  * Unknown syntax and malformed input retain recovered rows and an explicit document outcome. */
 final class ProtobufSourceFrontend {
-    static final String PROVIDER="source.protobuf-schema:m8.4-v1";
+    static final String PROVIDER="source.protobuf-schema:m8.4-v2";
     private static final java.util.regex.Pattern IDENTIFIER = java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
     private static volatile String cachedToolIdentity;
     private record Token(String text,int start,int end) {}
@@ -51,6 +51,10 @@ final class ProtobufSourceFrontend {
             if(keyword.equals("package")&&kind.equals("file")) {
                 take();namespace=qualified();expect(";");continue;
             }
+            if (keyword.equals("extend") && (kind.equals("file") || kind.equals("message"))) {
+                extension(prefix.isEmpty() ? namespace : prefix, owner);
+                continue;
+            }
             if(Set.of("message","enum","service","oneof").contains(keyword)) {
                 take();String name=identifier();String qualified=join(prefix.isEmpty()?namespace:prefix,name);expect("{");
                 int end=scope(keyword.equals("oneof")?prefix:qualified,first.start(),keyword,depth+1);
@@ -71,8 +75,7 @@ final class ProtobufSourceFrontend {
                 if(!IDENTIFIER.matcher(name).matches())throw malformed();
                 var attributes=new TreeMap<String,String>();attributes.put("qualifiedName",join(prefix,name));
                 String number=tokens.get(equals+1).text();if(number.equals("-")&&equals+2<tokens.size())number+=tokens.get(equals+2).text();
-                long value;try{value=Long.decode(number);}catch(NumberFormatException invalid){throw malformed();}
-                if(kind.equals("enum")?value<Integer.MIN_VALUE||value>Integer.MAX_VALUE:value<1||value>536870911L||value>=19000&&value<=19999)throw malformed();
+                validateNumber(number, kind.equals("enum"));
                 if(tokens.subList(0,equals).stream().anyMatch(t->t.text().equals("group"))){errors++;add("ERROR","unsupported_schema_syntax",keyword,first.start(),tokens.getLast().end(),owner,Map.of());continue;}
                 attributes.put("numberSyntax",number);
                 attributes.put("typeSyntax",text.substring(first.start(),tokens.get(equals-1).start()).strip());
@@ -80,6 +83,43 @@ final class ProtobufSourceFrontend {
             } else {errors++;add("ERROR","unsupported_schema_syntax",keyword,first.start(),tokens.getLast().end(),owner,Map.of());}
         }
         if(!kind.equals("file"))throw malformed();return offset;
+    }
+    private void extension(String scope, int owner) throws IOException {
+        var first = expect("extend");
+        String target = qualified();
+        expect("{");
+        while (!peek().text().equals("}")) {
+            if (accept(";")) continue;
+            var field = peek();
+            if (field.text().equals("optional") || field.text().equals("repeated")) take();
+            int typeStart = peek().start();
+            String type = qualified();
+            if (type.equals("group") || type.equals("map") || type.equals("required")) throw malformed();
+            var name = peek();
+            String symbol = identifier();
+            expect("=");
+            String number = take().text();
+            validateNumber(number, false);
+            var ending = statement();
+            if (!ending.getLast().text().equals(";") || ending.size() > 1
+                    && (ending.size() < 4 || !ending.getFirst().text().equals("[")
+                    || !ending.get(ending.size() - 2).text().equals("]"))) throw malformed();
+            add("SCHEMA_METADATA", "extension_field", symbol, field.start(), ending.getLast().end(), owner,
+                    Map.of("qualifiedName", join(scope, symbol), "typeSyntax", text.substring(typeStart, name.start()).strip(),
+                            "numberSyntax", number, "extensionTargetSyntax", target));
+        }
+        add("SCHEMA_METADATA", "extend", target, first.start(), expect("}").end(), owner,
+                Map.of("extensionTargetSyntax", target));
+    }
+    private static void validateNumber(String number, boolean enumValue) {
+        long value;
+        try {
+            value = Long.decode(number);
+        } catch (NumberFormatException invalid) {
+            throw malformed();
+        }
+        if (enumValue ? value < Integer.MIN_VALUE || value > Integer.MAX_VALUE
+                : value < 1 || value > 536870911L || value >= 19000 && value <= 19999) throw malformed();
     }
     private void rpc(String service,int owner)throws IOException {
         var first=expect("rpc");String name=identifier();expect("(");boolean client=accept("stream");String input=qualified();expect(")");

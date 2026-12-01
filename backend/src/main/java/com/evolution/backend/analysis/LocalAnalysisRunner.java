@@ -4,6 +4,7 @@ import com.evolution.analysis.acquisition.*;
 import com.evolution.analysis.acquisition.streaming.*;
 import com.evolution.analysis.assessment.*;
 import com.evolution.analysis.buildmodel.UniversalBuildIngestion;
+import com.evolution.analysis.buildmodel.SourcePlanModel;
 import com.evolution.analysis.contract.common.ContentDigest;
 import com.evolution.analysis.contract.common.VersionedIdentifier;
 import com.evolution.analysis.contract.identity.*;
@@ -63,7 +64,8 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
      * Operational cache state never changes canonical output digests when inputs match.
      */
     public static final class SharedCaches {
-        private record LastPublication(String snapshotId, ContentDigest graphId, String jobId) {
+        private record LastPublication(String snapshotId, ContentDigest graphId, String jobId,
+                Optional<AnalysisMode> reusableMode) {
         }
 
         private final BuildDeltaCache buildDelta;
@@ -109,9 +111,9 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         }
 
         void recordPublished(RepositoryIdentity repository, SnapshotIdentity snapshot, ContentDigest graphId,
-                String jobId) {
+                String jobId, Optional<AnalysisMode> reusableMode) {
             if (repository != null && snapshot != null && graphId != null && jobId != null) {
-                lastPublishedByRepo.put(repository, new LastPublication(snapshot.value(), graphId, jobId));
+                lastPublishedByRepo.put(repository, new LastPublication(snapshot.value(), graphId, jobId, reusableMode));
             }
         }
 
@@ -854,29 +856,37 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         var deltaCache = incrementalEnabled ? sharedCaches.buildDelta().forRun() : null;
         var beforeBuildStats = sharedCaches.buildDelta().stats();
 
-        // Launch PolyglotScan early so static tree-sitter/gRPC/OpenAPI scanning overlaps with
-        // Stage 1 preview building and remote Maven/Gradle artifact downloads.
-        var verifiedPolyglotBytes = extractPolyglotBytes(acquisition);
+        boolean allowReuse = verifiedInventory && languageEvidence.isEmpty();
+        // A recent reusable publication only changes when to start speculative work.
+        // The durable key and all input verification still decide whether reuse is safe.
+        boolean checkReuseBeforeScans = allowReuse && sharedCaches.lastPublished(input.repository())
+                .filter(previous -> previous.snapshotId().equals(snapshotId.value()))
+                .flatMap(SharedCaches.LastPublication::reusableMode).filter(control.mode()::equals).isPresent();
         var failedFlag = new AtomicBoolean(false);
         BooleanSupplier subCancelled = () -> failedFlag.get() || control.getAsBoolean();
         var incrementalRoot = incrementalEnabled ? Optional.of(intakeDirectory.resolve("incremental-cache"))
                 : Optional.<Path>empty();
-        CompletableFuture<PolyglotScan.Result> polyglotFuture = CompletableFuture.supplyAsync(() -> {
-            try (var attached = artifactSession.attach();
-                 var intake = new RepositoryIntake(intakeDirectory, true)) {
-                return new PolyglotScan().run(
-                        control.id(), intake, readiness, EvidenceContext.forSnapshot(snapshotId),
-                        languageEvidence, intakeDirectory.resolve("semantic-work"), subCancelled,
-                        digest -> {
-                            var file = verifiedPolyglotBytes.get(digest);
-                            return file == null ? null : file.bytes();
-                        },
-                        fast, fast ? intake.installedNodeDependencies(control.id()) : path -> false, incrementalRoot);
-            } catch (Exception failure) {
-                failedFlag.set(true);
-                throw new CompletionException(failure);
-            }
-        }, POLYGLOT_WORKERS);
+        java.util.function.Supplier<CompletableFuture<PolyglotScan.Result>> startPolyglot = () -> {
+            var verifiedPolyglotBytes = extractPolyglotBytes(acquisition);
+            return CompletableFuture.supplyAsync(() -> {
+                try (var attached = artifactSession.attach();
+                     var intake = new RepositoryIntake(intakeDirectory, true)) {
+                    return new PolyglotScan().run(
+                            control.id(), intake, readiness, EvidenceContext.forSnapshot(snapshotId),
+                            languageEvidence, intakeDirectory.resolve("semantic-work"), subCancelled,
+                            digest -> {
+                                var file = verifiedPolyglotBytes.get(digest);
+                                return file == null ? null : file.bytes();
+                            },
+                            fast, fast ? intake.installedNodeDependencies(control.id()) : path -> false, incrementalRoot);
+                } catch (Exception failure) {
+                    failedFlag.set(true);
+                    throw new CompletionException(failure);
+                }
+            }, POLYGLOT_WORKERS);
+        };
+        // On cold or edited inputs, overlap static scanning with dependency resolution and Stage 1.
+        var overlappingPolyglot = checkReuseBeforeScans ? null : startPolyglot.get();
 
         // Stage 1 (PRELIMINARY_STRUCTURE): run FastJavaSkeletonScanner + PreliminaryGraphBuilder
         // concurrently with remote Maven/Gradle artifact prefetch.
@@ -890,9 +900,34 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             control.registerModules(registeredModulePaths);
         }
 
-        FastJavaSkeletonScanner.ScanResult stage1Skeleton = null;
+        var stage1Skeleton = new java.util.concurrent.atomic.AtomicReference<FastJavaSkeletonScanner.ScanResult>();
+        java.util.function.Consumer<CompletableFuture<PolyglotScan.Result>> publishStageOne = pendingPolyglot -> {
+            try {
+                control.reportProgress(0, Math.max(1, registeredModulePaths.size()), "Scanning syntax skeleton for Stage 1 preview");
+                var skeletonInputs = collectLazySkeletonSources(acquisition, registeredModulePaths);
+                var skeleton = new FastJavaSkeletonScanner().scanLazy(skeletonInputs, subCancelled);
+                stage1Skeleton.set(skeleton);
+                control.checkpoint();
+                var stage1Graph = new PreliminaryGraphBuilder().build(
+                        new PreliminaryGraphBuilder.Input(input.repository(), snapshotId,
+                                AnalysisJobs.TruthTier.PRELIMINARY_STRUCTURE, preliminaryModules, skeleton,
+                                List.of(), registeredModulePaths, extractStage1PolyglotSummary(pendingPolyglot, acquisition),
+                                List.of()), control);
+                control.publishPreview(stage1Graph, AnalysisJobs.TruthTier.PRELIMINARY_STRUCTURE,
+                        0, registeredModulePaths.size(), registeredModulePaths);
+                control.reportProgress(Math.max(1, registeredModulePaths.size()), Math.max(1, registeredModulePaths.size()),
+                        "Stage 1 structural preview published");
+            } catch (CancellationException cancelled) {
+                failedFlag.set(true);
+                pendingPolyglot.cancel(true);
+                throw cancelled;
+            } catch (RuntimeException previewFailure) {
+                LOG.log(System.Logger.Level.WARNING, "Stage 1 preliminary preview skipped ({0}: {1})",
+                        previewFailure.getClass().getSimpleName(), previewFailure.getMessage());
+            }
+        };
         DependencySetup depSetup;
-        if (progressiveEnabled) {
+        if (progressiveEnabled && !checkReuseBeforeScans) {
             final var finalResolvedAndroidSdk = resolvedAndroidSdk;
             CompletableFuture<DependencySetup> depFuture = CompletableFuture.supplyAsync(() -> {
                 try (var attached = artifactSession.attach()) {
@@ -904,43 +939,16 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                 }
             }, PREFETCH_WORKERS);
             try {
-                control.reportProgress(0, Math.max(1, registeredModulePaths.size()),
-                        "Scanning syntax skeleton for Stage 1 preview");
-                var skeletonInputs = collectLazySkeletonSources(acquisition, registeredModulePaths);
-                stage1Skeleton = new FastJavaSkeletonScanner().scanLazy(skeletonInputs, subCancelled);
-                control.checkpoint();
-                Map<String, Object> stage1PolyglotSummary = extractStage1PolyglotSummary(polyglotFuture, acquisition);
-                var stage1Graph = new PreliminaryGraphBuilder().build(
-                        new PreliminaryGraphBuilder.Input(
-                                input.repository(),
-                                snapshotId,
-                                AnalysisJobs.TruthTier.PRELIMINARY_STRUCTURE,
-                                preliminaryModules,
-                                stage1Skeleton,
-                                List.of(),
-                                registeredModulePaths,
-                                stage1PolyglotSummary,
-                                List.of()),
-                        control);
-                control.publishPreview(stage1Graph, AnalysisJobs.TruthTier.PRELIMINARY_STRUCTURE,
-                        0, registeredModulePaths.size(), registeredModulePaths);
-                control.reportProgress(Math.max(1, registeredModulePaths.size()),
-                        Math.max(1, registeredModulePaths.size()),
-                        "Stage 1 structural preview published; awaiting dependency resolution");
+                publishStageOne.accept(overlappingPolyglot);
             } catch (CancellationException cancelled) {
-                failedFlag.set(true);
                 depFuture.cancel(true);
-                polyglotFuture.cancel(true);
                 throw cancelled;
-            } catch (RuntimeException previewFailure) {
-                LOG.log(System.Logger.Level.WARNING, "Stage 1 preliminary preview skipped ({0}: {1})",
-                        previewFailure.getClass().getSimpleName(), previewFailure.getMessage());
             }
             try {
                 depSetup = depFuture.join();
             } catch (CompletionException asyncFailure) {
                 failedFlag.set(true);
-                polyglotFuture.cancel(true);
+                overlappingPolyglot.cancel(true);
                 Throwable cause = asyncFailure.getCause();
                 if (cause instanceof Exception ex)
                     throw ex;
@@ -950,7 +958,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             } catch (Throwable primaryFailure) {
                 failedFlag.set(true);
                 depFuture.cancel(true);
-                polyglotFuture.cancel(true);
+                overlappingPolyglot.cancel(true);
                 throw primaryFailure;
             }
         } else {
@@ -959,7 +967,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                         resolvedAndroidSdk, deltaCache);
             } catch (Throwable primaryFailure) {
                 failedFlag.set(true);
-                polyglotFuture.cancel(true);
+                if (overlappingPolyglot != null) overlappingPolyglot.cancel(true);
                 throw primaryFailure;
             }
         }
@@ -1009,7 +1017,6 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         long[] lastStage2PublishNanos = { 0L };
         long stage2IntervalNanos = TimeUnit.MILLISECONDS.toNanos(
                 Long.getLong("evo.progressive.partialPreviewIntervalMs", 2_000L));
-        final var finalStage1Skeleton = stage1Skeleton;
 
         var guarded = new com.evolution.analysis.frontend.ConcurrentSemanticFrontend() {
             @Override
@@ -1127,7 +1134,8 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             private void maybePublishStage2Preview(String modulePath,
                     com.evolution.analysis.contract.analysis.AnalysisManifest manifest,
                     FrontendResult result) {
-                if (!progressiveEnabled || finalStage1Skeleton == null) {
+                var skeleton = stage1Skeleton.get();
+                if (!progressiveEnabled || skeleton == null) {
                     return;
                 }
                 boolean firstCompletion;
@@ -1193,7 +1201,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                                     input.repository(),
                                     snapshotId,
                                     preliminaryModules,
-                                    finalStage1Skeleton,
+                                    skeleton,
                                     completedList,
                                     pendingList,
                                     graphsSnapshot),
@@ -1228,7 +1236,6 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         var allPlatforms = new ArrayList<PlatformSymbolResult>();
         allPlatforms.add(platform);
         allPlatforms.addAll(additionalPlatforms);
-        boolean allowReuse = verifiedInventory && languageEvidence.isEmpty();
         var reuseKey = allowReuse ? WorkbenchReuseInputs.key(acquisition, readiness, allPlatforms,
                 models.stream().map(model -> model.identity()).toList(), gradleModel.map(model -> model.identity()),
                 dependencies, policy, input.policy(), control) : Optional.<ContentDigest>empty();
@@ -1236,10 +1243,13 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             var reusable = control.reuse(reuseKey.orElseThrow());
             if (reusable.isPresent()) {
                 failedFlag.set(true);
-                polyglotFuture.cancel(true);
+                if (overlappingPolyglot != null) overlappingPolyglot.cancel(true);
                 return reusable.orElseThrow();
             }
         }
+        control.checkpoint();
+        var polyglotFuture = checkReuseBeforeScans ? startPolyglot.get() : overlappingPolyglot;
+        if (progressiveEnabled && checkReuseBeforeScans) publishStageOne.accept(polyglotFuture);
         control.stage(AnalysisJobs.Stage.ANALYSIS);
         var finalPolicy = policy;
 
@@ -1305,7 +1315,8 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             }
             if (incrementalEnabled) {
                 sharedCaches.recordMerklePublished(input.repository(), merklePub.merkleGraphIdentity());
-                sharedCaches.recordPublished(input.repository(), snapshotId, merklePub.merkleGraphIdentity(), control.id());
+                sharedCaches.recordPublished(input.repository(), snapshotId, merklePub.merkleGraphIdentity(),
+                        control.id(), Optional.empty());
             }
             if (Boolean.getBoolean("evo.graph.materializeJsonOnStreaming")) {
                 pagesStore.materializeCanonicalJson(
@@ -1338,8 +1349,9 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                             EvidenceNormalizationInput.builder().repositoryAcquisitions(List.of(acquisition))
                                     .platformResults(allPlatforms).build())
                     .gaps());
+            var coalescedAbiGaps = CapabilityGapCoalescer.coalesce(abiGaps);
             var completion = switch (streamingResult.report().status()) {
-                case COMPLETE -> abiGaps.isEmpty() ? AnalysisJobs.Completion.COMPLETE : AnalysisJobs.Completion.PARTIAL;
+                case COMPLETE -> coalescedAbiGaps.isEmpty() ? AnalysisJobs.Completion.COMPLETE : AnalysisJobs.Completion.PARTIAL;
                 case EMPTY_OR_NON_JAVA -> AnalysisJobs.Completion.EMPTY;
                 case TERMINAL_FAILURE, CANCELLED -> AnalysisJobs.Completion.FAILED;
                 case PARTIAL -> AnalysisJobs.Completion.PARTIAL;
@@ -1348,7 +1360,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                     completion,
                     Optional.empty(),
                     List.of(),
-                    List.copyOf(abiGaps),
+                    coalescedAbiGaps,
                     Optional.of(acquisition.identity()),
                     Optional.of(streamingResult.report().identity()),
                     inputProblems(acquisition),
@@ -1428,12 +1440,13 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             control.stage(AnalysisJobs.Stage.GRAPH);
             var captured = detailed.graphInput().orElseThrow();
             gaps.addAll(captured.gaps());
+            var coalescedInputGaps = CapabilityGapCoalescer.coalesce(gaps);
             var graphLedgers = new ArrayList<>(dependencies.ledgers());
             graphLedgers.addAll(platformLedgers);
             var finalPolyglot = polyglot;
             var canonicalInput = new CanonicalGraphInput(
                     captured.repository(), captured.build(), captured.ingestion(), captured.spring(),
-                    captured.issues(), List.copyOf(gaps), captured.acquisition(), captured.javaEvidence());
+                    captured.issues(), coalescedInputGaps, captured.acquisition(), captured.javaEvidence());
 
             var preverifiedMemo = new HashMap<Path, ContentDigest>(
                     deltaCache != null ? deltaCache.runVerifiedDigestMemo() : Map.of());
@@ -1532,22 +1545,22 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                         deltaRebuiltGraphContexts > 0 || deltaReusedGraphContexts > 0
                                 ? deltaRebuiltGraphContexts : publication.contexts().size());
                 control.recordIncrementalMetrics(toIncrementalMetrics(summary));
-                if (incrementalEnabled) {
-                    sharedCaches.recordPublished(input.repository(), publication.snapshot(), publication.graph(),
-                            control.id());
-                }
+                var finalGaps = CapabilityGapCoalescer.coalesce(gaps);
                 var completion = switch (detailed.report().status()) {
                     case COMPLETE ->
-                        gaps.isEmpty() ? AnalysisJobs.Completion.COMPLETE : AnalysisJobs.Completion.PARTIAL;
+                        finalGaps.isEmpty() ? AnalysisJobs.Completion.COMPLETE : AnalysisJobs.Completion.PARTIAL;
                     case EMPTY_OR_NON_JAVA -> AnalysisJobs.Completion.EMPTY;
                     case TERMINAL_FAILURE, CANCELLED -> AnalysisJobs.Completion.FAILED;
                     case PARTIAL -> AnalysisJobs.Completion.PARTIAL;
                 };
-                if (reuseKey.isPresent() && (!WorkbenchReuseInputs.stableGaps(publication, gaps, polyglot.syntax())
-                        || !WorkbenchReuseInputs.stillCurrent(allPlatforms, dependencies, control, preverifiedMemo))) {
-                    control.withholdReuse();
+                boolean reusable = reuseKey.isPresent() && WorkbenchReuseInputs.stableGaps(publication, finalGaps, polyglot.syntax())
+                        && WorkbenchReuseInputs.stillCurrent(allPlatforms, dependencies, control, preverifiedMemo);
+                if (reuseKey.isPresent() && !reusable) control.withholdReuse();
+                if (incrementalEnabled) {
+                    sharedCaches.recordPublished(input.repository(), publication.snapshot(), publication.graph(),
+                            control.id(), reusable ? Optional.of(control.mode()) : Optional.empty());
                 }
-                return new AnalysisJobs.Outcome(completion, Optional.empty(), reports, List.copyOf(gaps),
+                return new AnalysisJobs.Outcome(completion, Optional.empty(), reports, finalGaps,
                         Optional.of(acquisition.identity()), Optional.of(detailed.report().identity()),
                         inputProblems(acquisition), Optional.of(publication.graph()),
                         (int) Math.min(Integer.MAX_VALUE, publication.gapNodes()));
@@ -1632,19 +1645,21 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                     deltaReusedSpring, deltaRecomputedSpring,
                     pHits, pMisses, deltaReusedGraphContexts, deltaRebuiltGraphContexts);
             control.recordIncrementalMetrics(toIncrementalMetrics(summary));
-            if (incrementalEnabled) {
-                sharedCaches.recordPublished(input.repository(), graph.snapshot(), graph.identity(), control.id());
-            }
+            var finalGaps = CapabilityGapCoalescer.coalesce(gaps);
             var completion = switch (detailed.report().status()) {
-                case COMPLETE -> gaps.isEmpty() ? AnalysisJobs.Completion.COMPLETE : AnalysisJobs.Completion.PARTIAL;
+                case COMPLETE -> finalGaps.isEmpty() ? AnalysisJobs.Completion.COMPLETE : AnalysisJobs.Completion.PARTIAL;
                 case EMPTY_OR_NON_JAVA -> AnalysisJobs.Completion.EMPTY;
                 case TERMINAL_FAILURE, CANCELLED -> AnalysisJobs.Completion.FAILED;
                 case PARTIAL -> AnalysisJobs.Completion.PARTIAL;
             };
-            if (reuseKey.isPresent() && (!WorkbenchReuseInputs.stableGaps(graph, gaps, polyglot.syntax())
-                    || !WorkbenchReuseInputs.stillCurrent(allPlatforms, dependencies, control, preverifiedMemo)))
-                control.withholdReuse();
-            return new AnalysisJobs.Outcome(completion, Optional.of(graph), reports, List.copyOf(gaps),
+            boolean reusable = reuseKey.isPresent() && WorkbenchReuseInputs.stableGaps(graph, finalGaps, polyglot.syntax())
+                    && WorkbenchReuseInputs.stillCurrent(allPlatforms, dependencies, control, preverifiedMemo);
+            if (reuseKey.isPresent() && !reusable) control.withholdReuse();
+            if (incrementalEnabled) {
+                sharedCaches.recordPublished(input.repository(), graph.snapshot(), graph.identity(), control.id(),
+                        reusable ? Optional.of(control.mode()) : Optional.empty());
+            }
+            return new AnalysisJobs.Outcome(completion, Optional.of(graph), reports, finalGaps,
                     Optional.of(acquisition.identity()), Optional.of(detailed.report().identity()),
                     inputProblems(acquisition));
         }
@@ -1933,7 +1948,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         Optional<ContentDigest> reuseKey = Optional.empty();
         if (verifiedInventory) {
             reuseKey = Optional.of(CanonicalJson.sha256(List.of(
-                    "workbench-fast-nonjava-mode:v1",
+                    "workbench-fast-nonjava-mode:v2",
                     acquisition.identity(),
                     readiness.identity(),
                     control.mode().name(),
@@ -2011,7 +2026,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                 polyHits, polyMisses, 0, graph.contexts().size());
         control.recordIncrementalMetrics(toIncrementalMetrics(summary));
         if (incrementalEnabled) {
-            sharedCaches.recordPublished(input.repository(), graph.snapshot(), graph.identity(), control.id());
+            sharedCaches.recordPublished(input.repository(), graph.snapshot(), graph.identity(), control.id(), Optional.empty());
         }
 
         boolean shouldSpill = graphStoreDirectory.isPresent()
@@ -2198,9 +2213,9 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             String p = file.path();
             if (!p.endsWith(".java") || p.endsWith("Grpc.java") || p.contains("grpc")) {
                 map.putIfAbsent(file.contentDigest(), file);
-            } else if (file.bytes().length <= 512_000 && javaBudget >= file.bytes().length) {
+            } else if (file.size() <= 512_000 && javaBudget >= file.size()) {
                 if (map.putIfAbsent(file.contentDigest(), file) == null) {
-                    javaBudget -= file.bytes().length;
+                    javaBudget -= file.size();
                 }
             }
         }
@@ -2311,6 +2326,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                 && allPlatforms != null && !allPlatforms.isEmpty()
                 && allPlatforms.stream().allMatch(p -> p.status() == PlatformSymbolResult.Status.COMPLETE);
         var analyzedModuleSourceSets = new HashSet<String>();
+        var generatorFreeSourceSets = new HashSet<String>();
         var moduleDirById = new HashMap<ModuleIdentity, String>();
         if (detailed != null && detailed.graphInput().isPresent()) {
             var graphInput = detailed.graphInput().orElseThrow();
@@ -2320,6 +2336,39 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                             || m.tool() == com.evolution.analysis.buildmodel.UniversalBuildModel.Tool.GRADLE_GROOVY
                             || m.tool() == com.evolution.analysis.buildmodel.UniversalBuildModel.Tool.GRADLE_KOTLIN) {
                         moduleDirById.put(m.descriptor().identity(), normalizeModuleDir(m.descriptor().path()));
+                    }
+                }
+                if (!build.mavenModels().isEmpty()) {
+                    var invocationOverrides = new HashSet<String>();
+                    for (var file : graphInput.repository().snapshot().files()) {
+                        String path = file.path();
+                        int directory = path.lastIndexOf(".mvn/");
+                        if ((directory == 0 || directory > 0 && path.charAt(directory - 1) == '/')
+                                && switch (path.substring(directory + ".mvn/".length())) {
+                                    case "maven.config", "jvm.config", "extensions.xml" -> true;
+                                    default -> false;
+                                }) {
+                            invocationOverrides.add(normalizeModuleDir(path.substring(0, directory)));
+                        }
+                    }
+                    for (var model : build.mavenModels()) {
+                        if (!model.problems().isEmpty())
+                            continue;
+                        for (var module : model.modules()) {
+                            String dir = normalizeModuleDir(module.module().path());
+                            if (invocationOverrides.stream().anyMatch(root -> root.equals(".") || root.equals(dir)
+                                    || dir.startsWith(root + "/")))
+                                continue;
+                            module.effectivePom().ifPresent(pom -> {
+                                if (!Set.of("jar", "pom").contains(pom.packaging()) || !pom.activeProfiles().isEmpty())
+                                    return;
+                                for (var set : pom.sourcePlan().sourceSets()) {
+                                    if (provenMavenGeneratorAbsent(set, pom.packaging())) {
+                                        generatorFreeSourceSets.add(dir + "|" + set.name());
+                                    }
+                                }
+                            });
+                        }
                     }
                 }
             });
@@ -2387,6 +2436,16 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             if ("NATIVE_SEMANTIC_VALIDATION_REQUIRED".equals(reason) && strongerNativePolyglotComplete) {
                 continue;
             }
+            if ("GENERATOR_CLOSURE_REQUIRED".equals(reason)) {
+                var ctx = contextById.get(gap.subject().identity());
+                if (ctx != null && "baseline".equals(ctx.variant()) && rootFamilyById.get(ctx.root()) == ReadinessPlan.Family.MAVEN) {
+                    var module = moduleById.get(ctx.module());
+                    if (module != null && (module.languages().isEmpty() || module.languages().equals(List.of("java")))
+                            && generatorFreeSourceSets.contains(normalizeModuleDir(module.directory()) + "|" + ctx.sourceSet())) {
+                        continue;
+                    }
+                }
+            }
             if ("ANALYZED_PLATFORM_REQUIRED".equals(reason) && allAcquiredPlatformsComplete
                     && !analyzedModuleSourceSets.isEmpty()) {
                 var ctx = contextById.get(gap.subject().identity());
@@ -2408,6 +2467,18 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             filtered.add(gap);
         }
         return List.copyOf(filtered);
+    }
+
+    private static boolean provenMavenGeneratorAbsent(SourcePlanModel.SourceSetPlan set, String packaging) {
+        // The effective plan accounts for active plugin/extension and extra compiler effects.
+        // Syntax level, platform, and decoding gaps are independent of source generation.
+        boolean generationKnown = set.generatedSourceHints().isEmpty() && set.gaps().stream().allMatch(gap -> switch (gap) {
+            case MISSING_SOURCE_LEVEL, MISSING_PLATFORM_RELEASE, MISSING_ENCODING, UNSUPPORTED_ENCODING -> true;
+            default -> false;
+        });
+        var processing = set.compilerSettings().get("proc");
+        return generationKnown && ("pom".equals(packaging) && set.sourceRoots().isEmpty()
+                || processing != null && processing.value().filter("none"::equals).isPresent());
     }
 
     public static final List<String> PROJECTION_PROFILES = List.of("strict", "dfd-export");

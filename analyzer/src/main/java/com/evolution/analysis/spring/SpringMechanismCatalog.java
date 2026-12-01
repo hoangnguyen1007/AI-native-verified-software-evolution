@@ -3,6 +3,7 @@ package com.evolution.analysis.spring;
 import com.evolution.analysis.contract.common.*;
 import com.evolution.analysis.evidence.EvidenceRequirement;
 import com.evolution.analysis.frontend.JavaSymbolName;
+import com.evolution.analysis.graph.GraphJson;
 import java.util.*;
 import java.util.stream.Collectors;
 
@@ -41,6 +42,117 @@ public final class SpringMechanismCatalog {
     private static final Map<String, List<Entry>> BY_ANNOTATION_KEY = annotationIndex();
     private static final Set<String> BOOT_ANNOTATION_KEYS = annotationKeysWithPrefix("org.springframework.boot.");
     private static final Set<String> NON_SPRING_MARKER_KEYS = markerKeys();
+    private static final Set<String> NON_SPRING_ECOSYSTEM_PACKAGE_PREFIXES = Set.of(
+            "jakarta.persistence",
+            "javax.persistence",
+            "jakarta.validation",
+            "javax.validation",
+            "org.hibernate.annotations",
+            "org.hibernate.validator.constraints",
+            "com.fasterxml.jackson.annotation",
+            "com.fasterxml.jackson.databind.annotation",
+            "tools.jackson.databind.annotation",
+            "io.swagger.v3.oas.annotations",
+            "io.swagger.annotations",
+            "org.junit.jupiter.api",
+            "org.junit",
+            "org.mockito",
+            "jakarta.servlet.annotation",
+            "javax.servlet.annotation",
+            "jakarta.ws.rs",
+            "javax.ws.rs",
+            "jakarta.xml.bind.annotation",
+            "javax.xml.bind.annotation",
+            "jakarta.json.bind.annotation",
+            "jakarta.annotation.security",
+            "javax.annotation.security",
+            "org.jetbrains.annotations",
+            "edu.umd.cs.findbugs.annotations",
+            "com.google.errorprone.annotations",
+            "com.google.common.annotations",
+            "io.micrometer.core.annotation",
+            "io.opentelemetry.instrumentation.annotations",
+            "org.springframework.security.access.prepost",
+            "org.springframework.security.access.annotation",
+            "org.springframework.security.core.annotation",
+            "org.springframework.data.mongodb.core.mapping",
+            "org.springframework.data.redis.core");
+    private static final Set<String> NON_SPRING_ECOSYSTEM_TYPES = Set.of(
+            "lombok.Getter",
+            "lombok.Setter",
+            "lombok.NoArgsConstructor",
+            "lombok.Builder",
+            "lombok.ToString",
+            "lombok.EqualsAndHashCode",
+            "lombok.NonNull",
+            "lombok.Value",
+            "lombok.With",
+            "lombok.SneakyThrows",
+            "lombok.Cleanup",
+            "lombok.Synchronized",
+            "lombok.Singular",
+            "lombok.extern.slf4j.Slf4j",
+            "lombok.extern.log4j.Log4j",
+            "lombok.extern.log4j.Log4j2",
+            "lombok.extern.java.Log",
+            "lombok.extern.apachecommons.CommonsLog",
+            "lombok.experimental.SuperBuilder",
+            "lombok.experimental.Accessors",
+            "lombok.experimental.FieldDefaults",
+            "lombok.experimental.UtilityClass",
+            "lombok.experimental.Delegate",
+            "lombok.experimental.ExtensionMethod",
+            "org.springframework.web.bind.annotation.RequestBody",
+            "org.springframework.web.bind.annotation.RequestParam",
+            "org.springframework.web.bind.annotation.PathVariable",
+            "org.springframework.web.bind.annotation.RequestHeader",
+            "org.springframework.web.bind.annotation.CookieValue",
+            "org.springframework.web.bind.annotation.MatrixVariable",
+            "org.springframework.web.bind.annotation.ResponseBody",
+            "org.springframework.web.bind.annotation.ResponseStatus",
+            "org.springframework.web.bind.annotation.ExceptionHandler",
+            "org.springframework.web.bind.annotation.CrossOrigin",
+            "org.springframework.web.bind.annotation.ModelAttribute",
+            "org.springframework.web.bind.annotation.SessionAttribute",
+            "org.springframework.web.bind.annotation.SessionAttributes",
+            "org.springframework.web.bind.annotation.RequestAttribute",
+            "org.springframework.web.bind.annotation.RequestPart",
+            "org.springframework.web.bind.annotation.InitBinder",
+            "org.springframework.web.bind.annotation.BindParam",
+            "org.springframework.validation.annotation.Validated",
+            "org.springframework.format.annotation.DateTimeFormat",
+            "org.springframework.format.annotation.NumberFormat",
+            "org.springframework.data.jpa.repository.Query",
+            "org.springframework.data.jpa.repository.Modifying",
+            "org.springframework.data.jpa.repository.EntityGraph",
+            "org.springframework.data.jpa.repository.Lock",
+            "org.springframework.data.repository.query.Param",
+            "org.springframework.data.annotation.CreatedDate",
+            "org.springframework.data.annotation.LastModifiedDate",
+            "org.springframework.data.annotation.CreatedBy",
+            "org.springframework.data.annotation.LastModifiedBy",
+            "org.springframework.data.annotation.Id",
+            "org.springframework.data.annotation.Transient",
+            "org.springframework.data.annotation.Version",
+            "org.springframework.data.annotation.PersistenceCreator",
+            "org.mapstruct.Mapping",
+            "org.mapstruct.Mappings",
+            "org.mapstruct.BeanMapping",
+            "org.mapstruct.Named",
+            "org.mapstruct.AfterMapping",
+            "org.mapstruct.BeforeMapping",
+            "org.mapstruct.InheritInverseConfiguration",
+            "org.jspecify.annotations.NullMarked",
+            "org.jspecify.annotations.NullUnmarked",
+            "org.jspecify.annotations.NonNull",
+            "org.springframework.lang.NonNull",
+            "org.springframework.lang.NonNullApi",
+            "org.springframework.lang.NonNullFields",
+            "jakarta.annotation.Nullable",
+            "jakarta.annotation.Nonnull",
+            "javax.annotation.Nullable",
+            "javax.annotation.Nonnull",
+            "java.io.Serial");
 
     private SpringMechanismCatalog() {}
 
@@ -58,6 +170,61 @@ public final class SpringMechanismCatalog {
 
     static boolean isNonSpringMarker(String canonicalTypeKey) {
         return NON_SPRING_MARKER_KEYS.contains(canonicalTypeKey);
+    }
+
+    public static boolean isKnownNonSpringEcosystemAnnotation(String canonicalTypeKey) {
+        if (canonicalTypeKey == null) return false;
+        if (NON_SPRING_MARKER_KEYS.contains(canonicalTypeKey)) return true;
+        if (!BY_ANNOTATION_KEY.getOrDefault(canonicalTypeKey, List.of()).isEmpty()) return false;
+        String fqn = extractCanonicalTypeName(canonicalTypeKey);
+        return fqn != null && isKnownNonSpringEcosystemTypeName(fqn);
+    }
+
+    public static boolean isKnownNonSpringEcosystemTypeName(String fqn) {
+        if (fqn == null || fqn.isBlank()) return false;
+        if (NON_SPRING_ECOSYSTEM_TYPES.contains(fqn)) return true;
+        int lastDot = fqn.lastIndexOf('.');
+        if (lastDot <= 0) return false;
+        String pkg = fqn.substring(0, lastDot);
+        for (String prefix : NON_SPRING_ECOSYSTEM_PACKAGE_PREFIXES) {
+            if (pkg.equals(prefix) || pkg.startsWith(prefix + ".")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String extractCanonicalTypeName(String canonicalTypeKey) {
+        if (!canonicalTypeKey.startsWith("java:v1:")) return null;
+        try {
+            List<Object> parts = GraphJson.array(GraphJson.read(
+                    canonicalTypeKey.substring(8), new GraphJson.Limits(4096, 32, 1024)));
+            return extractTypeNameFromTuple(parts, 0);
+        } catch (IllegalArgumentException ignored) {
+            return null;
+        }
+    }
+
+    private static String extractTypeNameFromTuple(List<Object> parts, int depth) {
+        if (depth > 16 || parts.size() < 3) return null;
+        Object kind = parts.get(0);
+        if ("type".equals(kind) && parts.get(1) instanceof List<?> pkgList && parts.get(2) instanceof String name) {
+            StringBuilder sb = new StringBuilder();
+            for (Object seg : pkgList) {
+                if (!(seg instanceof String s)) return null;
+                if (!sb.isEmpty()) sb.append('.');
+                sb.append(s);
+            }
+            if (!sb.isEmpty()) sb.append('.');
+            sb.append(name);
+            return sb.toString();
+        }
+        if ("member-type".equals(kind) && parts.get(1) instanceof List<?> ownerList && parts.get(2) instanceof String name) {
+            @SuppressWarnings("unchecked")
+            String owner = extractTypeNameFromTuple((List<Object>) ownerList, depth + 1);
+            return owner == null ? null : owner + "." + name;
+        }
+        return null;
     }
 
     static boolean isBootAnnotationKey(String canonicalTypeKey) {

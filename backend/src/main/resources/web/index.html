@@ -19,7 +19,7 @@
 <link rel="stylesheet" href="/mcp-scip-hub.css">
 <link rel="stylesheet" href="/workbench-craft.css">
 <link rel="stylesheet" href="/wave3-workbench.css">
-<script defer src="/model.js"></script><script defer src="/evo-bus.js"></script><script defer src="/trust-badges.js"></script><script defer src="/lucian-components.js"></script><script defer src="/github-auth.js"></script><script defer src="/github-enterprise.js"></script><script defer src="/sandbox-setup.js"></script><script defer src="/repair-studio.js"></script><script defer src="/github-hub.js"></script><script defer src="/mcp-scip-hub.js"></script><script defer src="/community-advisory.js"></script><script defer src="/code-search.js"></script><script defer src="/webgl-graph-engine.js"></script><script defer src="/graph-canvas.js"></script><script defer src="/dsm-matrix.js"></script><script defer src="/vertical-trace.js"></script><script defer src="/wave3-workbench.js"></script><script defer src="/app.js"></script><script defer src="/ux.js"></script><script defer src="/sidebar-ux.js"></script>
+<script defer src="/model.js"></script><script defer src="/evo-bus.js"></script><script defer src="/trust-badges.js"></script><script defer src="/lucian-components.js"></script><script defer src="/github-auth.js"></script><script defer src="/github-enterprise.js"></script><script defer src="/sandbox-setup.js"></script><script defer src="/repair-studio.js"></script><script defer src="/github-hub.js"></script><script defer src="/mcp-scip-hub.js"></script><script defer src="/community-advisory.js"></script><script defer src="/code-search.js"></script><script defer src="/webgl-graph-engine.js"></script><script defer src="/graph-canvas.js?v=20261201b"></script><script defer src="/dsm-matrix.js"></script><script defer src="/vertical-trace.js"></script><script defer src="/wave3-workbench.js"></script><script defer src="/app.js?v=20261201b"></script><script defer src="/ux.js"></script><script defer src="/sidebar-ux.js"></script>
 </head>
 <body class="workbench-page">
 <a class="skip-link" href="#main">Skip to content</a>
@@ -82,35 +82,6 @@
 
     <span class="workbench-title">Repository analysis</span>
     <div class="topbar-actions">
-      <!-- Lucian UX/UI Prompt #471 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#471 -->
-      <div class="ux u471-inline" id="command-k-wrap">
-        <button id="command-palette-trigger" class="u471-b" type="button" aria-label="Open command palette" title="Command palette (Ctrl+K)">
-          <svg class="u471-ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 4.5 4.5"/></svg>
-          <span class="u471-l">Command</span>
-          <span class="u471-ks" aria-hidden="true">
-            <kbd class="u471-k"><span class="u471-t">Ctrl</span></kbd>
-            <kbd class="u471-k"><span class="u471-t">K</span></kbd>
-          </span>
-        </button>
-      </div>
-      <button id="header-mcp-trigger" class="button subtle evo-topbar-mcp-btn" type="button" aria-label="Connect AI Agent (MCP)" title="Connect AI Agent via MCP (Streamable HTTP 2025-11-25)">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2v4m0 12v4M4.93 4.93l2.83 2.83m8.48 8.48 2.83 2.83M2 12h4m12 0h4M4.93 19.07l2.83-2.83m8.48-8.48 2.83-2.83"/><circle cx="12" cy="12" r="3"/></svg>
-        <span class="evo-topbar-mcp-label">MCP</span>
-        <span class="evo-topbar-mcp-sub">AI Agent</span>
-      </button>
-      <details class="workbench-menu" id="workspace-tools" hidden>
-        <summary>Tools</summary>
-        <div class="workbench-menu-items">
-          <a id="open-comparison" href="#compare" hidden>Compare snapshots</a>
-          <a id="open-bridge-captures" href="#bridge-evidence" hidden>Captured connections</a>
-          <button type="button" id="open-wiki-dossier" class="text-button">Architecture Wiki / Dossier</button>
-          <button type="button" id="open-mcp-setup" class="text-button">Connect IDE (MCP)</button>
-          <button type="button" id="open-scip-upgrade" class="text-button">Upgrade Polyglot (SCIP)</button>
-        </div>
-      </details>
-      <button id="shortcuts-trigger" class="icon-button" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.2a2.6 2.6 0 0 1 5 .9c0 1.8-2.5 2.1-2.5 3.7"/><circle cx="12" cy="17.2" r=".7" fill="currentColor" stroke="none"/></svg>
-      </button>
       <!-- Lucian UX/UI Prompt #219 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#219 -->
       <button id="theme-toggle" class="icon-button u219-tg" aria-label="Switch theme" data-tooltip>
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
@@ -135,32 +106,20 @@
             <label class="control-field" id="analysis-mode-field" hidden>
               <span>Analysis depth</span>
               <select id="analysis-mode" aria-describedby="analysis-mode-note">
-                <option value="SYNTAX_FAST">Syntax-fast (&lt;10s, Tree-sitter + config)</option>
-                <option value="TOPOLOGY_FAST">Topology-fast (Polyglot + Compose/K8s)</option>
                 <option value="FAST_ARCHITECTURE" selected>Quick analysis</option>
                 <option value="FULL">Deep analysis</option>
               </select>
             </label>
-            <p id="analysis-mode-note" class="small muted" hidden>Quick analysis inventories the repository, prioritizes project code, and defers supported installed dependency trees and some Java details.</p>
-            <label class="control-field" id="projection-profile-field">
-              <span>Projection profile</span>
-              <select id="projection-profile" aria-describedby="projection-profile-note">
-                <option value="strict" selected>Strict Canonical (Direct Evidence)</option>
-                <option value="dfd-export">DFD Compatibility (Derived Flows)</option>
-              </select>
-            </label>
-            <p id="projection-profile-note" class="small muted">Strict Canonical emits direct evidence only; DFD Compatibility adds derived cross-service flows.</p>
-            <p id="artifact-recovery-note" class="small muted" hidden>Online recovery checks the dependency cache and fetches missing artifacts from approved repositories.</p>
-            <button id="analyze-force" class="button subtle" hidden disabled>Recompute</button>
+            <p id="analysis-mode-note" class="small muted" hidden>Quick analysis prioritizes project structure for fast results; Deep analysis runs full resolution.</p>
+            <button id="job-compare-prev" class="button subtle" type="button" hidden>Compare with earlier run</button>
             <button id="disconnect-repo" class="button subtle" type="button" hidden>Disconnect repository…</button>
           </div>
         </details>
       </div>
     </div>
 
-    <!-- Connected GitHub Hub Toolbar (Branch/Tag/PR selector + 1-click Compare PR + Enterprise Hub) -->
+    <!-- Connected GitHub Hub Toolbar (Branch/Tag/PR selector + 1-click Compare PR) -->
     <div id="github-hub-bar" class="github-hub-bar" hidden aria-label="GitHub repository controls"></div>
-    <div id="github-enterprise-drawer" class="gh-enterprise-drawer" hidden aria-label="Enterprise GitHub Hub"></div>
 
     <!-- Server and action feedback -->
     <div id="notice" class="notice" role="status" aria-live="polite" hidden style="margin:12px 24px 0;"></div>
@@ -178,13 +137,10 @@
           <details id="run-details">
             <summary>
               <span id="job-description" role="status"></span>
-              <span id="job-status-pill" class="u083-pill" hidden aria-hidden="true"></span>
-              <span id="job-profile-pill" class="evo-profile-pill" hidden></span>
               <span id="job-elapsed" class="run-elapsed" aria-hidden="true"></span>
               <span class="run-activity-label">Activity log</span>
             </summary>
             <div class="run-details-body">
-              <p id="job-mode" class="muted small" hidden></p>
               <div class="u454-wrap">
                 <i class="u454-tr" aria-hidden="true"><i id="job-step-track-fill"></i></i>
                 <ol id="job-events" class="job-events u454-l" aria-label="Analysis steps"></ol>
@@ -196,7 +152,6 @@
           <p id="job-connection" role="status" hidden></p>
         </div>
         <div class="run-summary-actions">
-          <button id="job-compare-prev" class="button subtle" type="button" hidden>Compare with Previous Snapshot →</button>
           <button id="cancel-job" class="button danger" hidden>Cancel run</button>
         </div>
       </div>
@@ -221,7 +176,7 @@
         <span class="u440-burst"><i style="--a:-60deg;--c:var(--ux-warn)"></i><i style="--a:-25deg;--c:var(--ux-mint)"></i><i style="--a:10deg;--c:var(--ux-accent-2)"></i><i style="--a:45deg;--c:var(--ux-warn)"></i><i style="--a:-95deg;--c:var(--ux-accent)"></i><i style="--a:80deg;--c:var(--ux-mint)"></i></span>
       </div>
       <h2>Connect a repository</h2>
-      <p class="muted">Use a local folder or a Git repository to explore dependencies and findings.</p>
+      <p class="muted">See how your code fits together and what needs attention.</p>
       <button class="u440-go ux u002-connect is-hero" data-action="connect">
         <span class="u002-fill" aria-hidden="true"></span>
         <span class="u002-label">Connect repository</span>
@@ -230,11 +185,6 @@
           <svg viewBox="0 0 24 24"><path d="M5 12h13M13 6l6 6-6 6"/></svg>
         </span>
       </button>
-      <div class="welcome-pillars" aria-label="Workspace highlights">
-        <span class="welcome-pillar">Local folder &amp; HTTPS Git</span>
-        <span class="welcome-pillar">Zero host execution</span>
-        <span class="welcome-pillar">Content-addressed evidence</span>
-      </div>
     </div>
 
     <!-- Analysis workspace -->
@@ -247,23 +197,23 @@
       <div class="analysis-toolbar">
         <div class="context-bar">
           <div class="context-bar-main">
-            <label for="context" class="sr-only">Analysis context</label>
+            <label for="context" class="sr-only">Analysis scope</label>
             <select id="context"></select>
             <!-- Lucian UX/UI Prompt #430 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#430 -->
             <div class="evo-context-bar ux" id="context-picker-shell" hidden>
-              <span class="evo-context-label" id="context-picker-label">Context</span>
+              <span class="evo-context-label" id="context-picker-label">Scope</span>
               <div class="ux u430 evo-u430" id="context-u430" hidden>
                 <div class="u430-w">
-                  <button type="button" class="u430-tr" id="context-picker-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="Browse and search analysis contexts">
+                  <button type="button" class="u430-tr" id="context-picker-trigger" aria-haspopup="listbox" aria-expanded="false" aria-label="Choose analysis scope">
                     <span class="u430-who"></span>
                     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>
                   </button>
                   <div class="u430-pop" id="context-picker-pop">
                     <label class="u430-s">
                       <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg>
-                      <input class="u430-q" id="context-picker-search" type="text" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-label="Search contexts" placeholder="Search contexts, modules, languages…" autocomplete="off" spellcheck="false">
+                      <input class="u430-q" id="context-picker-search" type="text" role="combobox" aria-expanded="false" aria-autocomplete="list" aria-label="Search scopes" placeholder="Search modules or languages…" autocomplete="off" spellcheck="false">
                     </label>
-                    <div class="u430-lb" id="context-picker-listbox" role="listbox" aria-label="Analysis contexts"></div>
+                    <div class="u430-lb" id="context-picker-listbox" role="listbox" aria-label="Analysis scopes"></div>
                   </div>
                 </div>
                 <p class="u430-live" id="context-picker-live" role="status"></p>
@@ -278,8 +228,6 @@
           <button role="tab" id="tab-overview" aria-controls="panel-overview" aria-selected="true" data-tab="overview">Overview</button>
           <button role="tab" id="tab-graph" aria-controls="architecture-views" aria-selected="false" tabindex="-1" data-tab="graph">Architecture</button>
           <button role="tab" id="tab-policy" aria-controls="review-views" aria-selected="false" tabindex="-1" data-tab="policy">Review</button>
-          <button role="tab" id="tab-evolution" aria-controls="panel-evolution" aria-selected="false" tabindex="-1" data-tab="evolution">Evolution Diff</button>
-          <button role="tab" id="tab-bridges" aria-controls="panel-bridges" aria-selected="false" tabindex="-1" data-tab="bridges">Cross-Service Bridges</button>
           <button role="tab" id="tab-architecture-chat" aria-controls="panel-architecture-chat" aria-selected="false" tabindex="-1" data-tab="architecture-chat" hidden>Chat</button>
         </nav>
       </div>
@@ -291,16 +239,9 @@
         <section role="tabpanel" id="architecture-views" aria-labelledby="tab-graph" data-view-group="graph" tabindex="0" hidden>
           <nav class="view-links" aria-label="Architecture views">
             <button type="button" id="view-graph" data-open-tab="graph">Dependency map</button>
-            <button type="button" id="view-dsm" data-open-tab="dsm">DSM Matrix</button>
-            <button type="button" id="view-vertical-trace" data-open-tab="vertical-trace">Vertical Trace</button>
             <button type="button" id="view-structure" data-open-tab="structure">Structure</button>
-            <button type="button" id="view-repomap" data-open-tab="repomap">RepoMap &amp; Source</button>
             <button type="button" id="view-connections" data-open-tab="connections">Connections</button>
-            <button type="button" id="view-advisory" data-open-tab="advisory">Docs, SQL &amp; IaC</button>
-            <button type="button" id="view-compose" data-open-tab="compose">Compose Query</button>
-            <button type="button" id="view-tacit-memory" data-open-tab="tacit-memory">Tacit Memory</button>
             <button type="button" id="view-spring" data-open-tab="spring" data-spring-view hidden>Spring wiring</button>
-            <button type="button" id="view-configurations" data-open-tab="configurations" data-spring-view hidden>Configurations</button>
           </nav>
           <!-- Lucian UX/UI Prompt #027 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#027 -->
           <form id="search-form" class="search-bar ux u027-search" hidden>
@@ -316,33 +257,23 @@
             <button class="button u027-submit" type="submit">Search</button>
           </form>
           <section id="panel-graph" aria-labelledby="view-graph" data-group-panel hidden></section>
-          <section id="panel-dsm" aria-labelledby="view-dsm" data-group-panel hidden></section>
-          <section id="panel-vertical-trace" aria-labelledby="view-vertical-trace" data-group-panel hidden></section>
           <section id="panel-structure" aria-labelledby="view-structure" data-group-panel hidden></section>
-          <section id="panel-repomap" aria-labelledby="view-repomap" data-group-panel hidden></section>
           <section id="panel-connections" aria-labelledby="view-connections" data-group-panel hidden></section>
-          <section id="panel-advisory" aria-labelledby="view-advisory" data-group-panel hidden></section>
-          <section id="panel-compose" aria-labelledby="view-compose" data-group-panel hidden></section>
-          <section id="panel-tacit-memory" aria-labelledby="view-tacit-memory" data-group-panel hidden></section>
           <section id="panel-spring" aria-labelledby="view-spring" data-group-panel hidden></section>
-          <section id="panel-configurations" aria-labelledby="view-configurations" data-group-panel hidden></section>
         </section>
         <section role="tabpanel" id="review-views" aria-labelledby="tab-policy" data-view-group="policy" tabindex="0" hidden>
           <nav class="view-links" aria-label="Review views">
             <button type="button" id="view-policy" data-open-tab="policy">Findings</button>
-            <button type="button" id="view-coverage" data-open-tab="coverage">Gaps &amp; Coverage</button>
-            <button type="button" id="view-metrics" data-open-tab="metrics">Score &amp; metrics</button>
+            <button type="button" id="view-metrics" data-open-tab="metrics">Metrics</button>
             <button type="button" id="view-impact" data-open-tab="impact">Change impact</button>
-            <button type="button" id="view-insights" data-open-tab="insights" hidden>Insights</button>
+            <button type="button" id="view-coverage" data-open-tab="coverage" hidden>Analysis limits</button>
           </nav>
           <section id="panel-policy" aria-labelledby="view-policy" data-group-panel hidden></section>
-          <section id="panel-coverage" aria-labelledby="view-coverage" data-group-panel hidden></section>
           <section id="panel-metrics" aria-labelledby="view-metrics" data-group-panel hidden></section>
-          <section id="panel-insights" aria-labelledby="view-insights" data-group-panel hidden></section>
           <section id="panel-impact" aria-labelledby="view-impact" data-group-panel hidden></section>
+          <section id="panel-coverage" aria-labelledby="view-coverage" data-group-panel hidden></section>
+          <section id="panel-rules" aria-label="Architecture rules" data-group-panel hidden></section>
         </section>
-        <section role="tabpanel" id="panel-evolution" aria-labelledby="tab-evolution" tabindex="0" hidden></section>
-        <section role="tabpanel" id="panel-bridges" aria-labelledby="tab-bridges" tabindex="0" hidden></section>
         <section role="tabpanel" id="panel-architecture-chat" aria-labelledby="tab-architecture-chat" tabindex="0" hidden></section>
       </div>
     </section>
@@ -369,34 +300,6 @@
   </div>
 </dialog>
 
-<!-- Keyboard shortcut overlay -->
-<div class="shortcut-overlay" id="shortcut-overlay" hidden role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
-  <div class="shortcut-panel">
-    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:16px;">
-      <h3 style="margin:0;">Keyboard shortcuts</h3>
-      <button class="icon-button" id="shortcut-overlay-close" aria-label="Close">×</button>
-    </div>
-    <div class="shortcut-list">
-      <kbd>/</kbd><span>Focus search</span>
-      <kbd>Ctrl+K</kbd><span>Command palette</span>
-      <kbd>O</kbd><span>Overview tab</span>
-      <kbd>G</kbd><span>Dependency graph</span>
-      <kbd>S</kbd><span>Structure explorer</span>
-      <kbd>P</kbd><span>RepoMap &amp; captured source</span>
-      <kbd>R</kbd><span>Findings &amp; repair</span>
-      <kbd>V</kbd><span>Gaps &amp; coverage inspector</span>
-      <kbd>M</kbd><span>Score &amp; metrics</span>
-      <kbd>A</kbd><span>AI architecture chat</span>
-      <kbd>C</kbd><span>Focus context selector</span>
-      <kbd>[</kbd><span>Toggle sidebar rail</span>
-      <kbd>F</kbd><span>Fullscreen graph</span>
-      <kbd>?</kbd><span>Toggle this overlay</span>
-      <kbd>Esc</kbd><span>Close dialogs / panels</span>
-    </div>
-    <p class="small muted" style="margin-top:16px;margin-bottom:0;">Shortcuts active when not in a text field.</p>
-  </div>
-</div>
-
 <!-- Lucian UX/UI Prompt #450 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#450 -->
 <button id="back-to-top" type="button" class="ux u450-top is-hide" tabindex="-1" aria-label="Back to top" title="Back to top">
   <svg class="rg" viewBox="0 0 44 44" aria-hidden="true"><circle class="tr" cx="22" cy="22" r="19.5"/><circle class="pr" cx="22" cy="22" r="19.5"/></svg>
@@ -415,20 +318,19 @@
   <div class="dialog-heading">
     <div>
       <p class="eyebrow" style="margin-bottom:4px;">Source</p>
-      <h2 id="connect-title">Connect your code</h2>
+      <h2 id="connect-title">Connect repository</h2>
     </div>
     <button type="button" class="icon-button" data-close="connect-dialog" aria-label="Close">×</button>
   </div>
   <div id="connect-mode-tabs" class="gh-connect-tabs" role="tablist" aria-label="Connect source mode" hidden>
-    <button type="button" id="connect-tab-manual" class="gh-connect-tab is-active" role="tab" aria-selected="true" data-connect-tab="manual">URL or Local Folder</button>
-    <button type="button" id="connect-tab-github" class="gh-connect-tab" role="tab" aria-selected="false" data-connect-tab="github">GitHub Repositories</button>
+    <button type="button" id="connect-tab-manual" class="gh-connect-tab is-active" role="tab" aria-selected="true" data-connect-tab="manual">GitHub URL</button>
+    <button type="button" id="connect-tab-github" class="gh-connect-tab" role="tab" aria-selected="false" data-connect-tab="github">My GitHub Repos</button>
   </div>
   <div id="connect-repo-browser" class="gh-repo-browser" hidden></div>
 <form id="connect-form">
-  <div id="connect-github-auth" class="gh-auth-pill" hidden style="margin-bottom:12px;"></div>
-  <label for="repository-source">Repository location</label>
-  <input id="repository-source" required maxlength="4096" placeholder="C:/projects/my-app  or  https://github.com/owner/repo  or  PR URL" aria-describedby="source-help" autocomplete="off">
-  <p id="source-help" class="muted small" style="margin-top:5px;">Local folder, GitHub URL, owner/repo, or GitHub PR URL. Source is never executed on the host.</p>
+  <label for="repository-source">Repository URL or owner/repo</label>
+  <input id="repository-source" required maxlength="4096" placeholder="https://github.com/owner/repo  or  owner/repo" aria-describedby="source-help" autocomplete="off">
+  <p id="source-help" class="muted small" style="margin-top:5px;">Paste a GitHub URL (e.g. https://github.com/owner/repo) or owner/repo.</p>
   <div id="connect-smart-preview" class="gh-intake-preview" hidden></div>
   <div id="connect-ref-box" class="gh-ref-box" hidden>
     <label for="connect-ref-select">Branch, Tag, or Open Pull Request</label>
@@ -436,27 +338,9 @@
     <p id="connect-ref-status" class="small muted" style="margin:0;"></p>
     <label id="connect-pr-compare-wrap" class="gh-confirm-check" hidden>
       <input id="connect-pr-compare" type="checkbox">
-      <span>Run 1-click Compare PR (Base vs Head) after connecting</span>
+      <span>Compare PR changes after connecting</span>
     </label>
   </div>
-  <label class="gh-auto-policy-row">
-    <input id="connect-auto-policy" type="checkbox" checked>
-    <span>Auto-detect architecture rules (recommended when Policy YAML is empty)</span>
-  </label>
-  <label class="control-field evo-connect-profile-field" id="connect-projection-profile-field" for="connect-projection-profile">
-    <span>Projection profile</span>
-    <select id="connect-projection-profile">
-      <option value="strict" selected>Strict Canonical (Direct Evidence)</option>
-      <option value="dfd-export">DFD Compatibility (Derived Flows)</option>
-    </select>
-  </label>
-  <details id="policy-settings" style="margin-top:14px;">
-    <summary>Architecture rules &amp; scoring <span class="muted small">(optional custom YAML)</span></summary>
-    <label for="repository-policy" style="margin-top:10px;">Policy YAML</label>
-    <div id="policy-presets" class="preset-chips" aria-label="Policy templates"></div>
-    <textarea id="repository-policy" rows="5" maxlength="8192" placeholder="Paste architecture policy YAML or choose a preset"></textarea>
-    <button id="policy-example" class="text-button" type="button" style="font-size:11px;">Insert cycle-check example</button>
-  </details>
   <p id="connect-error" class="form-error" role="alert" hidden></p>
   <div class="dialog-actions">
     <button type="button" class="button" data-close="connect-dialog">Cancel</button>
@@ -465,23 +349,23 @@
 </form>
 </dialog>
 
-<!-- Multi-User Sign-In / Create Account Dialog -->
+<!-- GitHub Sign-In Dialog -->
 <dialog id="github-auth-dialog" aria-labelledby="github-auth-title">
   <div class="dialog-heading gh-auth-dialog-head">
     <div class="gh-dialog-brand-row">
       <img src="/logo.svg" alt="" class="gh-card-logo-sm" loading="lazy">
-      <h2 id="github-auth-title">Sign in to Evo</h2>
+      <h2 id="github-auth-title">Connect GitHub</h2>
     </div>
     <button type="button" class="icon-button" data-close="github-auth-dialog" aria-label="Close">×</button>
   </div>
   <div id="github-auth-dialog-body"></div>
 </dialog>
 
-<!-- Account, Team Administration & In-App GitHub OAuth Setup Dialog -->
+<!-- Workspace Settings Dialog -->
 <dialog id="workspace-account-dialog" aria-labelledby="workspace-account-title">
   <div class="dialog-heading">
     <div>
-      <p class="eyebrow" style="margin-bottom:4px;">Account &amp; Workspace Settings</p>
+      <p class="eyebrow" style="margin-bottom:4px;">Settings</p>
       <h2 id="workspace-account-title">Workspace Settings</h2>
     </div>
     <button type="button" class="icon-button" data-close="workspace-account-dialog" aria-label="Close">×</button>
@@ -489,84 +373,17 @@
   <div id="workspace-account-body"></div>
 </dialog>
 
-<!-- RAM-Only GitHub Session PAT Dialog -->
-<dialog id="github-session-dialog" aria-labelledby="github-session-title">
-<form id="github-session-pat-form" autocomplete="off">
-  <div class="dialog-heading">
-    <div>
-      <p class="eyebrow" style="margin-bottom:4px;">GitHub Authentication</p>
-      <h2 id="github-session-title">Session Personal Access Token</h2>
-    </div>
-    <button type="button" class="icon-button" data-close="github-session-dialog" aria-label="Close">×</button>
-  </div>
-  <div class="gh-ram-notice">
-    <strong>Stored in server RAM only:</strong> never written to disk, browser storage, logs, or Git config. Automatically cleared when the server stops or when you click Clear.
-  </div>
-  <p id="github-session-pat-status" class="small muted"></p>
-  <label for="github-session-pat-input">GitHub Personal Access Token</label>
-  <input id="github-session-pat-input" type="password" autocomplete="off" spellcheck="false" maxlength="512" placeholder="ghp_… or github_pat_…">
-  <p id="github-session-pat-error" class="form-error" role="alert" hidden></p>
-  <div class="dialog-actions">
-    <button type="button" id="github-session-pat-clear" class="button danger" hidden>Clear token</button>
-    <button type="button" class="button" data-close="github-session-dialog">Cancel</button>
-    <button type="submit" id="github-session-pat-save" class="button primary">Activate in RAM</button>
-  </div>
-</form>
-</dialog>
-
 <dialog id="disconnect-dialog" aria-labelledby="disconnect-title">
   <form id="disconnect-form">
     <div class="dialog-heading"><h2 id="disconnect-title">Disconnect repository?</h2></div>
     <p id="disconnect-repo-name" class="dialog-repository"></p>
-    <p class="muted">Removes this connection from Workbench. Saved analysis history and files on disk remain available.</p>
+    <p class="muted">Removes this repository from the current workspace list.</p>
     <p id="disconnect-error" class="form-error" role="alert" hidden></p>
     <div class="dialog-actions">
       <button type="button" class="button" data-close="disconnect-dialog">Cancel</button>
       <button id="disconnect-confirm" class="button danger" type="submit">Disconnect</button>
     </div>
   </form>
-</dialog>
-
-<!-- Architecture Wiki / Dossier Dialog -->
-<dialog id="wiki-dossier-dialog" class="evo-wide-dialog" aria-labelledby="wiki-dossier-title">
-  <div class="evo-dialog-inner">
-    <div class="dialog-heading">
-      <div>
-        <p class="eyebrow evo-dialog-eyebrow">Deterministic Offline Export</p>
-        <h2 id="wiki-dossier-title">Architecture Wiki &amp; Dossier</h2>
-      </div>
-      <button type="button" class="icon-button" data-close="wiki-dossier-dialog" aria-label="Close Wiki Dossier">×</button>
-    </div>
-    <div id="wiki-dossier-body"></div>
-  </div>
-</dialog>
-
-<!-- IDE / MCP Quick-Connect Studio Dialog -->
-<dialog id="mcp-setup-dialog" class="evo-wide-dialog evo-hub-dialog" aria-labelledby="mcp-setup-title">
-  <div class="evo-dialog-inner">
-    <div class="dialog-heading">
-      <div>
-        <p class="eyebrow evo-dialog-eyebrow">Model Context Protocol (MCP)</p>
-        <h2 id="mcp-setup-title">Connect IDE &amp; AI Coding Agents</h2>
-      </div>
-      <button type="button" class="icon-button" data-close="mcp-setup-dialog" aria-label="Close MCP Setup">×</button>
-    </div>
-    <div id="mcp-setup-body"></div>
-  </div>
-</dialog>
-
-<!-- SCIP Polyglot Semantic Upgrade Drawer -->
-<dialog id="scip-upgrade-dialog" class="evo-wide-dialog evo-hub-dialog" aria-labelledby="scip-upgrade-title">
-  <div class="evo-dialog-inner">
-    <div class="dialog-heading">
-      <div>
-        <p class="eyebrow evo-dialog-eyebrow">Polyglot Compiler-Tier Precision</p>
-        <h2 id="scip-upgrade-title">Upgrade Polyglot (SCIP)</h2>
-      </div>
-      <button type="button" class="icon-button" data-close="scip-upgrade-dialog" aria-label="Close SCIP Upgrade Drawer">×</button>
-    </div>
-    <div id="scip-upgrade-body"></div>
-  </div>
 </dialog>
 
 <!-- Inspector Dialog -->
@@ -580,7 +397,7 @@
   </div>
   <div id="inspector-body"></div>
   <div class="dialog-actions">
-    <button id="download-details" class="button">Download JSON</button>
+    <button id="download-details" class="button" hidden>Download JSON</button>
     <button class="button primary" data-close="inspector">Done</button>
   </div>
 </dialog>

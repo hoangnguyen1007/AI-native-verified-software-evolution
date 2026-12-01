@@ -581,6 +581,99 @@ final class Wave3LastMileChasmTest {
         }
     }
 
+    @Test
+    void wave3TruthRegionPreservesIncompleteUnknownBigIntegerCountsHonestSpelAndSymbolicTraceWitnesses() {
+        var repo = new RepositoryIdentity("repository:" + id("contract-repo"));
+        var snap = SnapshotIdentity.from(repo, ContentDigest.sha256Utf8("contract-snap"));
+        String rootCtx = snap.value();
+        String springCtx = "spring:" + id("contract-spring");
+        var snapEv = GraphEvidence.capture("repository.snapshot", Map.of("snapshot", snap));
+        var evidence = new ArrayList<GraphEvidence>();
+        var nodes = new ArrayList<KnowledgeGraph.Node>();
+        evidence.add(snapEv);
+
+        // 1. Incomplete explicit region: 1 trueWorld, 0 falseWorlds, enumerationComplete=false -> MUST stay UNKNOWN!
+        String incId = id("region-incomplete");
+        var incEv = GraphEvidence.capture("spring.explicit-region", Map.of(
+                "encoding", "explicit-worlds-m4d-v1",
+                "region", Map.of(
+                        "fact", Map.of("identity", id("fact-incomplete")),
+                        "trueWorlds", List.of("w1"),
+                        "falseWorlds", List.of(),
+                        "unknownWorlds", List.of(),
+                        "feasibility", Map.of(
+                                "status", "FEASIBLE",
+                                "enumerationComplete", false,
+                                "feasibleWorlds", 1,
+                                "unknownFeasibilityWorlds", 0,
+                                "declaredAssignments", 8),
+                        "classification", "UNKNOWN")));
+        evidence.add(incEv);
+        nodes.add(new KnowledgeGraph.Node(incId, springCtx, "TRUTH_REGION", List.of(incEv.identity())));
+
+        // 2. Symbolic region with BigInteger > Long.MAX_VALUE (2^70) + non-numeric SpEL + symbolic-trace witness
+        var hugeCount = java.math.BigInteger.ONE.shiftLeft(70);
+        String trueFormulaId = id("formula-true-70");
+        String symId = id("region-huge");
+        var symEv = GraphEvidence.capture("spring.symbolic-region", Map.of(
+                "encoding", "symbolic-dag-m4u.2-v1",
+                "region", Map.of(
+                        "fact", Map.of("identity", id("fact-huge")),
+                        "trueRegion", trueFormulaId,
+                        "falseRegion", id("formula-false-70"),
+                        "classification", "MAY",
+                        "mayExposureRatio", new java.math.BigDecimal("0.25"),
+                        "validWorldCount", hugeCount,
+                        "predicate", "#{systemProperties['mode'] == 'prod'} // spelHelperBean")));
+        evidence.add(symEv);
+        nodes.add(new KnowledgeGraph.Node(symId, springCtx, "TRUTH_REGION", List.of(symEv.identity())));
+
+        // Symbolic trace matching trueFormulaId
+        var traceEv = GraphEvidence.capture("spring.symbolic-trace", Map.of(
+                "region", trueFormulaId,
+                "replayed", true,
+                "representative", Map.of(
+                        "baseline", List.of(Map.of(
+                                "variable", Map.of("name", "routing.fallback.enabled"),
+                                "value", Map.of("value", "true"))))));
+        evidence.add(traceEv);
+
+        var graph = new KnowledgeGraph(
+                snap,
+                List.of(
+                        new KnowledgeGraph.Context(rootCtx, snap, Optional.empty(), snapEv.identity()),
+                        new KnowledgeGraph.Context(springCtx, snap,
+                                Optional.of(new AnalysisIdentity("analysis:" + id("contract-analysis"))),
+                                snapEv.identity())),
+                nodes,
+                List.of(),
+                evidence);
+
+        var view = Wave3QueryHelpers.buildSpringTruthRegionsView(graph, springCtx, null, 25);
+        @SuppressWarnings("unchecked")
+        var regions = (List<Map<String, Object>>) view.get("regions");
+        assertEquals(2, regions.size());
+
+        var incRow = regions.stream().filter(r -> incId.equals(r.get("identity"))).findFirst().orElseThrow();
+        assertEquals("UNKNOWN", incRow.get("truth"), "Incomplete enumeration must never be promoted to MUST");
+        assertEquals(Boolean.FALSE, incRow.get("enumerationComplete"));
+        assertNull(incRow.get("mayExposureRatio"), "UNKNOWN incomplete region must not emit exposure ratio");
+
+        var symRow = regions.stream().filter(r -> symId.equals(r.get("identity"))).findFirst().orElseThrow();
+        assertEquals("MAY", symRow.get("truth"));
+        assertEquals(hugeCount, symRow.get("validWorldCount"), "Exact BigInteger must not be truncated to long");
+        assertEquals(hugeCount.toString(), symRow.get("validWorldCountExact"));
+        assertEquals(Boolean.TRUE, symRow.get("spelExpression"));
+        assertEquals(Boolean.FALSE, symRow.get("spelPbLowered"),
+                "Non-numeric SpEL and identifier containing 'spel' must not be marked spelPbLowered");
+        @SuppressWarnings("unchecked")
+        var minimalWitness = (Map<String, Object>) symRow.get("minimalWitness");
+        assertNotNull(minimalWitness, "Symbolic trace should populate minimalWitness");
+        @SuppressWarnings("unchecked")
+        var assign = (Map<String, Object>) minimalWitness.get("assignment");
+        assertEquals("true", assign.get("routing.fallback.enabled"));
+    }
+
     private static void addDependsEdge(QueryFixture fx, String from, String to) {
         fx.addEdge(from, to);
     }

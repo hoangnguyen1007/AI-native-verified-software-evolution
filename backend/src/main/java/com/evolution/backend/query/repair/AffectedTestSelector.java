@@ -413,6 +413,12 @@ public final class AffectedTestSelector {
                 || "java.overrides".equals(edgeKind);
     }
 
+    public enum CalibrationStatus {
+        EVALUATED,
+        MISSING_TRACE,
+        NO_AFFECTED_TESTS_IN_TRACE
+    }
+
     /**
      * Real-trace calibration audit report comparing {@link AffectedTestSelector} against per-test
      * execution traces (e.g. JaCoCo per-test coverage collected inside Tier-1 container, WP4.1).
@@ -426,7 +432,9 @@ public final class AffectedTestSelector {
             double recallPercent,
             double precisionPercent,
             double reductionPercent,
-            boolean safe) {
+            boolean safe,
+            CalibrationStatus status,
+            boolean evaluable) {
         public RtsCalibrationReport {
             selectionMode = Objects.requireNonNull(selectionMode, "selectionMode");
             groundTruthAffectedTests = Collections.unmodifiableSet(new TreeSet<>(
@@ -435,6 +443,23 @@ public final class AffectedTestSelector {
                     selectedTests == null ? Set.of() : selectedTests));
             missedTests = Collections.unmodifiableSet(new TreeSet<>(
                     missedTests == null ? Set.of() : missedTests));
+            status = status == null ? CalibrationStatus.EVALUATED : status;
+        }
+
+        public RtsCalibrationReport(
+                SelectionMode selectionMode,
+                Set<String> groundTruthAffectedTests,
+                Set<String> selectedTests,
+                Set<String> missedTests,
+                double missedTestRatePercent,
+                double recallPercent,
+                double precisionPercent,
+                double reductionPercent,
+                boolean safe) {
+            this(selectionMode, groundTruthAffectedTests, selectedTests, missedTests,
+                    missedTestRatePercent, recallPercent, precisionPercent, reductionPercent, safe,
+                    CalibrationStatus.EVALUATED,
+                    groundTruthAffectedTests != null && !groundTruthAffectedTests.isEmpty());
         }
     }
 
@@ -479,17 +504,32 @@ public final class AffectedTestSelector {
                 selected.add(st.testClass());
             }
         }
+        if (allObservedTests.isEmpty()) {
+            return new RtsCalibrationReport(
+                    selection.mode(), Set.of(), selected, Set.of(),
+                    0.0, 0.0, 0.0, 0.0, false,
+                    CalibrationStatus.MISSING_TRACE, false);
+        }
+        if (groundTruth.isEmpty()) {
+            int totalObserved = Math.max(allObservedTests.size(), selection.totalTestClasses());
+            double reduction = totalObserved > 0
+                    ? BigDecimal.valueOf(100.0 * Math.max(0, totalObserved - selected.size()) / totalObserved)
+                    .setScale(2, RoundingMode.HALF_UP).doubleValue()
+                    : 0.0;
+            return new RtsCalibrationReport(
+                    selection.mode(), Set.of(), selected, Set.of(),
+                    0.0, 0.0, 0.0, reduction, selection.mode() == SelectionMode.FULL_SUITE,
+                    CalibrationStatus.NO_AFFECTED_TESTS_IN_TRACE, false);
+        }
         var missed = new TreeSet<String>(groundTruth);
         missed.removeAll(selected);
 
         int tp = groundTruth.size() - missed.size();
-        double missedRate = groundTruth.isEmpty() ? 0.0
-                : BigDecimal.valueOf(100.0 * missed.size() / groundTruth.size())
+        double missedRate = BigDecimal.valueOf(100.0 * missed.size() / groundTruth.size())
                 .setScale(2, RoundingMode.HALF_UP).doubleValue();
-        double recall = groundTruth.isEmpty() ? 100.0
-                : BigDecimal.valueOf(100.0 * tp / groundTruth.size())
+        double recall = BigDecimal.valueOf(100.0 * tp / groundTruth.size())
                 .setScale(2, RoundingMode.HALF_UP).doubleValue();
-        double precision = selected.isEmpty() ? (groundTruth.isEmpty() ? 100.0 : 0.0)
+        double precision = selected.isEmpty() ? 0.0
                 : BigDecimal.valueOf(100.0 * tp / selected.size())
                 .setScale(2, RoundingMode.HALF_UP).doubleValue();
         int totalObserved = Math.max(allObservedTests.size(), selection.totalTestClasses());
@@ -499,7 +539,8 @@ public final class AffectedTestSelector {
                 : 0.0;
         return new RtsCalibrationReport(
                 selection.mode(), groundTruth, selected, missed,
-                missedRate, recall, precision, reduction, missed.isEmpty());
+                missedRate, recall, precision, reduction, missed.isEmpty(),
+                CalibrationStatus.EVALUATED, true);
     }
 
     private static String extractBeanScopeFromNode(KnowledgeGraph graph, KnowledgeGraph.Node node) {

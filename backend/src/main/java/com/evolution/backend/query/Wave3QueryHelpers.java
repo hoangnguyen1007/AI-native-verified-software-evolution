@@ -1,9 +1,11 @@
 package com.evolution.backend.query;
 
+import com.evolution.analysis.contract.common.ContentDigest;
 import com.evolution.analysis.graph.GraphJson;
 import com.evolution.analysis.graph.KnowledgeGraph;
 import com.evolution.analysis.javaparser.slice.JavaMethodSlicer;
 import com.evolution.analysis.polyglot.FailCloseResilienceAnalyzer;
+import com.evolution.analysis.spring.condition.ConditionEvidenceLowering;
 import com.evolution.analysis.spring.universal.SpringAopMetadataExtractor;
 import com.evolution.analysis.spring.universal.SpringProxyTrapDetector;
 import com.evolution.analysis.treesitter.GoErrorPropagationSummarizer;
@@ -21,6 +23,7 @@ import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.ThisExpr;
 
 import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.math.RoundingMode;
 import java.util.*;
 
@@ -48,8 +51,15 @@ public final class Wave3QueryHelpers {
         Objects.requireNonNull(graph, "graph");
         var contexts = selectContexts(graph, requestedContext);
         var witnessByRegion = new LinkedHashMap<String, List<Map<String, Object>>>();
+        var symbolicTraceByFormula = new LinkedHashMap<String, Map<String, Object>>();
+        var symbolicTraceByTrueFact = new LinkedHashMap<String, Map<String, Object>>();
+        var symbolicTraceByFalseFact = new LinkedHashMap<String, Map<String, Object>>();
         var conditionByExprOrId = new LinkedHashMap<String, Map<String, Object>>();
         var factById = new LinkedHashMap<String, Map<String, Object>>();
+        var candidateById = new LinkedHashMap<String, Map<String, Object>>();
+        var regEventToCandidate = new LinkedHashMap<String, String>();
+        var candidateToConditionIds = new LinkedHashMap<String, List<String>>();
+        var regionToFactId = new LinkedHashMap<String, String>();
         var rawRegions = new ArrayList<Map<String, Object>>();
 
         for (String ctx : contexts) {
@@ -59,11 +69,28 @@ public final class Wave3QueryHelpers {
                     case "CONFIGURATION_WITNESS" -> collectWitness(graph, node, witnessByRegion);
                     case "CONFIGURATION_CONDITION" -> collectCondition(graph, node, conditionByExprOrId);
                     case "CONDITIONAL_FACT" -> collectConditionalFact(graph, node, factById);
+                    case "BEAN_DEFINITION_CANDIDATE" -> collectCandidate(graph, node, candidateById);
+                    case "REGISTRATION_EVENT" -> collectRegistrationEvent(graph, node, regEventToCandidate);
                     case "TRUTH_REGION" -> collectTruthRegion(graph, ctx, node, rawRegions);
                     default -> {}
                 }
             }
+            for (var edge : graph.edges(ctx)) {
+                if ("spring.has-condition".equals(edge.kind())) {
+                    String candId = regEventToCandidate.get(edge.source());
+                    if (candId != null && !candId.isEmpty()) {
+                        for (String condId : edge.target().identities()) {
+                            candidateToConditionIds.computeIfAbsent(candId, k -> new ArrayList<>()).add(condId);
+                        }
+                    }
+                } else if ("spring.has-truth-region".equals(edge.kind())) {
+                    for (String tgt : edge.target().identities()) {
+                        regionToFactId.putIfAbsent(tgt, edge.source());
+                    }
+                }
+            }
         }
+        collectSymbolicTraces(graph, symbolicTraceByFormula, symbolicTraceByTrueFact, symbolicTraceByFalseFact);
 
         var regions = new ArrayList<Map<String, Object>>();
         int mustCount = 0;
@@ -87,10 +114,18 @@ public final class Wave3QueryHelpers {
             }
             String id = str(r.get("identity"));
             String factId = str(r.get("factId"));
+            if (factId.isEmpty()) {
+                factId = regionToFactId.getOrDefault(id, "");
+            }
             var enriched = new LinkedHashMap<String, Object>(r);
+            enriched.put("factId", factId);
+            String definitionId = str(r.get("definitionId"));
             if (!factId.isEmpty() && factById.containsKey(factId)) {
-                enriched.put("fact", factById.get(factId));
                 var f = factById.get(factId);
+                enriched.put("fact", f);
+                if (!str(f.get("definition")).isEmpty()) {
+                    definitionId = str(f.get("definition"));
+                }
                 if (str(enriched.get("predicate")).isEmpty() && !str(f.get("predicate")).isEmpty()) {
                     enriched.put("predicate", str(f.get("predicate")));
                 }
@@ -99,8 +134,36 @@ public final class Wave3QueryHelpers {
                     enriched.put("startLine", f.get("startLine"));
                 }
             }
+            if (!definitionId.isEmpty() && candidateById.containsKey(definitionId)) {
+                var cand = candidateById.get(definitionId);
+                if (!str(cand.get("beanName")).isEmpty()) {
+                    enriched.putIfAbsent("beanName", cand.get("beanName"));
+                }
+                if (!str(cand.get("beanType")).isEmpty()) {
+                    enriched.putIfAbsent("beanType", cand.get("beanType"));
+                }
+            }
             var cond = conditionByExprOrId.get(factId);
-            if (cond != null) {
+            if (cond == null && !definitionId.isEmpty()) {
+                var linkedConds = candidateToConditionIds.getOrDefault(definitionId, List.of());
+                if (!linkedConds.isEmpty()) {
+                    var summaries = new ArrayList<String>();
+                    boolean anySpelPb = false;
+                    for (String cid : linkedConds) {
+                        var c = conditionByExprOrId.get(cid);
+                        if (c == null) continue;
+                        String p = str(c.get("predicate"));
+                        if (!p.isEmpty()) summaries.add(p);
+                        if (Boolean.TRUE.equals(c.get("spelPbLowered"))) anySpelPb = true;
+                    }
+                    if (!summaries.isEmpty() && str(enriched.get("predicate")).isEmpty()) {
+                        enriched.put("predicate", String.join(" && ", summaries));
+                    }
+                    if (anySpelPb) {
+                        enriched.put("spelPbLowered", true);
+                    }
+                }
+            } else if (cond != null) {
                 if (str(enriched.get("predicate")).isEmpty()) {
                     enriched.put("predicate", cond.getOrDefault("predicate", ""));
                 }
@@ -108,13 +171,38 @@ public final class Wave3QueryHelpers {
                     enriched.put("spelPbLowered", true);
                 }
             }
+            if (!Boolean.TRUE.equals(enriched.get("spelPbLowered"))) {
+                String finalPred = str(enriched.get("predicate"));
+                if (!finalPred.isEmpty() && isProvenSpelPbThreshold(finalPred)) {
+                    enriched.put("spelPbLowered", true);
+                }
+            }
             if (Boolean.TRUE.equals(enriched.get("spelPbLowered"))) {
                 spelPbLoweredCount++;
             }
-            var witnesses = witnessByRegion.getOrDefault(id, List.of());
+            var witnesses = new ArrayList<Map<String, Object>>(witnessByRegion.getOrDefault(id, List.of()));
+            if (witnesses.isEmpty()) {
+                String trueFormula = str(enriched.get("trueFormula"));
+                String falseFormula = str(enriched.get("falseFormula"));
+                if (!trueFormula.isEmpty() && symbolicTraceByFormula.containsKey(trueFormula)) {
+                    witnesses.add(symbolicTraceByFormula.get(trueFormula));
+                }
+                if (!falseFormula.isEmpty() && symbolicTraceByFormula.containsKey(falseFormula)) {
+                    witnesses.add(symbolicTraceByFormula.get(falseFormula));
+                }
+                if (witnesses.isEmpty() && !factId.isEmpty()) {
+                    if (symbolicTraceByTrueFact.containsKey(factId)) {
+                        witnesses.add(symbolicTraceByTrueFact.get(factId));
+                    }
+                    if (("MAY".equals(truth) || "NEVER".equals(truth))
+                            && symbolicTraceByFalseFact.containsKey(factId)) {
+                        witnesses.add(symbolicTraceByFalseFact.get(factId));
+                    }
+                }
+            }
             if (!witnesses.isEmpty()) {
                 enriched.put("minimalWitness", witnesses.getFirst());
-                enriched.put("witnesses", witnesses.size() > 4 ? witnesses.subList(0, 4) : witnesses);
+                enriched.put("witnesses", witnesses.size() > 4 ? List.copyOf(witnesses.subList(0, 4)) : List.copyOf(witnesses));
             }
             if ("MAY".equals(truth) && enriched.get("mayExposureRatio") instanceof Number n) {
                 mayRatioSum += n.doubleValue();
@@ -343,12 +431,16 @@ public final class Wave3QueryHelpers {
             var ev = graph.evidence(ref).orElse(null);
             if (ev == null || !"spring.witness".equals(ev.family())) continue;
             var obj = parseObj(ev.canonicalJson());
-            String regionId = str(obj.get("factRegionIdentity"));
+            String regionId = digestString(obj.get("factRegionIdentity"));
             if (regionId.isEmpty()) continue;
             var view = new LinkedHashMap<String, Object>();
             view.put("witnessIdentity", node.identity());
-            view.put("expected", obj.getOrDefault("expected", ""));
-            if (obj.containsKey("assignment")) view.put("assignment", obj.get("assignment"));
+            view.put("expected", obj.containsKey("expected") ? obj.get("expected") : obj.getOrDefault("expectedTruth", ""));
+            Object assignment = obj.get("assignment");
+            if (assignment == null) {
+                assignment = flattenAssignment(obj.get("deltaAssignment"), obj.get("fullAssignment"));
+            }
+            if (assignment != null) view.put("assignment", assignment);
             if (obj.containsKey("world")) view.put("world", obj.get("world"));
             witnessByRegion.computeIfAbsent(regionId, k -> new ArrayList<>()).add(Collections.unmodifiableMap(view));
         }
@@ -368,13 +460,123 @@ public final class Wave3QueryHelpers {
                 exprText = str(em.get("spelling"));
                 if (exprText.isEmpty()) exprText = str(em.get("kind"));
                 String k = str(em.get("kind")).toUpperCase(Locale.ROOT);
-                spelPb = k.contains("SPEL") || exprText.contains("#{");
+                spelPb = k.contains("PB_LOWERED") || Boolean.TRUE.equals(em.get("spelPbLowered"))
+                        || isProvenSpelPbThreshold(exprText);
             }
             var cond = new LinkedHashMap<String, Object>();
             cond.put("identity", node.identity());
             cond.put("predicate", exprText);
             cond.put("spelPbLowered", spelPb);
             conditionById.put(node.identity(), Collections.unmodifiableMap(cond));
+        }
+    }
+
+    private static void collectCandidate(
+            KnowledgeGraph graph,
+            KnowledgeGraph.Node node,
+            Map<String, Map<String, Object>> candidateById) {
+        for (var ref : node.evidence()) {
+            var ev = graph.evidence(ref).orElse(null);
+            if (ev == null || !"spring.candidate".equals(ev.family())) continue;
+            var obj = parseObj(ev.canonicalJson());
+            var m = new LinkedHashMap<String, Object>();
+            m.put("identity", node.identity());
+            if (obj.get("declaredNameKey") instanceof Map<?, ?> names && names.get("primary") instanceof String p) {
+                m.put("beanName", p);
+            }
+            if (obj.get("declaredType") instanceof Map<?, ?> dt && dt.get("qualifiedName") instanceof String qn) {
+                m.put("beanType", qn);
+            }
+            candidateById.put(node.identity(), Collections.unmodifiableMap(m));
+        }
+    }
+
+    private static void collectRegistrationEvent(
+            KnowledgeGraph graph,
+            KnowledgeGraph.Node node,
+            Map<String, String> regEventToCandidate) {
+        for (var ref : node.evidence()) {
+            var ev = graph.evidence(ref).orElse(null);
+            if (ev == null || !"spring.registration-event".equals(ev.family())) continue;
+            var obj = parseObj(ev.canonicalJson());
+            String cand = digestString(obj.get("candidate"));
+            if (!cand.isEmpty()) {
+                regEventToCandidate.put(node.identity(), cand);
+            }
+        }
+    }
+
+    private static void collectSymbolicTraces(
+            KnowledgeGraph graph,
+            Map<String, Map<String, Object>> traceByFormula,
+            Map<String, Map<String, Object>> traceByTrueFact,
+            Map<String, Map<String, Object>> traceByFalseFact) {
+        for (var ev : graph.evidence()) {
+            if (!"spring.symbolic-trace".equals(ev.family())) continue;
+            var obj = parseObj(ev.canonicalJson());
+            String formulaId = digestString(obj.get("region"));
+            if (formulaId.isEmpty()) continue;
+            Map<String, Object> assignment = flattenAssignment(null, obj.get("representative"));
+            var trueViewMap = new LinkedHashMap<String, Object>();
+            trueViewMap.put("formulaDigest", formulaId);
+            trueViewMap.put("expected", "TRUE");
+            trueViewMap.put("assignment", assignment != null ? assignment : Map.of());
+            trueViewMap.put("replayed", Boolean.TRUE.equals(obj.get("replayed")));
+            trueViewMap.put("source", "SYMBOLIC_TRACE");
+            var unmodTrue = Collections.unmodifiableMap(trueViewMap);
+
+            var falseViewMap = new LinkedHashMap<String, Object>(trueViewMap);
+            falseViewMap.put("expected", "FALSE");
+            var unmodFalse = Collections.unmodifiableMap(falseViewMap);
+
+            traceByFormula.putIfAbsent(formulaId, unmodTrue);
+            indexTraceFacts(obj.get("facts"), unmodTrue, unmodFalse, traceByTrueFact, traceByFalseFact);
+            if (obj.get("factPages") instanceof List<?> pages) {
+                for (Object pageRef : pages) {
+                    String digestStr = digestString(pageRef);
+                    if (digestStr.isEmpty()) continue;
+                    try {
+                        var pageEv = graph.evidence(new ContentDigest(digestStr)).orElse(null);
+                        if (pageEv == null) continue;
+                        var pageObj = parseObj(pageEv.canonicalJson());
+                        indexTraceFacts(pageObj.get("facts"), unmodTrue, unmodFalse, traceByTrueFact, traceByFalseFact);
+                    } catch (IllegalArgumentException ignored) {}
+                }
+            }
+        }
+    }
+
+    private static void indexTraceFacts(
+            Object factsObj,
+            Map<String, Object> trueView,
+            Map<String, Object> falseView,
+            Map<String, Map<String, Object>> traceByTrueFact,
+            Map<String, Map<String, Object>> traceByFalseFact) {
+        if (factsObj instanceof Map<?, ?> factsMap) {
+            for (var fe : factsMap.entrySet()) {
+                String fk = digestString(fe.getKey());
+                if (fk.isEmpty() && fe.getKey() != null) fk = String.valueOf(fe.getKey()).strip();
+                if (fk.isEmpty()) continue;
+                String val = String.valueOf(fe.getValue()).strip().toUpperCase(Locale.ROOT);
+                if ("TRUE".equals(val)) {
+                    traceByTrueFact.putIfAbsent(fk, trueView);
+                } else if ("FALSE".equals(val)) {
+                    traceByFalseFact.putIfAbsent(fk, falseView);
+                }
+            }
+        } else if (factsObj instanceof List<?> pairs) {
+            for (Object item : pairs) {
+                if (!(item instanceof List<?> pair) || pair.size() < 2) continue;
+                String fk = digestString(pair.get(0));
+                if (fk.isEmpty() && pair.get(0) != null) fk = String.valueOf(pair.get(0)).strip();
+                if (fk.isEmpty()) continue;
+                String val = String.valueOf(pair.get(1)).strip().toUpperCase(Locale.ROOT);
+                if ("TRUE".equals(val)) {
+                    traceByTrueFact.putIfAbsent(fk, trueView);
+                } else if ("FALSE".equals(val)) {
+                    traceByFalseFact.putIfAbsent(fk, falseView);
+                }
+            }
         }
     }
 
@@ -390,8 +592,10 @@ public final class Wave3QueryHelpers {
             m.put("identity", node.identity());
             m.put("kind", str(obj.get("kind")));
             m.put("bindingOwner", str(obj.get("bindingOwner")));
-            if (obj.get("definition") instanceof String def) m.put("definition", def);
-            if (obj.get("target") instanceof String tgt) m.put("target", tgt);
+            String def = digestString(obj.get("definition"));
+            if (!def.isEmpty()) m.put("definition", def);
+            String tgt = digestString(obj.get("target"));
+            if (!tgt.isEmpty()) m.put("target", tgt);
             factById.put(node.identity(), Collections.unmodifiableMap(m));
         }
     }
@@ -415,10 +619,23 @@ public final class Wave3QueryHelpers {
             m.put("context", context);
             m.put("encoding", str(obj.get("encoding")));
             String factId = "";
-            if (region.get("fact") instanceof Map<?, ?> fm && fm.get("identity") instanceof String s) {
-                factId = s;
-            } else if (region.get("fact") instanceof String s) {
-                factId = s;
+            if (region.get("fact") instanceof Map<?, ?> fm) {
+                factId = digestString(fm.get("identity"));
+                if (factId.isEmpty()) {
+                    factId = digestString(fm);
+                }
+                String defId = digestString(fm.get("definition"));
+                if (defId.isEmpty()) {
+                    defId = digestString(fm.get("target"));
+                }
+                if (!defId.isEmpty()) {
+                    m.put("definitionId", defId);
+                }
+                if (fm.get("kind") instanceof String fk && !fk.isBlank()) {
+                    m.put("factKind", fk.strip());
+                }
+            } else {
+                factId = digestString(region.get("fact"));
             }
             m.put("factId", factId);
 
@@ -427,40 +644,204 @@ public final class Wave3QueryHelpers {
                 int fCount = sizeOfList(region.get("falseWorlds"));
                 int uCount = sizeOfList(region.get("unknownWorlds"));
                 int total = tCount + fCount + uCount;
-                String truth = uCount > 0 ? "UNKNOWN"
-                        : (tCount > 0 && fCount == 0 ? "MUST"
-                        : (tCount == 0 && fCount > 0 ? "NEVER" : (tCount > 0 ? "MAY" : "UNKNOWN")));
+
+                String explicitCls = str(region.get("classification")).toUpperCase(Locale.ROOT);
+                boolean hasFeasibilityMap = region.get("feasibility") instanceof Map<?, ?>;
+                boolean enumerationComplete = true;
+                int unknownFeasibilityWorlds = 0;
+                String feasibilityStatus = "";
+                if (hasFeasibilityMap) {
+                    var feas = GraphJson.object(region.get("feasibility"));
+                    feasibilityStatus = str(feas.get("status")).toUpperCase(Locale.ROOT);
+                    enumerationComplete = Boolean.TRUE.equals(feas.get("enumerationComplete"));
+                    unknownFeasibilityWorlds = feas.get("unknownFeasibilityWorlds") instanceof Number n
+                            ? n.intValue() : 0;
+                    m.put("enumerationComplete", enumerationComplete);
+                    if (!feasibilityStatus.isEmpty()) {
+                        m.put("feasibilityStatus", feasibilityStatus);
+                    }
+                }
+
+                String truth;
+                if (hasFeasibilityMap && (!enumerationComplete || unknownFeasibilityWorlds > 0
+                        || (!feasibilityStatus.isEmpty() && !"FEASIBLE".equals(feasibilityStatus)))) {
+                    truth = "UNKNOWN";
+                } else if (Set.of("MUST", "MAY", "NEVER", "UNKNOWN").contains(explicitCls)) {
+                    truth = explicitCls;
+                } else {
+                    truth = uCount > 0 ? "UNKNOWN"
+                            : (tCount > 0 && fCount == 0 ? "MUST"
+                            : (tCount == 0 && fCount > 0 ? "NEVER" : (tCount > 0 ? "MAY" : "UNKNOWN")));
+                }
+
                 m.put("truth", truth);
                 m.put("validWorldCount", tCount + fCount);
                 m.put("trueWorldCount", tCount);
                 m.put("totalWorldCount", total);
-                if (total > 0 && "MAY".equals(truth)) {
-                    m.put("mayExposureRatio", BigDecimal.valueOf((double) tCount / total).setScale(4, RoundingMode.HALF_UP));
-                } else if ("MUST".equals(truth)) {
-                    m.put("mayExposureRatio", BigDecimal.ONE);
-                } else if ("NEVER".equals(truth)) {
-                    m.put("mayExposureRatio", BigDecimal.ZERO);
+                if (!"UNKNOWN".equals(truth)) {
+                    m.put("ratioSource", "ENUMERATED_WORLDS");
+                    if (total > 0 && "MAY".equals(truth)) {
+                        m.put("mayExposureRatio", BigDecimal.valueOf((double) tCount / total).setScale(4, RoundingMode.HALF_UP));
+                    } else if ("MUST".equals(truth)) {
+                        m.put("mayExposureRatio", BigDecimal.ONE);
+                    } else if ("NEVER".equals(truth)) {
+                        m.put("mayExposureRatio", BigDecimal.ZERO);
+                    }
                 }
             } else {
-                String cls = str(region.get("classification"));
-                m.put("truth", cls.isEmpty() ? "UNKNOWN" : cls);
+                String cls = str(region.get("classification")).toUpperCase(Locale.ROOT);
+                String truth = Set.of("MUST", "MAY", "NEVER", "UNKNOWN").contains(cls) ? cls : "UNKNOWN";
+                m.put("truth", truth);
+                String trueFormula = digestString(region.get("trueRegion"));
+                String falseFormula = digestString(region.get("falseRegion"));
+                if (!trueFormula.isEmpty()) m.put("trueFormula", trueFormula);
+                if (!falseFormula.isEmpty()) m.put("falseFormula", falseFormula);
                 if (region.get("mayExposureRatio") instanceof Number n) {
                     m.put("mayExposureRatio", BigDecimal.valueOf(n.doubleValue()).setScale(4, RoundingMode.HALF_UP));
-                } else if ("MUST".equals(cls)) {
+                    m.put("ratioSource", "PROJECTED_DDNNF");
+                } else if ("MUST".equals(truth)) {
                     m.put("mayExposureRatio", BigDecimal.ONE);
-                } else if ("NEVER".equals(cls)) {
+                    m.put("ratioSource", "PROJECTED_DDNNF");
+                } else if ("NEVER".equals(truth)) {
                     m.put("mayExposureRatio", BigDecimal.ZERO);
+                    m.put("ratioSource", "PROJECTED_DDNNF");
                 }
-                if (region.get("validWorldCount") instanceof Number n) {
-                    m.put("validWorldCount", n.longValue());
-                    m.put("totalWorldCount", n.longValue());
+                BigInteger exactCount = parseBigInteger(region.get("validWorldCount"));
+                if (exactCount != null) {
+                    m.put("validWorldCount", exactCount);
+                    m.put("totalWorldCount", exactCount);
+                    m.put("validWorldCountExact", exactCount.toString());
                 }
             }
             String pred = region.get("predicate") instanceof String s ? s : "";
             m.put("predicate", pred);
-            m.put("spelPbLowered", pred.contains("#{") || pred.toLowerCase(Locale.ROOT).contains("spel"));
+            boolean explicitSpelPb = Boolean.TRUE.equals(region.get("spelPbLowered"))
+                    || Boolean.TRUE.equals(obj.get("spelPbLowered"));
+            boolean parsedSpelThreshold = !pred.isEmpty() && isProvenSpelPbThreshold(pred);
+            m.put("spelExpression", pred.contains("#{"));
+            m.put("spelPbLowered", explicitSpelPb || parsedSpelThreshold);
             out.add(Collections.unmodifiableMap(m));
         }
+    }
+
+    private static boolean isProvenSpelPbThreshold(String expression) {
+        if (expression == null || expression.isBlank()) {
+            return false;
+        }
+        return ConditionEvidenceLowering.parseSpelNumericThreshold(expression).isPresent();
+    }
+
+    private static BigInteger parseBigInteger(Object raw) {
+        if (raw == null) return null;
+        if (raw instanceof BigInteger bi) return bi;
+        if (raw instanceof BigDecimal bd) return bd.toBigInteger();
+        if (raw instanceof Integer || raw instanceof Long || raw instanceof Short || raw instanceof Byte) {
+            return BigInteger.valueOf(((Number) raw).longValue());
+        }
+        if (raw instanceof Number n) {
+            return new BigDecimal(n.toString()).toBigInteger();
+        }
+        if (raw instanceof String s) {
+            String trimmed = s.strip();
+            if (trimmed.matches("-?\\d+")) {
+                return new BigInteger(trimmed);
+            }
+        }
+        return null;
+    }
+
+    private static String digestString(Object raw) {
+        if (raw instanceof String s) return s.strip();
+        if (raw instanceof Map<?, ?> map && map.get("value") instanceof String s) return s.strip();
+        return "";
+    }
+
+    private static Map<String, Object> flattenAssignment(Object deltaObj, Object fullObj) {
+        var flat = new LinkedHashMap<String, Object>();
+        if (deltaObj instanceof Map<?, ?> dm) {
+            extractBaselinePairs(dm.get("baselineValues"), flat);
+            extractSourceChoices(dm.get("sourceChoices"), flat);
+        }
+        if (flat.isEmpty() && fullObj instanceof Map<?, ?> fm) {
+            extractBaselinePairs(fm.get("baseline"), flat);
+            extractSourceChoices(fm.get("sourceChoices"), flat);
+        }
+        return flat.isEmpty() ? null : Collections.unmodifiableMap(flat);
+    }
+
+    private static void extractBaselinePairs(Object listObj, Map<String, Object> out) {
+        if (listObj instanceof Map<?, ?> mapObj) {
+            for (var e : mapObj.entrySet()) {
+                String key = extractVarName(e.getKey());
+                String val = extractVarValue(e.getValue());
+                if (!key.isEmpty()) {
+                    out.put(key, val);
+                }
+            }
+            return;
+        }
+        if (!(listObj instanceof List<?> list)) return;
+        for (Object item : list) {
+            if (item instanceof Map<?, ?> m) {
+                String key = extractVarName(m.get("variable"));
+                String val = extractVarValue(m.get("value"));
+                if (!key.isEmpty()) {
+                    out.put(key, val);
+                }
+            } else if (item instanceof List<?> pair && pair.size() >= 2) {
+                String key = extractVarName(pair.get(0));
+                String val = extractVarValue(pair.get(1));
+                if (!key.isEmpty()) {
+                    out.put(key, val);
+                }
+            }
+        }
+    }
+
+    private static void extractSourceChoices(Object listObj, Map<String, Object> out) {
+        if (!(listObj instanceof List<?> list)) return;
+        for (Object item : list) {
+            Map<?, ?> m = null;
+            if (item instanceof Map<?, ?> directMap) {
+                m = directMap;
+            } else if (item instanceof List<?> pair && pair.size() >= 2 && pair.get(1) instanceof Map<?, ?> valMap) {
+                m = valMap;
+            }
+            if (m != null && m.get("source") instanceof String s && !s.isBlank()) {
+                out.put("profileSource", s);
+            }
+        }
+    }
+
+    private static String extractVarName(Object varObj) {
+        if (varObj instanceof String s) return s;
+        if (varObj instanceof Map<?, ?> m) {
+            String kind = str(m.get("kind")).toUpperCase(Locale.ROOT);
+            String name = m.get("name") instanceof String s ? s : "";
+            if ("PROFILE".equals(kind) && !name.isEmpty()) {
+                return "profile:" + name;
+            }
+            if (!name.isEmpty()) return name;
+            if (m.get("key") instanceof String s) return s;
+            if (m.get("property") instanceof String s) return s;
+        }
+        return "";
+    }
+
+    private static String extractVarValue(Object valObj) {
+        if (valObj == null) return "";
+        if (valObj instanceof String s) return s;
+        if (valObj instanceof Boolean || valObj instanceof Number) return String.valueOf(valObj);
+        if (valObj instanceof Map<?, ?> m) {
+            if (m.get("exact") instanceof String s) return s;
+            if (m.get("bool") instanceof Boolean b) return String.valueOf(b);
+            if (m.get("webMode") instanceof String s) return s;
+            if ("MISSING".equalsIgnoreCase(str(m.get("kind")))) return "<missing>";
+            if (m.get("value") instanceof String s) return s;
+            if (m.get("literal") instanceof String s) return s;
+            if (m.get("kind") instanceof String s) return s;
+        }
+        return String.valueOf(valObj);
     }
 
     private static SpringProxyTrapDetector.ProxyModeTruth inferProxyModeTruth(KnowledgeGraph graph) {

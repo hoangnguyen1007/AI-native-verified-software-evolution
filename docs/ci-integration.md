@@ -186,11 +186,10 @@ jobs:
           echo "$JOB_JSON" > .evo-ci/job.json
 
           GRAPH_ID=$(echo "$JOB_JSON" | jq -r '.data.result.graph')
-          CONTEXT_ID=$(echo "$JOB_JSON" | jq -r '.data.result.contexts[] | select(startswith("analysis:"))' | head -n1)
+          CONTEXT_ID=$(echo "$JOB_JSON" | jq -r '.data.result.contexts[]? | select(startswith("analysis:"))' | head -n1)
           CONTEXT_ID="${CONTEXT_ID:-$(echo "$JOB_JSON" | jq -r '.data.result.snapshot')}"
-          REPORT_ID=$(echo "$JOB_JSON" | jq -r '.data.result.reports[0] // empty')
           GAP_COUNT=$(echo "$JOB_JSON" | jq -r '.data.result.gapCount // 0')
-          echo "Graph=${GRAPH_ID} Context=${CONTEXT_ID} Report=${REPORT_ID:-none} Gaps=${GAP_COUNT}"
+          echo "Graph=${GRAPH_ID} Context=${CONTEXT_ID} Gaps=${GAP_COUNT}"
 
           # 5. Query Architecture Health Score v2
           curl -fsS -X POST "${EVO_URL}/api/v1/graphs/${GRAPH_ID}/architecture-score" \
@@ -202,21 +201,32 @@ jobs:
           BAND=$(jq -r '.data.healthBand // "UNKNOWN"' .evo-ci/score-v2.json)
           echo "Architecture Health Score v2: ${SCORE} (${BAND})"
 
-          # 6. Query Policy Violations & Export SARIF 2.1.0
+          # 6. Query Policy Violations across all reports & pages + Export Unified SARIF 2.1.0
           MUST_ERRORS=0
-          if [ -n "$REPORT_ID" ]; then
-            curl -fsS -X POST "${EVO_URL}/api/v1/graphs/${GRAPH_ID}/reports/${REPORT_ID}/findings" \
-              -H 'Content-Type: application/json' -H 'Accept: application/json' \
-              "${AUTH_HEADER[@]}" \
-              -d '{"arguments":{},"page":{"size":50}}' \
-              > .evo-ci/findings.json
-            MUST_ERRORS=$(jq '[.data.items[]? | select(.result.classification=="MUST" and .result.rule.header.severity=="ERROR")] | length' .evo-ci/findings.json)
-
-            curl -fsS "${EVO_URL}/api/v1/graphs/${GRAPH_ID}/reports/${REPORT_ID}/sarif?download=1" \
-              "${AUTH_HEADER[@]}" \
-              -o .evo-ci/evo-architecture.sarif
-            echo "Exported SARIF (.evo-ci/evo-architecture.sarif), MUST ERROR findings: ${MUST_ERRORS}"
-          fi
+          for REPORT_ID in $(echo "$JOB_JSON" | jq -r '.data.result.reports[]? // empty'); do
+            CURSOR=""
+            while true; do
+              if [ -n "$CURSOR" ]; then
+                PAGE_PAYLOAD=$(jq -n --arg cur "$CURSOR" '{arguments:{},page:{size:100,cursor:$cur}}')
+              else
+                PAGE_PAYLOAD='{"arguments":{},"page":{"size":100}}'
+              fi
+              FINDINGS_PAGE=$(curl -fsS -X POST "${EVO_URL}/api/v1/graphs/${GRAPH_ID}/reports/${REPORT_ID}/findings" \
+                -H 'Content-Type: application/json' -H 'Accept: application/json' \
+                "${AUTH_HEADER[@]}" \
+                -d "$PAGE_PAYLOAD")
+              PAGE_MUST=$(echo "$FINDINGS_PAGE" | jq '[.data.items[]? | select(.result.classification=="MUST" and ((.result.rule.severity // .result.rule.header.severity)=="ERROR"))] | length')
+              MUST_ERRORS=$((MUST_ERRORS + PAGE_MUST))
+              CURSOR=$(echo "$FINDINGS_PAGE" | jq -r '.data.continuation // empty')
+              if [ -z "$CURSOR" ]; then
+                break
+              fi
+            done
+          done
+          curl -fsS "${EVO_URL}/api/v1/analysis/jobs/${JOB_ID}/sarif?download=1" \
+            "${AUTH_HEADER[@]}" \
+            -o .evo-ci/evo-architecture.sarif
+          echo "Exported SARIF (.evo-ci/evo-architecture.sarif), MUST ERROR findings: ${MUST_ERRORS}"
 
           # 7. Optional Snapshot Diff against previous analyzed graph in history
           PREV_GRAPH=$(curl -fsS -X POST "${EVO_URL}/api/v1/analysis/jobs/history" \

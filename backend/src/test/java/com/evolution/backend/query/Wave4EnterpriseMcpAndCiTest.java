@@ -103,6 +103,16 @@ final class Wave4EnterpriseMcpAndCiTest {
                 assertTrue(resp.headers().firstValue("Content-Disposition").orElse("").contains("evo-architecture.sarif"));
             }
         }
+
+        // Verify GitHub composite action fixes: .result.rule.severity (not .header.severity), multi-report, pagination
+        Path actionPath = java.nio.file.Files.isRegularFile(Path.of(".github/actions/evo-architecture-gate/action.yml"))
+                ? Path.of(".github/actions/evo-architecture-gate/action.yml")
+                : Path.of("../.github/actions/evo-architecture-gate/action.yml");
+        String actionYaml = java.nio.file.Files.readString(actionPath);
+        assertTrue(actionYaml.contains(".result.rule.severity"), "Action must query .result.rule.severity");
+        assertTrue(actionYaml.contains(".data.result.reports[]"), "Action must iterate all reports");
+        assertTrue(actionYaml.contains(".data.continuation"), "Action must paginate findings");
+        assertFalse(actionYaml.contains("reports[0]"), "Action must not hardcode only reports[0]");
     }
 
     @Test
@@ -534,6 +544,74 @@ final class Wave4EnterpriseMcpAndCiTest {
                 assertTrue(revokeResp.body().contains("\"removed\":true"), revokeResp.body());
             }
         }
+    }
+
+    @Test
+    void sarifExporterEvaluatesPassiveJSpecifyRule7FromCapturedSourceBytes() {
+        var repo = RepositoryIdentity.fromCanonicalCoordinate("https://github.com/acme/jspecify-sarif");
+        var snap = SnapshotIdentity.from(repo, ContentDigest.sha256Utf8("jspecify-rev1"));
+        var analysisId = AnalysisIdentity.fromCanonicalManifestInputs("jspecify-mod");
+        String ctxId = analysisId.value();
+        var module = ModuleIdentity.from(repo, ".");
+
+        var snapEv = GraphEvidence.capture("repository.snapshot", Map.of("snapshot", snap));
+        var manEv = GraphEvidence.capture("analysis.manifest", Map.of("modules", List.of(Map.of("identity", module, "path", "."))));
+        var modEv = GraphEvidence.capture("module.descriptor", Map.of("identity", module, "path", "."));
+        var pkgInfoSrc = """
+                @org.jspecify.annotations.NullMarked
+                package com.acme.demo;
+                """;
+        var configSrc = """
+                package com.acme.demo;
+                import org.jspecify.annotations.Nullable;
+                import org.springframework.context.annotation.Bean;
+                import org.springframework.context.annotation.Configuration;
+                @Configuration
+                public class SinkConfig {
+                    @Bean
+                    public @Nullable String auditSink() { return null; }
+                }
+                """;
+        var consumerSrc = """
+                package com.acme.demo;
+                import org.springframework.beans.factory.annotation.Autowired;
+                import org.springframework.stereotype.Service;
+                @Service
+                public class AuditConsumer {
+                    private final int retries = 3;
+
+                    @Autowired
+                    private String auditSink;
+                }
+                """;
+        var pkgEv = GraphEvidence.capture("source.bytes", Map.of(
+                "document", Map.of("path", "src/main/java/com/acme/demo/package-info.java", "language", "java"),
+                "bytesBase64", Base64.getEncoder().encodeToString(pkgInfoSrc.getBytes(StandardCharsets.UTF_8))));
+        var cfgEv = GraphEvidence.capture("source.bytes", Map.of(
+                "document", Map.of("path", "src/main/java/com/acme/demo/SinkConfig.java", "language", "java"),
+                "bytesBase64", Base64.getEncoder().encodeToString(configSrc.getBytes(StandardCharsets.UTF_8))));
+        byte[] consBytes = consumerSrc.getBytes(StandardCharsets.UTF_8);
+        var consContentEv = GraphEvidence.capture("source.content", Map.of(
+                "contentDigest", ContentDigest.sha256(consBytes).value(),
+                "size", consBytes.length,
+                "bytesBase64", Base64.getEncoder().encodeToString(consBytes)));
+        var consEv = GraphEvidence.capture("source.bytes", Map.of(
+                "document", Map.of("path", "src/main/java/com/acme/demo/AuditConsumer.java", "language", "java"),
+                "contentDigest", ContentDigest.sha256(consBytes).value(),
+                "contentEvidence", consContentEv.identity().value()));
+
+        var graph = new KnowledgeGraph(
+                snap,
+                List.of(
+                        new KnowledgeGraph.Context(snap.value(), snap, Optional.empty(), snapEv.identity()),
+                        new KnowledgeGraph.Context(ctxId, snap, Optional.of(analysisId), manEv.identity())),
+                List.of(new KnowledgeGraph.Node(module.value(), ctxId, "MODULE", List.of(modEv.identity()))),
+                List.of(),
+                List.of(snapEv, manEv, modEv, pkgEv, cfgEv, consContentEv, consEv));
+
+        var exported = SarifExporter.exportComprehensive(graph, List.of());
+        assertTrue(exported.resultCount() >= 1, () -> "Expected >=1 JSpecify Rule 7 SARIF finding: " + exported.json());
+        assertTrue(exported.json().contains("evo.spring.jspecify-null-safety"), exported.json());
     }
 
     private static HttpResponse<String> postMcpAuth(

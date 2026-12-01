@@ -169,6 +169,15 @@ public final class RegistrationPlan {
                 status = attachedConditions.contains(condition.orElseThrow().identity()) ? ObligationStatus.CONDITION_RETAINED : ObligationStatus.GAP;
                 if (status == ObligationStatus.GAP) issue(problems, CONDITION_ATTACHMENT_REQUIRED, obligation.identity().value(), null, condition.orElseThrow().declarationEvidenceKey());
             }
+            else if (validationMode == SpringFrameworkEvidence.ValidationMode.COMPATIBLE_FAMILY_OR_SOURCE_SCOPED
+                    && inventory.frameworkEvidence().artifacts().isEmpty()
+                    && obligation.primaryMechanism().equals("spring.mechanism.unclassified")
+                    && Optional.ofNullable(loweringRows.get(obligation.identity()))
+                            .filter(r -> r.outcome() == ConditionEvidenceLowering.Outcome.NOT_A_CONDITION)
+                            .isPresent()
+                    && ConditionEvidenceLowering.isKnownNonDiscoveryCompatAnnotation(raw.get(obligation.rawObservationIdentity()))) {
+                status = ObligationStatus.NOT_DISCOVERY;
+            }
             else if (discoveryMechanism(obligation.primaryMechanism())) {
                 status = ObligationStatus.GAP;
                 var observation = raw.get(obligation.rawObservationIdentity());

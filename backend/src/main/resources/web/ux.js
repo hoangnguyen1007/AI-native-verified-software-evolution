@@ -355,8 +355,6 @@
         r: 'tab-policy',
         m: 'view-metrics',
         s: 'view-structure',
-        p: 'view-repomap',
-        v: 'view-coverage',
         a: 'tab-architecture-chat'
       };
       const targetId = map[e.key.toLowerCase()];
@@ -444,36 +442,21 @@
       const go = tab => app?.loadTab?.(tab);
       const hasSpring = !document.querySelector('[data-spring-view]')?.hidden;
       const cmds = [
-        { category: 'Navigate', label: 'Overview & Health Hero', hint: 'O', requiresGraph: true, run: () => go('overview') },
+        { category: 'Navigate', label: 'Overview & Health', hint: 'O', requiresGraph: true, run: () => go('overview') },
+        { category: 'Navigate', label: 'Dependency Map', hint: 'G', requiresGraph: true, run: () => go('graph') },
         { category: 'Navigate', label: 'Structure Explorer', hint: 'S', requiresGraph: true, run: () => go('structure') },
-        { category: 'Navigate', label: 'Interactive Dependency Graph', hint: 'G', requiresGraph: true, run: () => go('graph') },
-        { category: 'Navigate', label: 'RepoMap (PPR) & Captured Source', hint: 'P', requiresGraph: true, run: () => go('repomap') },
-        { category: 'Navigate', label: 'Connections & Polyglot Bridges', hint: 'Bridges', requiresGraph: true, run: () => go('connections') },
+        { category: 'Navigate', label: 'Connections', hint: 'Links', requiresGraph: true, run: () => go('connections') },
         ...(hasSpring ? [
-          { category: 'Navigate', label: 'Spring Wiring & Beans', hint: 'Spring', requiresGraph: true, run: () => go('spring') },
-          { category: 'Navigate', label: 'Spring Configurations (MUST/MAY)', hint: 'SAT', requiresGraph: true, run: () => go('configurations') }
+          { category: 'Navigate', label: 'Spring Wiring', hint: 'Spring', requiresGraph: true, run: () => go('spring') }
         ] : []),
-        { category: 'Navigate', label: 'Gaps & Coverage Remediation', hint: 'V', requiresGraph: true, run: () => go('coverage') },
-        { category: 'Navigate', label: 'Findings & Verified Repair Studio', hint: 'R', requiresGraph: true, run: () => go('policy') },
-        { category: 'Navigate', label: 'Score, Metrics & Hotspots', hint: 'M', requiresGraph: true, run: () => go('metrics') },
-        { category: 'Navigate', label: 'Change Impact (Blast Radius)', hint: 'Impact', requiresGraph: true, run: () => go('impact') },
-        ...(caps.architectureInsightsEnabled ? [
-          { category: 'Navigate', label: 'Insights, Tangles & SDP', hint: 'Insights', requiresGraph: true, run: () => go('insights') }
-        ] : []),
+        { category: 'Navigate', label: 'Findings & Repair', hint: 'R', requiresGraph: true, run: () => go('policy') },
+        { category: 'Navigate', label: 'Score & Metrics', hint: 'M', requiresGraph: true, run: () => go('metrics') },
+        { category: 'Navigate', label: 'Change Impact', hint: 'Impact', requiresGraph: true, run: () => go('impact') },
         ...(caps.architectureChatEnabled ? [
-          { category: 'Navigate', label: 'AI Architecture Studio', hint: 'A', requiresGraph: true, run: () => go('architecture-chat') }
+          { category: 'Navigate', label: 'AI Architecture Chat', hint: 'A', requiresGraph: true, run: () => go('architecture-chat') }
         ] : []),
-        ...(caps.suggestedPolicyEnabled ? [{ category: 'Action', label: 'Auto-detect Policy Rules', hint: 'Policy', requiresGraph: true, run: () => {
-          go('metrics')?.then?.(() => setTimeout(() => qs('.auto-policy-button')?.click(), 90));
-        }}] : []),
-        ...(caps.architectureChatEnabled ? [{ category: 'Action', label: 'Ask AI to Explain Hotspots & Gaps', hint: 'AI Agent', requiresGraph: true, run: () => {
-          if (wb?.askAiPrompt) wb.askAiPrompt('Inspect top architectural hotspots, cyclic dependencies, SDP violations, and coverage gaps in this snapshot and suggest safe refactoring steps.');
-          else go('architecture-chat');
-        }}] : []),
-        { category: 'Action', label: 'Connect AI Agent (MCP Setup)', hint: 'MCP', requiresGraph: false, run: () => wb?.openMcpSetup?.() },
         { category: 'Action', label: 'Connect Repository', hint: 'Repo', requiresGraph: false, run: () => qs('[data-action=connect]')?.click() },
-        { category: 'Action', label: 'Toggle Light / Dark Theme', hint: 'Theme', requiresGraph: false, run: () => $('theme-toggle')?.click() },
-        { category: 'Action', label: 'Keyboard Shortcuts Reference', hint: '?', requiresGraph: false, run: () => toggleShortcutOverlay(true) }
+        { category: 'Action', label: 'Toggle Light / Dark Theme', hint: 'Theme', requiresGraph: false, run: () => $('theme-toggle')?.click() }
       ];
       if (!app?.state?.graph) return cmds.filter(c => !c.requiresGraph);
       return cmds;
@@ -1572,15 +1555,6 @@
     sync();
   }
 
-  function wireThemeToast() {
-    $('theme-toggle')?.addEventListener('click', () => {
-      setTimeout(() => {
-        const current = document.documentElement.dataset.theme === 'light' ? 'Light' : 'Dark';
-        window.EvoToast?.push({ kind: 'info', title: current + ' theme active', detail: 'Tokens switched cleanly.', duration: 2200 });
-      }, 30);
-    });
-  }
-
   function init() {
     wireStackingToasts();
     wireCommandKKeycaps();
@@ -1599,7 +1573,6 @@
     wireRepairHighlight();
     wireTabScrollReset();
     wireShortcutOverlay();
-    wireThemeToast();
   }
 
   if (document.readyState === 'loading') {

@@ -43,6 +43,7 @@ class WorkbenchApiMainTest {
         var client = HttpClient.newHttpClient();
         Map<String,Object> first;
         Map<String,Object> firstGaps;
+        Map<String,Object> forced;
         try (var server = start(args)) {
             first = runJob(client, server.base(), "first", false);
             assertEquals("PARTIAL", first.get("state"), first::toString);
@@ -51,6 +52,15 @@ class WorkbenchApiMainTest {
             firstGaps = gapPage(client, server.base(), first);
             var warm = runJob(client, server.base(), "warm", false);
             assertReused(first, warm);
+            assertTrue(publishedPreview(client, server.base(), first));
+            assertFalse(publishedPreview(client, server.base(), warm), "an exact hit never starts a speculative preview");
+            forced = runJob(client, server.base(), "force", true);
+            assertEquals(true, forced.get("force"));
+            assertNull(forced.get("reuse"));
+            assertEquals("BYPASSED", forced.get("reuseDecision"));
+            assertTrue(stages(forced).contains("ANALYSIS"));
+            assertEquals(first.get("result"), forced.get("result"));
+            assertTrue(publishedPreview(client, server.base(), forced), "a same-process forced run still publishes its preview");
             System.out.println("Authored 2-file Workbench fixture, job ms: initial=" + first.get("elapsedMillis")
                     + ", unchanged=" + warm.get("elapsedMillis"));
         }
@@ -60,13 +70,6 @@ class WorkbenchApiMainTest {
             var reusedGaps = gapPage(client, server.base(), second);
             assertEquals(firstGaps.get("items"), reusedGaps.get("items"));
             assertEquals(firstGaps.get("total"), reusedGaps.get("total"));
-            var forced = runJob(client, server.base(), "force", true);
-            assertEquals(true, forced.get("force"));
-            assertNull(forced.get("reuse"));
-            assertEquals("BYPASSED", forced.get("reuseDecision"));
-            assertTrue(stages(forced).contains("ANALYSIS"));
-            assertEquals(first.get("result"), forced.get("result"));
-
             var graph = GraphJson.string(GraphJson.object(first.get("result")).get("graph"));
             Files.move(store.resolve(graph.substring(7) + ".graph.json"), directory.resolve("withheld.graph.json"));
             var repaired = runJob(client, server.base(), "missing-publication", false);
@@ -125,6 +128,7 @@ class WorkbenchApiMainTest {
             assertTrue(stages(changed).contains("ANALYSIS"));
             var before = GraphJson.object(first.get("result"));
             var after = GraphJson.object(changed.get("result"));
+            assertTrue(publishedPreview(client, server.base(), changed), "a classpath miss still publishes its preview");
             assertEquals(before.get("snapshot"), after.get("snapshot"));
             assertNotEquals(before.get("analyses"), after.get("analyses"));
         }
@@ -156,6 +160,14 @@ class WorkbenchApiMainTest {
     }
     private static List<String> stages(Map<String,Object> job) {
         return GraphJson.array(job.get("events")).stream().map(row -> GraphJson.string(GraphJson.object(row).get("stage"))).toList();
+    }
+    private static boolean publishedPreview(HttpClient client, URI base, Map<String,Object> job) throws Exception {
+        var response = client.send(HttpRequest.newBuilder(URI.create(base + "/analysis/jobs/" + job.get("id") + "/events"))
+                .timeout(Duration.ofSeconds(5)).header("Accept", "text/event-stream").header("Last-Event-ID", "1")
+                .GET().build(), HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, response.statusCode());
+        assertTrue(response.body().contains("event: job_completed"), response::body);
+        return response.body().contains("event: preview_ready");
     }
     private static Map<String,Object> gapPage(HttpClient client, URI base, Map<String,Object> job) throws Exception {
         var response = client.send(HttpRequest.newBuilder(URI.create(base + "/analysis/jobs/" + job.get("id") + "/gaps"))

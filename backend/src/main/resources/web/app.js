@@ -100,7 +100,7 @@
     if (!state.capabilities) return;
     const parsedHash = M.parseToolHash ? M.parseToolHash(location.hash) : { baseHash: location.hash, params: {} };
     const selected = workspaceTools[parsedHash.baseHash], panel = $('workbench-tool'), content = $('workbench-tool-content');
-    $('workspace-tools').open = false;
+    if ($('workspace-tools')) $('workspace-tools').open = false;
     $('repository-workspace').hidden = Boolean(selected);
     panel.hidden = !selected;
     if (!selected) {
@@ -134,22 +134,21 @@
   }
   async function configureRules(openEditor = true) {
     if (!state.graph) {
-      $('policy-settings').open = true;
+      if ($('policy-settings')) $('policy-settings').open = true;
       $('connect-error').hidden = true;
       $('connect-dialog').showModal();
       return;
     }
+    if (M.isPreliminaryTier(state.truthTier)) return loadTab('policy');
+    const epoch = state.epoch;
     await labelContext(state.context);
+    if (epoch !== state.epoch) return;
     if (!['analysis.manifest', 'spring.context'].includes(state.contextKinds.get(state.context))) {
-      const next = state.contexts.find(context => context.analysis);
-      if (next) {
-        state.graphFocus = null; state.explorer = null; state.metricSubject = null;
-        state.context = next.identity;
-        $('context').value = next.identity;
-        notifyContextsUpdated();
-      }
+      const next = state.contexts.find(context => context.analysis || context.identity.startsWith('analysis:') ||
+        context.identity.startsWith('spring-context:'));
+      if (next) chooseContext(next.identity);
     }
-    await loadTab('metrics');
+    await loadTab('rules');
     const editor = $('snapshot-policy-editor');
     if (editor && openEditor) {
       editor.open = true;
@@ -206,8 +205,6 @@
     state.incrementalSummary = null;
     const metrics = $('job-live-metrics');
     if (metrics) { metrics.hidden = true; metrics.replaceChildren(); }
-    const cmp = $('job-compare-prev');
-    if (cmp) cmp.hidden = true;
   }
   function renderTruthBanner() {
     const banner = $('workspace-truth-banner');
@@ -257,9 +254,7 @@
     const ghBar = $('github-hub-bar');
     if (ghBar) { ghBar.hidden = true; ghBar.replaceChildren(); }
     $('welcome').querySelector('h2').textContent = 'Connect a repository';
-    $('welcome').querySelector('p').textContent = isOnlineOnlyMode()
-      ? 'Connect a GitHub or HTTPS Git repository to explore architecture, Spring wiring, and verified AI repairs.'
-      : 'Use a local folder or a Git repository to explore dependencies and findings.';
+    $('welcome').querySelector('p').textContent = 'See how your code fits together and what needs attention.';
     syncOnlineModeUi();
     const connectBtn = $('welcome').querySelector('button[data-action=connect]');
     if (connectBtn) connectBtn.hidden = false;
@@ -298,8 +293,6 @@
     if (displayed && (checking || displayed.id !== job?.id)) {
       message = checking ? 'Checking current inputs. Showing a previous analysis until verification finishes.'
         : 'Showing a previous analysis. Its results are not verified against the current inputs.';
-    } else if (job?.reuse) {
-      message = 'Matching inputs verified. Reused the analysis from ' + new Date(job.reuse.sourceFinishedAt).toLocaleString() + '.';
     } else if (checking) {
       message = 'Checking current inputs…';
     } else if (state.submitting) {
@@ -307,51 +300,15 @@
     }
     if ($('result-status').textContent !== message) $('result-status').textContent = message;
   }
-  const PROJECTION_PROFILES = [
-    { value: 'strict', label: 'Strict Canonical (Direct Evidence)', pill: 'STRICT', tone: 'strict', note: 'Strict Canonical emits direct evidence only; DFD Compatibility adds derived cross-service flows.' },
-    { value: 'dfd-export', label: 'DFD Compatibility (Derived Flows)', pill: 'DFD_EXPORT', tone: 'dfd', note: 'DFD Compatibility preserves canonical facts and adds derived flow projections for DFD exports.' }
-  ];
-  function normalizeProjectionProfile(raw) {
-    const clean = String(raw || '').trim().toLowerCase().replace(/_/g, '-');
-    return clean === 'dfd-export' ? 'dfd-export' : 'strict';
+  function normalizeProjectionProfile() {
+    return 'strict';
   }
-  function projectionProfileMeta(raw) {
-    const norm = normalizeProjectionProfile(raw);
-    return PROJECTION_PROFILES.find(p => p.value === norm) || PROJECTION_PROFILES[0];
+  function syncProjectionProfileSelectors() {
+    state.projectionProfile = 'strict';
   }
-  function syncProjectionProfileSelectors(preferred) {
-    const allowedRaw = Array.isArray(state.capabilities?.projectionProfiles) && state.capabilities.projectionProfiles.length
-      ? state.capabilities.projectionProfiles.map(normalizeProjectionProfile)
-      : PROJECTION_PROFILES.map(p => p.value);
-    const allowedSet = new Set(allowedRaw);
-    const options = PROJECTION_PROFILES.filter(p => allowedSet.has(p.value));
-    const list = options.length ? options : PROJECTION_PROFILES;
-    const next = normalizeProjectionProfile(preferred ?? state.projectionProfile ?? state.capabilities?.defaultProjectionProfile ?? 'strict');
-    state.projectionProfile = list.some(p => p.value === next) ? next : list[0].value;
-    for (const id of ['projection-profile', 'connect-projection-profile']) {
-      const sel = $(id);
-      if (!sel) continue;
-      if (sel.options.length !== list.length || [...sel.options].some((o, i) => o.value !== list[i].value)) {
-        sel.replaceChildren(...list.map(p => new Option(p.label, p.value)));
-      }
-      sel.value = state.projectionProfile;
-    }
-    const note = $('projection-profile-note');
-    if (note) note.textContent = projectionProfileMeta(state.projectionProfile).note;
-  }
-  function renderJobProfilePill(rawProfile) {
+  function renderJobProfilePill() {
     const pill = $('job-profile-pill');
-    if (!pill) return;
-    if (!rawProfile && !state.job && !state.submitting) {
-      pill.hidden = true;
-      return;
-    }
-    const meta = projectionProfileMeta(rawProfile ?? state.projectionProfile ?? state.capabilities?.defaultProjectionProfile ?? 'strict');
-    pill.textContent = meta.pill;
-    pill.dataset.profile = meta.tone;
-    pill.title = meta.label;
-    pill.setAttribute('aria-label', 'Projection profile: ' + meta.pill);
-    pill.hidden = false;
+    if (pill) pill.hidden = true;
   }
   function syncRunControls() {
     const busy = state.submitting || (state.job && !M.terminal(state.job));
@@ -369,33 +326,33 @@
     $('analysis-mode-field').hidden = supportedModes.length <= 1;
     modeSelect.disabled = unavailable;
     const modeNotes = {
-      SYNTAX_FAST: 'Syntax-fast runs parallel Tree-sitter indexing + config scan (<10s) and skips JDK, Maven/Gradle, and deep Java semantics.',
-      TOPOLOGY_FAST: 'Topology-fast extracts polyglot routes, Compose/K8s infrastructure, and config wiring without JDK or deep Java symbol resolution.',
-      FAST_ARCHITECTURE: 'Quick analysis inventories the repository, prioritizes project code, and defers supported installed dependency trees and some Java details.'
+      FAST_ARCHITECTURE: 'See the project structure sooner.',
+      FULL: 'Check dependencies and framework behavior in more detail.'
     };
     const activeNote = modeNotes[modeSelect.value] || '';
-    $('analysis-mode-note').textContent = activeNote || 'Quick analysis inventories the repository, prioritizes project code, and defers supported installed dependency trees and some Java details.';
-    $('analysis-mode-note').hidden = $('analysis-mode-field').hidden || !activeNote;
-    const profileField = $('projection-profile-field');
-    const profileSelect = $('projection-profile');
-    const profileNote = $('projection-profile-note');
-    if (profileField && profileSelect) {
-      const showProfile = Boolean(state.capabilities?.analysisJobsEnabled);
-      profileField.hidden = !showProfile;
-      profileSelect.disabled = unavailable;
-      if (profileNote) profileNote.hidden = !showProfile;
+    const modeNoteEl = $('analysis-mode-note');
+    if (modeNoteEl) {
+      modeNoteEl.textContent = activeNote;
+      modeNoteEl.hidden = $('analysis-mode-field').hidden || !activeNote;
     }
-    $('artifact-recovery-note').hidden = !state.setups.find(setup => setup.id === state.setup)?.artifactPolicy;
+    const profileField = $('projection-profile-field');
+    if (profileField) profileField.hidden = true;
+    const profileNote = $('projection-profile-note');
+    if (profileNote) profileNote.hidden = true;
+    const recoveryNote = $('artifact-recovery-note');
+    if (recoveryNote) recoveryNote.hidden = true;
+    const forceBtn = $('analyze-force');
+    if (forceBtn) {
+      forceBtn.hidden = true;
+      forceBtn.disabled = true;
+    }
     $('analyze').disabled = unavailable;
     $('analyze').classList.toggle('is-busy', Boolean(busy));
     $('analyze').setAttribute('aria-busy', String(Boolean(busy)));
     $('analyze').textContent = state.retry && !state.submitting ? 'Retry submission' : busy ? 'Running…' : 'Run analysis';
-    $('analyze-force').hidden = !state.capabilities?.analysisResultReuseEnabled ||
-      !(state.job?.result?.graph || state.resultJob?.setup === state.setup && state.resultJob?.result?.graph);
-    $('analyze-force').disabled = unavailable || Boolean(state.retry);
     $('disconnect-repo').hidden = !state.connections.some(connection => connection.setup === state.setup);
     $('disconnect-repo').disabled = Boolean(busy);
-    $('run-options').hidden = $('analysis-mode-field').hidden && Boolean(profileField?.hidden) && $('analyze-force').hidden && $('disconnect-repo').hidden;
+    syncResultOptions();
   }
   function cleanRepoName(setupId, conn, setup) {
     let name = conn?.label || '';
@@ -466,6 +423,7 @@
     state.jobs = jobs;
     state.jobs.sort((a, b) => b.submittedAt.localeCompare(a.submittedAt));
     renderSidebar();
+    syncResultOptions();
   }
   async function connectServer() {
     notice('');
@@ -481,11 +439,11 @@
       }
       const authState = await window.EvoGitHubAuth?.refreshAuth?.({ notifyOnChange: false });
       window.EvoGitHubHub?.syncConnectTabsVisibility?.();
-      $('view-insights').hidden = !state.capabilities.architectureInsightsEnabled;
+      if ($('view-insights')) $('view-insights').hidden = !state.capabilities.architectureInsightsEnabled;
       $('tab-architecture-chat').hidden = !state.capabilities.architectureChatEnabled;
-      $('open-comparison').hidden = !state.capabilities.evolutionEnabled;
-      $('open-bridge-captures').hidden = !state.capabilities.bridgesEnabled;
-      $('workspace-tools').hidden = false;
+      if ($('open-comparison')) $('open-comparison').hidden = !state.capabilities.evolutionEnabled;
+      if ($('open-bridge-captures')) $('open-bridge-captures').hidden = !state.capabilities.bridgesEnabled;
+      if ($('workspace-tools')) $('workspace-tools').hidden = false;
       updateWorkspaceTool();
 
       const multiUserSignedOut = Boolean((authState?.me?.multiUserMode ?? state.capabilities.multiUserMode ?? false) && !authState?.me?.authenticated);
@@ -603,7 +561,7 @@
   async function connectRepository(event) {
     event.preventDefault(); $('connect-error').hidden = true; $('connect-submit').disabled = true;
     try {
-      const policy = $('repository-policy').value;
+      const policy = $('repository-policy')?.value || '';
       const intake = window.EvoGitHubHub?.getConnectSubmissionOptions?.() || { source: $('repository-source').value.trim(), ref: '', pullNumber: null, comparePrAfterConnect: false };
       const connection = await api('/analysis/connections', { source: intake.source, ...(policy.trim() ? { policy } : {}) });
       if (intake.ref || intake.pullNumber) {
@@ -616,7 +574,7 @@
       } else if (!state.job && state.setup === connection.setup) {
         await safe(() => submit());
       }
-    } catch (error) { $('connect-error').textContent = error.message; $('connect-error').hidden = false; $('repository-source').focus(); }
+    } catch (error) { $('connect-error').textContent = error.code ? M.apiError(error.code, 'connect') : error.message; $('connect-error').hidden = false; $('repository-source').focus(); }
     finally { $('connect-submit').disabled = false; }
   }
   let pendingDisconnectSetup = null;
@@ -683,27 +641,28 @@
     panel.dataset.tone = progress.tone;
     const fill = $('job-progress-fill');
     if (fill) fill.style.setProperty('--p', progress.ratio.toFixed(3));
-    const pill = $('job-status-pill');
-    if (pill) {
-      pill.textContent = progress.statusLabel;
-      pill.dataset.tone = progress.tone;
-      pill.hidden = !job && !submitting;
-    }
   }
   function findPreviousGraphForComparison(job) {
     if (!job?.result?.graph) return null;
-    const inc = job.incremental || state.liveProgress?.incremental || state.incrementalSummary;
-    const fromInc = inc?.baseGraphId;
-    if (typeof fromInc === 'string' && /^sha256:[0-9a-f]{64}$/.test(fromInc) && fromInc !== job.result.graph) {
-      return fromInc;
-    }
-    const older = state.jobs.find(item => item.setup === job.setup && item.id !== job.id && item.result?.graph && item.result.graph !== job.result.graph);
+    const older = state.jobs.find(item => item.setup === job.setup && item.id !== job.id &&
+      item.submittedAt < job.submittedAt && item.result?.graph && item.result.graph !== job.result.graph);
     return older?.result?.graph || null;
+  }
+  function syncResultOptions() {
+    const button = $('job-compare-prev');
+    const job = state.resultJob;
+    const previous = state.capabilities?.evolutionEnabled && job?.setup === state.setup && findPreviousGraphForComparison(job);
+    button.hidden = !previous;
+    button.onclick = previous ? () => {
+      $('run-options').open = false;
+      const repository = state.setups.find(setup => setup.id === job.setup)?.repository;
+      location.hash = M.buildCompareHash({ left: previous, right: job.result.graph, repo: repository?.value ?? repository });
+    } : null;
+    $('run-options').hidden = $('analysis-mode-field').hidden && $('disconnect-repo').hidden && button.hidden;
   }
   function renderLiveTelemetry(job, progress = null) {
     const activeProgress = progress || (state.liveProgress && job && state.liveProgress.jobId === job.id ? state.liveProgress : null);
     const liveMetrics = $('job-live-metrics');
-    const compareBtn = $('job-compare-prev');
 
     const tp = activeProgress && M.formatThroughput ? M.formatThroughput(activeProgress) : { rateText: '', etaText: '', stageCountText: '' };
     const pills = [];
@@ -716,18 +675,6 @@
       liveMetrics.replaceChildren(...pills);
     }
 
-    if (compareBtn) {
-      const prevGraph = job && M.terminal(job) ? findPreviousGraphForComparison(job) : null;
-      const showCompare = Boolean(state.capabilities?.evolutionEnabled && prevGraph && job?.result?.graph);
-      compareBtn.hidden = !showCompare;
-      if (showCompare) {
-        const setupObj = state.setups.find(s => s.id === job.setup);
-        const repoId = typeof setupObj?.repository === 'string' ? setupObj.repository : (setupObj?.repository?.value || '');
-        compareBtn.onclick = () => {
-          location.hash = M.buildCompareHash({ left: prevGraph, right: job.result.graph, repo: repoId, autorun: true });
-        };
-      }
-    }
     window.EvoGitHubHub?.syncPipelineStepper?.(job, activeProgress);
   }
   function showSubmittingLog(mode = 'FULL', projectionProfile = state.projectionProfile) {
@@ -740,14 +687,10 @@
     showProgressConnection();
     renderJobProfilePill(projectionProfile);
     const modeNote = $('job-mode');
-    modeNote.textContent = mode === 'SYNTAX_FAST'
-      ? 'Syntax-fast · 2-pass Tree-sitter + config index · zero JDK/Maven scan'
-      : mode === 'TOPOLOGY_FAST'
-      ? 'Topology-fast · polyglot declarative service graph · zero JDK/Maven scan'
-      : mode === 'FAST_ARCHITECTURE'
-      ? 'Quick analysis · reduced Java detail · installed Node packages inventoried'
-      : mode === 'FULL' ? 'Deep analysis' : '';
-    modeNote.hidden = !modeNote.textContent;
+    if (modeNote) {
+      modeNote.textContent = '';
+      modeNote.hidden = true;
+    }
     $('cancel-job').hidden = true;
     $('cancel-job').disabled = true;
     const details = $('run-details');
@@ -778,7 +721,16 @@
     const mode = $('analysis-mode-field').hidden ? 'FULL' : $('analysis-mode').value;
     const projectionProfile = normalizeProjectionProfile($('projection-profile')?.value || state.projectionProfile || state.capabilities?.defaultProjectionProfile || 'strict');
     const selectedRef = window.EvoGitHubHub?.getSelectedRef?.(setup) || '';
-    const request = state.retry ||= { setup, idempotencyKey: crypto.randomUUID(), projectionProfile, ...(force ? { force: true } : {}), ...(mode && mode !== 'FULL' ? { mode, analysisProfile: mode } : {}), ...(selectedRef ? { ref: selectedRef } : {}) };
+    if (state.retry && (
+      state.retry.setup !== setup
+      || (state.retry.mode || 'FULL') !== mode
+      || state.retry.projectionProfile !== projectionProfile
+      || Boolean(state.retry.force) !== Boolean(force)
+      || (state.retry.ref || '') !== selectedRef
+    )) {
+      state.retry = null;
+    }
+    const request = state.retry ||= { setup, idempotencyKey: crypto.randomUUID(), projectionProfile, ...(force ? { force: true } : {}), ...(mode && mode !== 'FULL' ? { mode } : {}), ...(selectedRef ? { ref: selectedRef } : {}) };
     state.autoOpenLog = true;
     $('run-options').open = false; state.submitting = request; syncRunControls(); updateResultStatus();
     showSubmittingLog(mode, projectionProfile);
@@ -788,6 +740,9 @@
       if (state.setup === setup && state.pollGeneration === generation) await selectJob(job, true);
       await refreshHistory();
     } catch (error) {
+      if (error?.status >= 400 && error?.status < 500 && state.retry === request) {
+        state.retry = null;
+      }
       state.autoOpenLog = false;
       if (state.setup === setup && state.pollGeneration === generation) {
         if (state.job) {
@@ -798,7 +753,7 @@
           $('job-events').replaceChildren();
           if (!state.graph) $('welcome').hidden = false;
         }
-        notice(error.code ? M.apiError(error.code) : error.message, true);
+        notice(error.code ? M.apiError(error.code, 'job') : error.message, true);
       }
     } finally {
       if (state.submitting === request) state.submitting = null;
@@ -1003,14 +958,16 @@
       } else if (job.state === 'CANCELLED') {
         window.EvoToast.push({ kind: 'warn', title: 'Analysis cancelled', detail: 'Run stopped before completion.' });
       } else {
-        window.EvoToast.push({ kind: 'ok', title: job.reuse ? 'Saved analysis reused' : 'Analysis complete', detail: repoLabel(job.setup) });
+        window.EvoToast.push({ kind: 'ok', title: runOutcomes[job.state], detail: repoLabel(job.setup) });
       }
     }
-    $('job-mode').textContent = job.mode === 'FAST_ARCHITECTURE' ? 'Quick analysis · reduced Java detail · installed Node packages inventoried'
-      : job.mode === 'FULL' ? 'Deep analysis' : '';
-    $('job-mode').hidden = !$('job-mode').textContent;
+    const modeEl = $('job-mode');
+    if (modeEl) {
+      modeEl.textContent = '';
+      modeEl.hidden = true;
+    }
     if (job.result?.graph) {
-      $('repository-description').textContent = 'Captured ' + new Date(job.reuse?.sourceFinishedAt || job.finishedAt || job.submittedAt).toLocaleString() + ' · Run a new analysis after changing the source.';
+      $('repository-description').textContent = 'Last analyzed ' + new Date(job.reuse?.sourceFinishedAt || job.finishedAt || job.submittedAt).toLocaleString();
       $('repository-description').hidden = false;
     }
     $('cancel-job').hidden = M.terminal(job); $('cancel-job').disabled = job.state === 'CANCELLING'; syncRunControls(); updateResultStatus();
@@ -1019,7 +976,6 @@
     syncActivityClock(job);
     showRunFailure(job);
     window.EvoGitHubHub?.syncPipelineStepper?.(job, state.liveProgress);
-    void window.EvoGitHubHub?.syncPartialGapStrip?.(job);
   }
   function shouldUseJobSse(job) {
     if (typeof EventSource !== 'function' || !job) return false;
@@ -1244,7 +1200,7 @@
     state.promotedFromPreview = false;
     state.moduleLabels = new Map(); state.contextKinds = new Map(); state.contextLoads = new Map(); state.contextLabels = new Map();
     $('analysis-workspace').hidden = false; $('welcome').hidden = true;
-    $('context').replaceChildren(el('option', '', 'Choose a context…')); $('context').firstChild.value = '';
+    $('context').replaceChildren(el('option', '', 'Choose a scope…')); $('context').firstChild.value = '';
     for (const context of state.contexts) {
       const meta = formatContext(context);
       const option = el('option', '', meta.label);
@@ -1259,6 +1215,7 @@
     $('context').value = state.context;
     notifyContextsUpdated();
     renderTruthBanner();
+    syncResultOptions();
     updateResultStatus();
     if (!wasPreliminary && window.EvoToast) {
       window.EvoToast.push({ kind: 'info', title: 'Preliminary structure ready', detail: 'Explore modules, graph, and captured source while deep analysis continues.' });
@@ -1364,7 +1321,7 @@
     const displayed = state.resultJob;
     if (state.graph === graph && displayed && !M.isPreliminaryTier?.(state.truthTier) && (displayed.id === publication.id ||
       publication.reuse?.sourceJob === (displayed.reuse?.sourceJob ?? displayed.id))) {
-      state.resultJob = publication; updateResultStatus(); return;
+      state.resultJob = publication; syncResultOptions(); updateResultStatus(); return;
     }
     const savedChatDraft = preserveInteraction ? (document.querySelector('#panel-architecture-chat textarea')?.value ?? null) : null;
     if (preserveInteraction && state.cy && !state.cy.destroyed()) {
@@ -1399,6 +1356,7 @@
 
     state.publication?.abort(); state.publication = new AbortController();
     state.graph = graph; state.resultJob = publication; state.contexts = discovery.contexts; state.reports = []; updateResultStatus();
+    syncResultOptions();
     state.truthTier = 'DEEP_SEMANTIC_COMPLETE';
     state.previewMeta = null;
     state.promotedFromPreview = promotedFromPreview;
@@ -1413,7 +1371,7 @@
     state.reportLoad = null;
     state.moduleLabels = new Map(); state.contextKinds = new Map(); state.contextLoads = new Map(); state.contextLabels = new Map();
     $('analysis-workspace').hidden = false; $('welcome').hidden = true;
-    $('context').replaceChildren(el('option', '', 'Choose a context…')); $('context').firstChild.value = '';
+    $('context').replaceChildren(el('option', '', 'Choose a scope…')); $('context').firstChild.value = '';
     for (const context of state.contexts) {
       const meta = formatContext(context);
       const option = el('option', '', meta.label);
@@ -1438,7 +1396,8 @@
       await loadTab('architecture-chat', { keepInspector: preserveInteraction });
       return;
     }
-    await loadTab(state.tab, { keepInspector: preserveInteraction });
+    const tab = state.tab === 'coverage' && !resultHasLimits() ? 'overview' : state.tab;
+    await loadTab(tab, { keepInspector: preserveInteraction });
     if (savedChatDraft) {
       const ta = document.querySelector('#panel-architecture-chat textarea');
       if (ta && !ta.value) {
@@ -1450,6 +1409,17 @@
   function notifyContextsUpdated() {
     document.dispatchEvent(new CustomEvent('evo:contexts-updated'));
     emitSnapshotChanged();
+  }
+  function chooseContext(context) {
+    state.graphFocus = null;
+    state.explorer = null;
+    state.metricSubject = null;
+    state.context = context;
+    $('context').value = context;
+    notifyContextsUpdated();
+  }
+  function resultHasLimits() {
+    return false;
   }
   function contextRecord(identity) {
     return state.contexts?.find(c => c.identity === identity) || { identity };
@@ -1637,8 +1607,7 @@
       append(el('div', 'gh-owner-row'), el('div', 'source-viewer-path', data.path || 'Captured file'), ownerPills),
       el('div', 'small muted', [
         data.language || 'text',
-        data.startLine && data.endLine ? `Lines ${data.startLine}–${data.endLine} of ${data.totalLines || data.endLine}` : null,
-        data.digest ? M.shortDigest(data.digest) : null
+        data.startLine && data.endLine ? `Lines ${data.startLine}–${data.endLine} of ${data.totalLines || data.endLine}` : null
       ].filter(Boolean).join(' · '))
     );
     const barActions = el('div', 'remedy-patch-actions');
@@ -2124,6 +2093,7 @@
     return false;
   }
   async function loadTab(tab, opts = {}) {
+    if (tab === 'coverage') tab = 'overview';
     const panel = $('panel-' + tab);
     if (!panel) return;
     invalidate(Boolean(opts.keepInspector)); state.tab = tab; const epoch = state.epoch;
@@ -2135,8 +2105,9 @@
       control.tabIndex = selected ? 0 : -1;
     }
     $('search-form').hidden = tab !== 'structure';
+    $('view-coverage').hidden = true;
     for (const option of document.querySelectorAll('.view-links [data-open-tab]')) {
-      if (option.dataset.openTab === tab) option.setAttribute('aria-current', 'page');
+      if (option.dataset.openTab === (tab === 'rules' ? 'policy' : tab)) option.setAttribute('aria-current', 'page');
       else option.removeAttribute('aria-current');
     }
     const updateSpringViews = () => {
@@ -2148,14 +2119,18 @@
     document.querySelectorAll('.analysis-content > [role=tabpanel]').forEach(n => n.hidden = n !== (group || panel));
     document.querySelectorAll('[data-group-panel]').forEach(n => n.hidden = n !== panel);
     panel.hidden = false;
+    if (opts.focus) {
+      if (!panel.hasAttribute('tabindex')) panel.tabIndex = -1;
+      panel.focus();
+    }
 
-    const contextFreeTab = ['evolution', 'bridges'].includes(tab);
-    if (!state.context && !contextFreeTab) { if (panel) { panel.setAttribute('aria-busy', 'false'); panel.replaceChildren(empty('Choose an analysis context', 'Select the module or repository context above. Results are scoped to that selection.')); } return; }
+    const contextFreeTab = ['overview', 'coverage', 'evolution', 'bridges'].includes(tab);
+    if (!state.context && !contextFreeTab) { if (panel) { panel.setAttribute('aria-busy', 'false'); panel.replaceChildren(empty('Choose a scope', 'Select a module or the whole repository above.')); } return; }
     state.view = new AbortController(); const signal = state.view.signal; if (panel) { panel.setAttribute('aria-busy', 'true'); panel.replaceChildren(empty('Loading…', 'Reading the captured analysis.')); }
     const tabName = $('view-' + tab)?.textContent ?? $('tab-' + tab)?.textContent ?? tab;
     $('view-status').textContent = 'Loading ' + tabName + '…';
     try {
-      const reports = ['policy', 'metrics'].includes(tab) ? loadReports() : null;
+      const reports = ['policy', 'metrics', 'rules'].includes(tab) && !M.isPreliminaryTier(state.truthTier) ? loadReports() : null;
       if (tab !== 'overview' && state.context) {
         await labelContext(state.context);
         void labelContextOptions();
@@ -2314,7 +2289,7 @@
   }
   function downloadBlob(blob, name) { const url = URL.createObjectURL(blob), link = el('a'); link.href = url; link.download = name; document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 10000); }
   function download(value, name) { downloadBlob(new Blob([JSON.stringify(value, null, 2)], { type: 'application/json' }), name); }
-  async function inspectFinding(item, reportId, env) {
+  async function inspectFinding(item, reportId, env, extraActions = []) {
     const finding = item.result, bundle = finding.bundle, rule = finding.rule?.header || finding.rule, actions = [];
     if (bundle) {
       if (item.bundleIdentity) {
@@ -2344,7 +2319,7 @@
       actions.push({ label: 'Finding path', run: () => inspect('Finding path', 'DEPENDENCY EVIDENCE', { items: [{ vertices: bundle.path, edges: bundle.relationships, feasibility: bundle.region.classification === 'UNKNOWN' ? 'UNKNOWN' : 'SAT' }], status: bundle.status }) });
       if (bundle.path.length) actions.push({ label: 'Show finding graph', run: () => { state.graphFocus = { seed: bundle.path[0], context: bundle.request.context ?? env.context, scope: bundle.request.scope, relationshipKinds: bundle.request.relationshipKinds }; closeInspector(); return loadTab('graph'); } });
     }
-    return inspect(rule?.name || rule?.id || 'Rule evidence', 'POLICY EVIDENCE', finding, actions);
+    return inspect(rule?.name || rule?.id || 'Rule evidence', 'POLICY EVIDENCE', finding, [...actions, ...extraActions]);
   }
   const diagnosisReasons = Object.freeze({
     UNSUPPORTED_FINDING: 'Diagnosis requires verified dependency path and supported rule kinds (FORBIDDEN_DEPENDENCY, ACYCLIC, BOUNDARY).',
@@ -2879,16 +2854,7 @@
     const node = card('Architecture Health', detailed ? 'Structural, modular, framework, and policy health.' : '');
     node.classList.add('evo-v2-card');
     if (M.isPreliminaryTier?.(state.truthTier)) {
-      const info = M.truthTierInfo(state.truthTier, state.previewMeta);
-      node.append(
-        append(el('div', 'notice'),
-          el('strong', '', 'Architecture Health pending deep semantic analysis'),
-          el('p', 'small', info.detail)),
-        append(el('div', 'toolbar'),
-          btn('Explore Dependency Map', () => loadTab('graph'), 'button primary'),
-          btn('Browse RepoMap & Source', () => loadTab('repomap'), 'button subtle'),
-          btn('Browse Structure', () => loadTab('structure'), 'button subtle'))
-      );
+      node.append(el('p', 'muted', 'The score will be available after analysis finishes.'));
       return node;
     }
     const container = el('div');
@@ -2919,7 +2885,6 @@
       const overallTone = M.v2OverallTone(v2);
       const conf = M.confidenceBadge(v2.confidence);
       const numericScore = v2.score != null && v2.status !== 'WITHHELD' ? Number(v2.score) : null;
-      const hasInterval = Number(v2.uncertaintyDelta ?? 0) > 0 && v2.conservativeLowerBound != null && numericScore != null && Number(v2.conservativeLowerBound) < numericScore - 0.05;
 
       const showcase = renderScoreShowcase({
         mode: 'dimensions',
@@ -2933,58 +2898,10 @@
 
       const leftCol = el('div');
       leftCol.append(showcase);
-      if (hasInterval) {
-        leftCol.append(el('span', 'evo-v2-range-badge',
-          `Conservative lower bound ${Number(v2.conservativeLowerBound).toFixed(1)} · observed ${numericScore.toFixed(1)} (Δ${Number(v2.uncertaintyDelta).toFixed(1)})`));
-      }
 
-      // Companion Analysis Confidence panel (strictly separate from Health!)
-      const confPanel = el('aside', 'evo-confidence-panel');
-      confPanel.setAttribute('aria-label', 'Analysis confidence');
-      const confPill = el('span', 'evo-score-pill', `${conf.icon} ${conf.label}`);
-      confPill.dataset.tone = conf.tone;
-      confPanel.append(
-        append(el('div', 'evo-confidence-head'),
-          el('span', 'evo-confidence-title', 'Analysis confidence'),
-          confPill),
-        append(el('div', 'evo-confidence-score-row'),
-          el('strong', 'evo-confidence-num', conf.pctText),
-          el('span', 'small muted', conf.evidenceTier ? conf.evidenceTier.replaceAll('_', ' ') : 'Evidence coverage'))
-      );
+      const hero = append(el('div', 'evo-v2-hero is-single'), leftCol);
 
-      const c = v2.confidence || {};
-      const signals = [
-        ['Parse completeness', c.parseCompleteness],
-        ['Internal edge completeness', c.internalEdgeCompleteness],
-        ['Semantic resolution', c.overallSemanticResolution],
-        ['Build completeness', c.buildCompleteness],
-        ...(c.springSpaceDefiniteness != null ? [['Spring space definiteness', c.springSpaceDefiniteness]] : [])
-      ];
-      const signalGrid = el('div', 'evo-confidence-signals');
-      for (const [labelText, ratioVal] of signals) {
-        if (ratioVal == null || !Number.isFinite(Number(ratioVal))) continue;
-        const pct = Math.max(0, Math.min(100, Math.round(Number(ratioVal) * 100)));
-        const sTone = pct >= 85 ? 'good' : pct >= 60 ? 'warn' : 'danger';
-        const track = el('span', 'evo-signal-track');
-        const fill = el('i');
-        fill.style.width = pct + '%';
-        track.append(fill);
-        const sRow = append(el('div', 'evo-signal-row'), el('span', '', labelText), track, el('span', 'evo-signal-val', pct + '%'));
-        sRow.dataset.tone = sTone;
-        signalGrid.append(sRow);
-      }
-      confPanel.append(signalGrid);
-      const confFooter = el('div', 'toolbar');
-      const gapTotal = Math.max(Number(c.openGapCount || 0), Number(state.resultJob?.result?.gapCount || 0));
-      if (gapTotal > 0) {
-        confFooter.append(btn(`Inspect ${gapTotal.toLocaleString()} coverage gaps →`, () => loadTab('coverage'), 'text-button'));
-      }
-      if (detailed) confFooter.append(btn('Raw JSON', () => inspect('Architecture Health', 'ASSESSMENT V2', v2), 'text-button'));
-      confPanel.append(confFooter);
-
-      const hero = append(el('div', 'evo-v2-hero'), leftCol, confPanel);
-
-      // 7 Interactive Architecture Dimensions with expandable Sub-Metrics & Calibration Tracks
+      // Architecture Dimensions
       const dimsWrap = el('div', 'evo-v2-dims-list');
       for (const dim of v2.dimensions || []) {
         const dTone = M.v2DimensionTone(dim, conf.tier);
@@ -2998,7 +2915,7 @@
         const titleWrap = append(el('div', 'evo-v2-dim-title-wrap'),
           dot,
           el('span', 'evo-v2-dim-name', dim.displayName || dim.id),
-          el('span', 'evo-v2-dim-meta', detailed && dim.iso25010Mapping ? `${dim.iso25010Mapping} · ${Number(dim.weight || 0)}%` : `${Number(dim.weight || 0)}%`));
+          el('span', 'evo-v2-dim-meta', `${Number(dim.weight || 0)}%`));
 
         const end = el('div', 'evo-dim-end');
         const meter = el('span', 'evo-micro-meter' + (dNum == null ? ' is-empty' : ''));
@@ -3008,11 +2925,7 @@
           fill.style.width = Math.max(0, Math.min(100, dNum)).toFixed(1) + '%';
           meter.append(fill);
         }
-        const valStr = dNum != null
-          ? (Number(dim.uncertaintyDelta ?? 0) > 0 && dim.conservativeLowerBound != null && Number(dim.conservativeLowerBound) < dNum - 0.05
-              ? `${Number(dim.conservativeLowerBound).toFixed(0)}–${dNum.toFixed(0)}`
-              : dNum.toFixed(1))
-          : (dim.status === 'NOT_APPLICABLE' ? 'N/A' : 'Withheld');
+        const valStr = dNum != null ? dNum.toFixed(1) : (dim.status === 'NOT_APPLICABLE' ? 'N/A' : 'Withheld');
         end.append(meter, el('strong', 'evo-ledger-val' + (dNum == null ? ' is-muted' : ''), valStr));
 
         dDetails.append(append(el('summary', 'evo-v2-dim-summary'), titleWrap, end));
@@ -3027,23 +2940,6 @@
               el('span', 'evo-submetric-title', sub.displayName || sub.id),
               el('span', 'evo-submetric-val', `${rawStr} · ${subScore}`))
           );
-          if (sub.curve && sub.rawValue != null) {
-            const pos = M.subMetricPosition(sub.rawValue, sub.curve);
-            const track = append(el('div', 'evo-calibration-track'),
-              el('span', 'evo-calibration-zone is-ideal'),
-              el('span', 'evo-calibration-zone is-acceptable'),
-              el('span', 'evo-calibration-zone is-critical'));
-            const pin = el('span', 'evo-calibration-pin');
-            pin.style.left = pos.percent + '%';
-            pin.title = `${pos.zoneLabel} (${rawStr})`;
-            track.append(pin);
-            const legend = append(el('div', 'evo-calibration-legend'),
-              el('span', '', `Ideal ${sub.curve.ideal}`),
-              el('span', '', `Acceptable ${sub.curve.acceptable}`),
-              el('span', '', `Poor ${sub.curve.poor}`),
-              el('span', '', `Critical ${sub.curve.critical}`));
-            sCard.append(track, legend);
-          }
           if (sub.explanation) sCard.append(el('p', 'small muted', sub.explanation));
           if (sub.remediationHint) sCard.append(el('p', 'small', 'Tip: ' + sub.remediationHint));
           if (Array.isArray(sub.witnesses) && sub.witnesses.length) {
@@ -3064,9 +2960,9 @@
         dimsWrap.append(dDetails);
       }
 
-      const pieces = [hero, dimsWrap];
+      const pieces = [hero, detailed ? dimsWrap : append(el('details', 'inventory-details'), el('summary', '', 'Score breakdown'), dimsWrap)];
 
-      // Whole-Repository Context Breakdown (clickable module/service drilldown)
+      // Context Score Breakdown (clickable module/service drilldown)
       if (detailed && Array.isArray(v2.contextBreakdown) && v2.contextBreakdown.length) {
         const ctxList = el('div', 'evo-context-score-list');
         for (const item of v2.contextBreakdown) {
@@ -3083,49 +2979,13 @@
           append(cBtn,
             append(el('div'),
               el('strong', '', item.label || item.contextId),
-              el('p', 'small muted', `${item.kind} · ${Number(item.entityCount || 0).toLocaleString()} entities · ${item.confidenceTier}`)),
+              el('p', 'small muted', `${item.kind} · ${Number(item.entityCount || 0).toLocaleString()} entities`)),
             el('strong', 'evo-ledger-val', scoreLabel));
           ctxList.append(cBtn);
         }
         pieces.push(el('h3', 'small', 'Context Score Breakdown (click to drill down)'), ctxList);
       }
 
-      // Inferred Architecture Style & Layer Map + 1-click Customize as Policy YAML
-      if (detailed && v2.inferredLayers && v2.inferredLayers.style) {
-        const styleStrip = el('div', 'evo-layer-map-strip');
-        const layerNames = Object.keys(v2.inferredLayers.layerPackages || {});
-        append(styleStrip,
-          append(el('div'),
-            el('strong', '', `Inferred Architecture Style: ${v2.inferredLayers.style}`),
-            el('p', 'small muted', layerNames.length ? `Detected layers: ${layerNames.join(' · ')}` : 'Inferred from package & stereotype conventions.')),
-          btn('Customize as Policy YAML →', () => configureRules(true), 'button subtle'));
-        pieces.push(styleStrip);
-      }
-
-      const actions = el('div', 'toolbar');
-      if (!detailed) {
-        actions.append(
-          btn('Open Dependency Map', () => loadTab('graph'), 'button primary'),
-          btn('Findings & Repair', () => loadTab('policy'), 'button subtle'),
-          btn('Full metrics →', () => loadTab('metrics'), 'button subtle')
-        );
-      }
-      actions.append(btn('Customize rules', () => configureRules(true), 'button subtle'));
-      if (state.capabilities?.architectureChatEnabled) {
-        actions.append(btn('Ask AI', () => {
-          state.chatSeedPrompt = `Review our Architecture Health score (${rangeText}, band ${v2.healthBand}) and prioritize the highest-leverage structural refactorings.`;
-          return loadTab('architecture-chat');
-        }, 'button subtle'));
-      }
-      const prevGraph = !detailed && state.capabilities?.evolutionEnabled && state.resultJob ? findPreviousGraphForComparison(state.resultJob) : null;
-      if (prevGraph && state.resultJob?.result?.graph) {
-        const setupObj = state.setups.find(s => s.id === state.resultJob.setup);
-        const repoId = typeof setupObj?.repository === 'string' ? setupObj.repository : (setupObj?.repository?.value || '');
-        actions.append(btn('Compare with previous snapshot →', () => {
-          location.hash = M.buildCompareHash({ left: prevGraph, right: state.resultJob.result.graph, repo: repoId, autorun: true });
-        }, 'button subtle'));
-      }
-      pieces.push(actions);
       container.replaceChildren(...pieces);
     };
 
@@ -3145,7 +3005,7 @@
   }
 
   function architectureScoreCard(env) {
-    const node = card('Architecture assessment', 'Rules are evaluated on the selected Java or Spring context of this snapshot.');
+    const node = card('Architecture rules', 'Checks apply to the selected scope.');
     if (!['analysis.manifest', 'spring.context'].includes(env.contextFamily) && !env.reportIds.length) {
       node.append(el('p', 'small muted', 'Select a Java or Spring analysis context to review architecture rules.'));
       return node;
@@ -3315,44 +3175,105 @@
     await loadTab('architecture-chat');
     $('panel-architecture-chat').querySelector('textarea')?.focus();
   }
+  function openChatRepairDraft(env, prompt) {
+    if (env.signal.aborted || env.graph !== state.graph || env.context !== state.context
+        || M.isPreliminaryTier(state.truthTier) || !window.EvoRepairStudio?.mount) return;
+    const connection = state.connections.find(item => item.setup === env.setup);
+    const setup = state.setups.find(item => item.id === env.setup);
+    let repairSignal;
+    return inspect('Draft a code change', 'REPAIR STUDIO', signal => {
+      repairSignal = AbortSignal.any([signal, env.signal]);
+      return { prompt };
+    }, [], [], undefined, (body, draft) => {
+      window.EvoRepairStudio.mount(body, {
+        env: { ...env, signal: repairSignal }, reportId: null, findings: [], initialPrompt: draft.prompt,
+        api, resolveLabels, openCapturedSource: openCapturedSourceModal, inspectFinding, askAboutFinding,
+        downloadBlob, capabilities: state.capabilities, setupId: env.setup,
+        isGitHubRepo: Boolean(window.EvoGitHubHub?.isGitHubConnection?.(connection, setup))
+      });
+      body.querySelector('textarea')?.focus();
+    });
+  }
   async function architectureChatView(env) {
     if (!state.capabilities.architectureChatEnabled) {
       return empty('Architecture chat unavailable', 'Start a Workbench server with architecture chat support.');
     }
-    architectureChatAssets ??= Promise.all([loadToolAsset('link', '/architecture-chat.css'),
-    loadToolAsset('script', '/architecture-chat.js')]).catch(error => { architectureChatAssets = null; throw error; });
+    architectureChatAssets ??= Promise.all([loadToolAsset('link', '/architecture-chat.css?v=20261201b'),
+    loadToolAsset('script', '/architecture-chat.js?v=20261201b')]).catch(error => { architectureChatAssets = null; throw error; });
     await architectureChatAssets;
     return window.EvoArchitectureChat.createView(env, {
-      M, state, $, api, inspect, inspectFinding, inspectDiagnosis, inspectCapturedRepair, loadTab, openCapturedSourceModal
+      M, state, $, api, inspect, inspectFinding, inspectDiagnosis, inspectCapturedRepair, loadTab, openCapturedSourceModal,
+      openChatRepairDraft
     });
+  }
+  function resultNextStep(env) {
+    const title = el('h2');
+    const detail = el('p');
+    const actions = el('div', 'workbench-next-actions');
+    const copy = append(el('div', 'result-summary-copy'), title, detail);
+    copy.setAttribute('aria-live', 'polite');
+    const node = append(el('section', 'workbench-next'), copy, actions);
+    const open = tab => loadTab(tab, { focus: true });
+    const preliminary = M.isPreliminaryTier(state.truthTier);
+    const show = (heading, text, action, run) => {
+      title.textContent = heading;
+      detail.hidden = !text;
+      detail.textContent = text;
+      actions.replaceChildren();
+      if (action) actions.append(btn(action, run, 'button primary'));
+    };
+    if (preliminary) {
+      show('Early results', 'Analysis is still running.', env.context ? 'Open dependency map' : '', () => open('graph'));
+      return node;
+    }
+    const scopes = new Set(state.contexts.map(context => context.identity));
+    const openReport = report => {
+      if (state.context !== report.context) chooseContext(report.context);
+      state.activePolicyReports.set(report.context, report.identity);
+      return open('policy');
+    };
+    const finish = () => {
+      const summary = M.reviewSummary(state.reports.filter(report => scopes.has(report.context)), env.context);
+      if (summary.kind === 'findings') {
+        const count = summary.report.findingCount;
+        const heading = summary.reportsWithFindings > 1
+          ? `Findings in ${summary.reportsWithFindings.toLocaleString()} reports`
+          : `${count.toLocaleString()} ${count === 1 ? 'finding' : 'findings'} to review`;
+        const text = summary.report.context !== env.context ? 'Found in another scope.' : '';
+        show(heading, text, 'View findings', () => openReport(summary.report));
+      } else {
+        const heading = summary.kind === 'clear' ? 'No architecture findings detected' : 'Architecture analysis ready';
+        show(heading, 'Explore dependencies, structure, and wiring across the codebase.',
+          env.context ? 'Open dependency map' : '', () => open('graph'));
+      }
+    };
+    if (!state.reportIds.length && Array.isArray(state.resultJob?.result?.reports)) {
+      finish();
+    } else {
+      show('Reading checks…', '', '', null);
+      loadReports().then(() => {
+        if (!env.signal.aborted) finish();
+      }).catch(() => {
+        if (!env.signal.aborted) show('Checks could not be loaded', '', 'Retry checks', () => open('overview'));
+      });
+    }
+    return node;
   }
   const views = {
     'architecture-chat': architectureChatView,
     overview(env) {
-      const node = el('div');
+      const node = append(el('div'), resultNextStep(env));
+      if (!env.context || M.isPreliminaryTier(state.truthTier)) return node;
       const useV2 = Boolean(state.capabilities?.architectureScoreV2Enabled);
       const grid = el('div', 'overview-layout');
       if (useV2) {
         grid.append(architectureScoreV2Card(env, { detailed: false }));
-        const trendV2 = window.EvoWave3?.renderArchitectureTrendCard?.(state.jobs || []);
-        if (trendV2) node.append(grid, trendV2);
-        else node.append(grid);
+        node.append(grid);
         return node;
       }
-      const next = append(el('section', 'workbench-next'),
-        append(el('div'), el('h2', '', 'Snapshot overview')));
-      const routes = append(el('div', 'workbench-next-actions'),
-        btn('Browse structure', () => loadTab('structure'), 'button subtle'),
-        btn('RepoMap & Source', () => loadTab('repomap'), 'button subtle'),
-        btn('Gaps & Coverage', () => loadTab('coverage'), 'button subtle'),
-        btn('Findings & Repair', () => loadTab('policy'), 'button subtle'));
-      if (state.capabilities?.architectureChatEnabled) {
-        routes.append(btn('Open architecture chat', () => loadTab('architecture-chat'), 'button primary'));
-      }
-      next.append(routes);
-      node.append(next, grid);
+      node.append(grid);
       const stats = el('div', 'summary-table');
-      const health = card('Architecture assessment');
+      const health = card('Architecture summary');
       health.classList.add('overview-context');
       const inventory = append(el('details', 'inventory-details'), el('summary', '', 'Structure counts'), stats);
       let requested = false;
@@ -3380,203 +3301,82 @@
       }
       inventory.addEventListener('toggle', () => { if (inventory.open && !requested) readCounts(); });
       health.append(inventory);
-      const healthActions = append(el('div', 'toolbar'), btn('Review score and rules', () => configureRules(false)));
-      const prevGraph = state.capabilities?.evolutionEnabled && state.resultJob ? findPreviousGraphForComparison(state.resultJob) : null;
-      if (prevGraph && state.resultJob?.result?.graph) {
-        const setupObj = state.setups.find(s => s.id === state.resultJob.setup);
-        const repoId = typeof setupObj?.repository === 'string' ? setupObj.repository : (setupObj?.repository?.value || '');
-        healthActions.append(btn('Compare with Previous Snapshot →', () => {
-          location.hash = M.buildCompareHash({ left: prevGraph, right: state.resultJob.result.graph, repo: repoId, autorun: true });
-        }, 'button subtle'));
-      }
+      const healthActions = append(el('div', 'toolbar'), btn('Metrics & score', () => loadTab('metrics')));
       health.append(healthActions);
       grid.append(health);
-      const trendLegacy = window.EvoWave3?.renderArchitectureTrendCard?.(state.jobs || []);
-      if (trendLegacy) node.append(trendLegacy);
       return node;
     },
-    async coverage(env) {
-      const node = card('Gaps & Coverage Inspector', 'Every unresolved symbol, missing dependency, opaque condition, and analyzer boundary stays explicitly recorded so partial evidence is never mistaken for absence.');
-      const viewSel = selectControl('Gap view', [['CURRENT', 'Current unresolved gaps'], ['HISTORY', 'Historical resolved/superseded'], ['ALL', 'All gap records']], 'CURRENT');
-      const filterInput = el('input');
-      filterInput.type = 'search';
-      filterInput.placeholder = 'Filter by reason code, path or symbol…';
-      filterInput.setAttribute('aria-label', 'Filter capability gaps');
-      const toolbar = append(el('div', 'toolbar'), field('Graph gap view', viewSel), field('Filter', filterInput));
-      if (state.capabilities?.architectureChatEnabled) {
-        toolbar.append(btn('Ask AI to prioritize remediation', () => {
-          state.chatSeedPrompt = 'Inspect the recorded capability gaps in this snapshot and provide a concrete, prioritized remediation plan to improve semantic coverage.';
-          return loadTab('architecture-chat');
-        }, 'button primary'));
-      }
-      const coverageSummaryBox = el('div');
-      const groupBox = el('div');
-      const recordsBox = el('div');
-      node.append(toolbar, coverageSummaryBox, groupBox, recordsBox);
+    coverage(env) {
+      const node = card('Analysis limits', 'See what could not be checked and what you can do next.');
+      const showRecord = item => {
+        const reason = M.humanReason(item.reasonCode || item.properties?.reasonCode || item.properties?.reason || item.kind);
+        const subject = item.path || item.qualifiedName || item.spelling || item.subject?.key ||
+          (typeof item.subject === 'string' ? item.subject : '');
+        const location = subject && !subject.includes(':sha256:') && !subject.startsWith('sha256:') ? subject : '';
+        const openSource = item.path ? [{ label: 'Open captured source', run: () => openCapturedSourceModal(env.graph, item.path) }] : [];
+        return row({ label: reason.title }, () => inspect(reason.title, 'CAPABILITY GAP', { reason, record: item }, openSource), location);
+      };
+      const records = (label, fetchPage) => {
+        const content = el('div');
+        const details = append(el('details', 'inventory-details'), el('summary', '', label), content);
+        const load = async () => {
+          content.replaceChildren();
+          content.setAttribute('aria-busy', 'true');
+          try {
+            await pagedList(content, env, fetchPage, showRecord, 'No records here', 'Check the other list for limits outside this scope.');
+          } catch (_) {
+            if (!env.signal.aborted) content.replaceChildren(el('p', '', 'Records could not be loaded.'), btn('Retry', load));
+          } finally {
+            content.setAttribute('aria-busy', 'false');
+          }
+        };
+        const loadOnOpen = () => {
+          if (!details.open) return;
+          details.removeEventListener('toggle', loadOnOpen);
+          void load();
+        };
+        details.addEventListener('toggle', loadOnOpen);
+        return details;
+      };
 
-      let selectedReason = '';
-      let cachedJobGaps = [];
-      let jobGapsCursor = null;
-      let graphGapItems = [];
-      let visibleLimit = 80;
-      let version = 0;
-
-      function extractGapCode(item) {
-        return item.reasonCode || item.properties?.reasonCode || item.properties?.reason || item.reason || (item.kind && item.kind !== 'CAPABILITY_GAP' ? item.kind : 'CAPABILITY_GAP');
-      }
-
-      function renderGroupCards(reasonPairs, headingText) {
-        if (!reasonPairs.length) return;
-        const grid = el('div', 'gaps-summary-grid');
-        for (const { code, count } of reasonPairs) {
-          const info = M.humanReason(code);
-          const bucket = M.classifyGapObligation ? M.classifyGapObligation(code) : { label: 'Boundary' };
-          const gCard = btn('', () => {
-            selectedReason = selectedReason === code ? '' : code;
-            filterInput.value = selectedReason;
-            renderFiltered();
-            for (const c of grid.children) c.classList.toggle('is-selected', c.dataset.code === selectedReason);
-          }, 'gap-group-card' + (selectedReason === code ? ' is-selected' : ''));
-          gCard.dataset.code = code;
-          append(gCard,
-            append(el('div', 'gap-group-head'), el('strong', '', info.title), el('span', 'gap-group-count', count.toLocaleString())),
-            el('span', 'gap-code-chip', `${code} · ${bucket.label}`),
-            el('p', 'small muted', info.explanation),
-            el('p', 'gap-remediation-tip', 'Action: ' + info.action)
-          );
-          grid.append(gCard);
-        }
-        groupBox.replaceChildren(el('h3', '', headingText), grid);
-      }
-
-      // Load job coverage obligations summary when jobId is available (always clears skeleton in finally!)
       if (env.jobId && state.capabilities?.analysisCoverageEnabled) {
-        coverageSummaryBox.replaceChildren(skeleton(2));
-        api('/analysis/jobs/' + env.jobId + '/coverage', undefined, env.signal, 'GET').then(cov => {
-          if (env.signal.aborted) return;
-          coverageSummaryBox.replaceChildren();
-          const ob = cov.obligations || {};
-          const obSum = (ob.environment || 0) + (ob.authority || 0) + (ob.boundary || 0) + (ob.source || 0);
-          coverageSummaryBox.append(el('p', 'small muted', `Completion: ${cov.completion || 'PARTIAL'} · ${Number(cov.totalGaps || 0).toLocaleString()} total gaps (${Number(cov.counted || 0).toLocaleString()} ledger records classified)`));
-          if (obSum > 0) {
-            const barWrap = el('div', 'obligation-bar-wrap');
-            const bar = el('div', 'obligation-bar');
-            const legend = el('div', 'obligation-legend');
-            for (const [k, lbl, cls] of [['environment', 'Environment & Build', 'is-env'], ['authority', 'Authority / Policy', 'is-auth'], ['boundary', 'Analyzer Boundary', 'is-boundary'], ['source', 'Source / Dynamic', 'is-source']]) {
-              const count = ob[k] || 0;
-              if (!count) continue;
-              const seg = el('span', 'obligation-seg ' + cls);
-              seg.style.width = ((count / obSum) * 100).toFixed(1) + '%';
-              seg.title = `${lbl}: ${count}`;
-              bar.append(seg);
-              legend.append(append(el('span', 'obligation-legend-item'), el('span', 'obligation-dot ' + cls), el('span', '', `${lbl}: ${count.toLocaleString()}`)));
+        const reasons = el('div', 'analysis-limit-reasons');
+        const loadReasons = async () => {
+          reasons.replaceChildren(el('p', 'muted', 'Reading recorded limits…'));
+          reasons.setAttribute('aria-busy', 'true');
+          try {
+            const coverage = await api('/analysis/jobs/' + env.jobId + '/coverage', undefined, env.signal);
+            if (env.signal.aborted) return;
+            const total = coverage.totalGaps;
+            const heading = Number.isInteger(total) && total > 0
+              ? `${total.toLocaleString()} recorded ${total === 1 ? 'limit' : 'limits'} in this run`
+              : 'No run-wide reasons were reported';
+            reasons.replaceChildren(el('h3', '', heading));
+            if (coverage.counted < coverage.ledgerTotal) {
+              reasons.append(el('p', 'small muted', `Common reasons from ${coverage.counted.toLocaleString()} of ${coverage.ledgerTotal.toLocaleString()} records.`));
             }
-            if (bar.childElementCount) {
-              barWrap.append(bar, legend);
-              coverageSummaryBox.append(barWrap);
+            const items = M.gapRemediationActions(coverage.topReasons);
+            const reasonList = rows => append(el('ul', 'limit-reason-list'), ...rows.map(reason => append(el('li'),
+              el('strong', '', reason.title + ' (' + reason.count.toLocaleString() + ')'),
+              el('p', 'muted', reason.action))));
+            if (items.length) reasons.append(reasonList(items.slice(0, 3)));
+            if (items.length > 3) {
+              reasons.append(append(el('details', 'inventory-details'), el('summary', '', 'More reasons'), reasonList(items.slice(3))));
             }
+          } catch (_) {
+            if (!env.signal.aborted) reasons.replaceChildren(el('p', '', 'Reasons could not be loaded.'), btn('Retry', loadReasons));
+          } finally {
+            reasons.setAttribute('aria-busy', 'false');
           }
-          if (Array.isArray(cov.topReasons) && cov.topReasons.length) {
-            renderGroupCards(cov.topReasons.map(r => ({ code: r.reason, count: r.count })), 'Gap Reasons & Remediation Guide');
-          }
-        }).catch(() => {
-          if (!env.signal.aborted) coverageSummaryBox.replaceChildren();
-        }).finally(() => {
-          if (!env.signal.aborted && coverageSummaryBox.querySelector('.evo-skeleton-stack')) {
-            coverageSummaryBox.replaceChildren();
-          }
-        });
+        };
+        node.append(reasons, records('Run records', cursor => api('/analysis/jobs/' + env.jobId + '/gaps',
+          { size: 50, ...(cursor ? { cursor } : {}) }, env.signal)));
+        void loadReasons();
       }
-
-      function renderFiltered() {
-        const term = filterInput.value.trim().toLowerCase();
-        // Prioritize structured job CapabilityGapRecords (with real reasonCode/subject/mechanism) before generic graph CAPABILITY_GAP nodes
-        const seen = new Set(cachedJobGaps.map(g => g.identity).filter(Boolean));
-        const extraGraphGaps = graphGapItems.filter(gg => {
-          if (gg.identity && seen.has(gg.identity)) return false;
-          const code = extractGapCode(gg);
-          // When structured job gaps are present, avoid drowning them in bare uncoded CAPABILITY_GAP placeholders
-          if (cachedJobGaps.length && code === 'CAPABILITY_GAP' && !gg.qualifiedName && !gg.path) return false;
-          return true;
-        });
-        const combined = [...cachedJobGaps, ...extraGraphGaps];
-        const visible = combined.filter(item => {
-          if (!term) return true;
-          return JSON.stringify(item).toLowerCase().includes(term);
-        });
-        const list = el('div', 'list');
-        if (!visible.length) {
-          recordsBox.replaceChildren(empty(term ? 'No matching gap records' : 'No recorded capability gaps',
-            term ? 'Clear or loosen the filter to inspect all recorded gaps.' : 'No gaps were recorded for the selected context and view.'));
-          return;
-        }
-        visible.slice(0, visibleLimit).forEach(item => {
-          const code = extractGapCode(item);
-          const info = M.humanReason(code);
-          const bucket = M.classifyGapObligation ? M.classifyGapObligation(code) : null;
-          const subjectText = item.subject || item.path || item.qualifiedName || item.spelling || item.properties?.subject || '';
-          const cleanSubject = /^sha256:[0-9a-f]{16,}$/i.test(subjectText) ? M.shortDigest(subjectText) : subjectText;
-          const titleText = info.title + (cleanSubject && !info.title.includes(cleanSubject) ? ' — ' + cleanSubject : '');
-          const subtitle = [bucket?.label, item.mechanismCategory || item.properties?.mechanismCategory, code].filter(Boolean).join(' · ');
-          list.append(row({
-            identity: item.identity,
-            label: titleText,
-            kind: code
-          }, () => inspect(info.title, 'CAPABILITY GAP', { humanExplanation: info, obligation: bucket?.label, record: item },
-            item.path ? [{ label: 'Open captured source', run: () => openCapturedSourceModal(env.graph, item.path) }] : []), subtitle));
-        });
-        const shownCount = Math.min(visible.length, visibleLimit);
-        const pager = el('div', 'page-footer');
-        pager.append(el('span', 'small muted', `Showing ${shownCount.toLocaleString()} of ${visible.length.toLocaleString()} loaded gaps${jobGapsCursor ? ' · More on server' : ''}`));
-        if (visible.length > visibleLimit) {
-          pager.append(btn('Show 80 more', () => { visibleLimit += 80; renderFiltered(); }, 'button subtle'));
-        }
-        if (jobGapsCursor && env.jobId) {
-          pager.append(btn('Load more gaps', () => safe(loadMoreJobGaps), 'button subtle'));
-        }
-        recordsBox.replaceChildren(el('h3', '', `Recorded Gaps (${visible.length.toLocaleString()}${jobGapsCursor ? '+' : ''})`), list, pager);
+      if (env.context) {
+        node.append(records('Records for this scope', cursor => env.query('gaps', { view: 'CURRENT' },
+          { size: 50, ...(cursor ? { cursor } : {}) })));
       }
-
-      async function loadMoreJobGaps() {
-        if (!env.jobId || !jobGapsCursor) return;
-        const page = await api('/analysis/jobs/' + env.jobId + '/gaps', { size: 50, cursor: jobGapsCursor }, env.signal, 'POST');
-        if (env.signal.aborted) return;
-        if (Array.isArray(page?.items)) cachedJobGaps.push(...page.items);
-        jobGapsCursor = page?.continuation || null;
-        visibleLimit = Math.max(visibleLimit, cachedJobGaps.length);
-        renderFiltered();
-      }
-
-      async function loadGraphGaps() {
-        const current = ++version;
-        recordsBox.replaceChildren(skeleton(3));
-        try {
-          const [graphRes, jobRes] = await Promise.all([
-            env.query('gaps', { view: viewSel.value }, { size: 50 }).catch(() => ({ items: [] })),
-            env.jobId && !cachedJobGaps.length
-              ? api('/analysis/jobs/' + env.jobId + '/gaps', { size: 50 }, env.signal, 'POST').catch(() => ({ items: [] }))
-              : Promise.resolve(null)
-          ]);
-          if (env.signal.aborted || current !== version) return;
-          graphGapItems = graphRes?.items || [];
-          if (jobRes && Array.isArray(jobRes.items)) {
-            cachedJobGaps = jobRes.items;
-            jobGapsCursor = jobRes.continuation || null;
-            if (!groupBox.childElementCount && cachedJobGaps.length) {
-              const groups = M.summarizeGaps(cachedJobGaps);
-              renderGroupCards(groups.map(g => ({ code: g.code, count: g.count })), 'Observed Gap Categories');
-            }
-          }
-          renderFiltered();
-        } catch (err) {
-          if (!env.signal.aborted && current === version) {
-            recordsBox.replaceChildren(empty('Graph gap query unavailable', err.message), btn('Retry', loadGraphGaps));
-          }
-        }
-      }
-      viewSel.addEventListener('change', () => safe(loadGraphGaps));
-      filterInput.addEventListener('input', renderFiltered);
-      await loadGraphGaps();
       return node;
     },
     async repomap(env) {
@@ -3687,8 +3487,7 @@
             const head = append(el('div', 'repomap-file-head'),
               el('span', 'repomap-rank', '#' + (f.rank ?? (idx + 1))),
               el('span', 'repomap-path', f.path),
-              f.language ? el('span', 'badge', f.language) : null,
-              f.gapCount ? el('span', 'badge warn', f.gapCount + ' gap' + (f.gapCount === 1 ? '' : 's')) : null
+              f.language ? el('span', 'badge', f.language) : null
             );
             const bar = el('div', 'repomap-score-track');
             const fill = el('div', 'repomap-score-fill');
@@ -3706,14 +3505,6 @@
             list.append(cardBtn);
           });
           leftPane.replaceChildren(list);
-          if (data.renderedMap) {
-            const rawDetails = append(el('details', 'inventory-details'), el('summary', '', 'Rendered text RepoMap (LLM prompt format)'),
-              append(el('div', 'remedy-patch-actions'), btn('Copy rendered map', async () => {
-                try { await navigator.clipboard?.writeText(data.renderedMap); window.EvoToast?.push({ kind: 'ok', title: 'RepoMap copied' }); } catch (_) {}
-              }, 'button subtle')),
-              el('pre', 'repomap-rendered-pre', data.renderedMap));
-            leftPane.append(rawDetails);
-          }
           if (!activePath && files[0]?.path) loadSource(files[0].path, 1, 200);
         } catch (err) {
           if (!env.signal.aborted && current === mapVersion) {
@@ -3758,7 +3549,7 @@
               f.readable === false ? el('span', 'badge warn', 'Binary') : null
             );
             const kb = f.size != null ? (f.size < 1024 ? f.size + ' B' : (f.size / 1024).toFixed(1) + ' KB') : '';
-            cardBtn.append(head, el('div', 'repomap-meta-row', [kb, f.sourceKind, f.digest ? M.shortDigest(f.digest) : null].filter(Boolean).join(' · ')));
+            cardBtn.append(head, kb ? el('div', 'repomap-meta-row', kb) : null);
             list.append(cardBtn);
           });
           const pager = el('div', 'remedy-patch-actions');
@@ -3819,8 +3610,11 @@
       }
       level.addEventListener('change', () => { trail = []; safe(load); }); population.addEventListener('change', () => safe(load)); sourceSet.addEventListener('change', () => safe(load)); await load(); return node;
     },
+    rules(env) {
+      return architectureScoreCard(env);
+    },
     async policy(env) {
-      const node = card('Findings & Repair');
+      const node = card('Findings');
       if (M.isPreliminaryTier?.(state.truthTier)) {
         node.append(empty('Policy evaluation & automated repair pending',
           'Preliminary structure is currently loaded. Policy checks, diagnosis, and repair actions unlock automatically when deep semantic analysis completes.'));
@@ -3829,70 +3623,75 @@
       const conn = state.connections.find(c => c.setup === env.setup);
       const setupRec = state.setups.find(s => s.id === env.setup);
       const isGh = Boolean(window.EvoGitHubHub?.isGitHubConnection?.(conn, setupRec));
+      const repairWorkspace = (reportId, findings) => {
+        const host = el('div');
+        const details = append(el('details', 'inventory-details repair-workspace'), el('summary', '', 'Propose a code change'), host);
+        let studio;
+        const mount = () => studio ||= window.EvoRepairStudio.mount(host, {
+          env, reportId, findings, api, resolveLabels, openCapturedSource: openCapturedSourceModal,
+          inspectFinding, askAboutFinding, downloadBlob, capabilities: state.capabilities, setupId: env.setup, isGitHubRepo: isGh
+        });
+        details.addEventListener('toggle', () => { if (details.open) mount(); });
+        return {
+          details,
+          open(item) {
+            details.open = true;
+            mount().selectFinding(item);
+            details.querySelector('summary').focus();
+          }
+        };
+      };
       if (!env.reportIds.length) {
         const bar = append(el('div', 'rs-policy-bar'),
-          el('span', 'small muted', 'No architecture rules configured for this view.'),
+          el('span', 'small muted', 'No checks reported for this scope.'),
           btn('Configure rules', () => configureRules(true), 'button subtle'));
         node.append(bar);
-        if (window.EvoRepairStudio?.mount) {
-          const studioHost = el('div');
-          studioHost.style.marginTop = '12px';
-          node.append(studioHost);
-          window.EvoRepairStudio.mount(studioHost, {
-            env, reportId: null, findings: [], api, resolveLabels,
-            openCapturedSource: openCapturedSourceModal, inspectFinding, askAboutFinding,
-            downloadBlob, capabilities: state.capabilities, setupId: env.setup, isGitHubRepo: isGh
-          });
-        }
+        if (window.EvoRepairStudio?.mount) node.append(repairWorkspace(null, []).details);
         return node;
       }
       const toolbar = el('div', 'toolbar'), reports = el('select'), kinds = el('select'); reports.setAttribute('aria-label', 'Policy report'); kinds.setAttribute('aria-label', 'Rules or findings');
       env.reportIds.forEach((report, index) => { const option = el('option', '', 'Policy report ' + (index + 1)); option.value = report.identity; reports.append(option); });
       reports.hidden = env.reportIds.length <= 1;
       const active = state.activePolicyReports?.get(env.context);
-      if (env.reportIds.some(report => report.identity === active)) reports.value = active;
+      const defaultReport = env.reportIds.find(report => report.identity === active)
+        || env.reportIds.find(report => report.findingCount > 0) || env.reportIds[0];
+      reports.value = defaultReport.identity;
       for (const op of ['findings', 'rules']) { const option = el('option', '', op === 'rules' ? 'Evaluated rules' : 'Findings'); option.value = op; kinds.append(option); }
       toolbar.append(reports, kinds, btn('Configure rules', () => configureRules(true), 'button subtle')); node.append(toolbar); const results = el('div'); node.append(results); let version = 0;
       async function load() {
         const current = ++version, id = reports.value, op = kinds.value;
+        const report = env.reportIds.find(report => report.identity === id);
+        const status = null;
+        const emptyHint = report.ruleCount === 0 ? 'This report contains no evaluated rules.' : 'Open Evaluated rules for details.';
         results.replaceChildren(empty('Loading…', 'Reading the selected report.'));
         try {
           if (op === 'findings' && window.EvoRepairStudio?.mount) {
-            const layout = el('div', 'rs-layout');
             const rail = el('div', 'rs-findings-rail');
-            const studioHost = el('div');
-            layout.append(rail, studioHost);
             const loadedFindings = [];
-            let studioHandle = null;
+            const repair = repairWorkspace(id, loadedFindings);
             await pagedList(rail, env, cursor => env.report(id, op, {}, { size: 50, ...(cursor ? { cursor } : {}) }), item => {
               loadedFindings.push(item);
               const finding = item.result, rule = finding.rule?.header || finding.rule;
               const label = rule?.name || rule?.id || finding.kind || 'Evaluated rule';
               const wrap = el('div', 'rs-finding-item-wrap');
-              const r = row({ label, kind: finding.classification || finding.status }, () => {
-                studioHandle?.selectFinding?.(item);
-                return inspectFinding(item, id, env);
-              }, [rule?.severity, finding.status].filter(Boolean).join(' · '));
-              r.dataset.findingId = item.identity;
-              const studioBtn = btn('Fix →', () => {
-                studioHandle?.selectFinding?.(item);
-                studioHost.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
-              }, 'button subtle rs-open-studio-btn');
+              const repairAction = { label: 'Propose a code change', run: () => {
+                closeInspector();
+                repair.open(item);
+              } };
               const issueBtn = (isGh && state.capabilities?.githubEnterpriseEnabled && window.EvoGitHubEnterprise?.openCreateIssueModal)
-                ? btn('Issue', () => window.EvoGitHubEnterprise.openCreateIssueModal(env.setup, {
+                ? { label: 'Create GitHub issue', run: () => window.EvoGitHubEnterprise.openCreateIssueModal(env.setup, {
                     graph: env.graph, report: id, findingId: item.identity, title: label, filePath: finding.path || ''
-                  }), 'button subtle rs-open-studio-btn')
+                  }) }
                 : null;
-              append(wrap, r, studioBtn, issueBtn);
+              const r = row({ label, kind: finding.classification || finding.status }, () =>
+                inspectFinding(item, id, env, issueBtn ? [repairAction, issueBtn] : [repairAction]),
+              [rule?.severity, finding.status].filter(Boolean).join(' · '));
+              r.dataset.findingId = item.identity;
+              wrap.append(r);
               return wrap;
-            }, 'No observed findings', 'Review the report status and rule denominator before interpreting this result.');
+            }, 'No findings reported', emptyHint);
             if (!env.signal.aborted && current === version) {
-              studioHandle = window.EvoRepairStudio.mount(studioHost, {
-                env, reportId: id, findings: loadedFindings, api, resolveLabels,
-                openCapturedSource: openCapturedSourceModal, inspectFinding, askAboutFinding,
-                downloadBlob, capabilities: state.capabilities, setupId: env.setup, isGitHubRepo: isGh
-              });
-              results.replaceChildren(layout);
+              results.replaceChildren(...[status, rail, repair.details].filter(Boolean));
             }
             return;
           }
@@ -3906,11 +3705,15 @@
             }, [rule?.severity, finding.status].filter(Boolean).join(' · '));
             r.dataset.findingId = item.identity;
             return r;
-          }, op === 'findings' ? 'No observed findings' : 'No evaluated rules', 'Review the report status and rule denominator before interpreting this result.');
-          if (!env.signal.aborted && current === version) results.replaceChildren(target);
+          }, op === 'findings' ? 'No findings reported' : 'No evaluated rules', 'Choose another report to see its checks.');
+          if (!env.signal.aborted && current === version) results.replaceChildren(...[status, target].filter(Boolean));
         } catch (error) { if (!env.signal.aborted && current === version) results.replaceChildren(empty('Report unavailable', error.message), btn('Retry', load)); }
       }
-      reports.addEventListener('change', () => safe(load)); kinds.addEventListener('change', () => safe(load)); await load(); return node;
+      reports.addEventListener('change', () => {
+        state.activePolicyReports.set(env.context, reports.value);
+        safe(load);
+      });
+      kinds.addEventListener('change', () => safe(load)); await load(); return node;
     },
     async spring(env) {
       const node = card('Spring Architecture & Configuration Space', 'Inspect detected Spring beans, injection points, HTTP endpoints, registration decisions, and symbolic configuration conditions.');
@@ -3938,23 +3741,11 @@
       }
       const toolbar = append(el('div', 'toolbar'),
         ctxSelect ? field('Spring context', ctxSelect) : null,
-        field('View', select),
-        btn('Compare configurations (MUST / MAY) →', () => loadTab('configurations'), 'button subtle'));
+        field('View', select));
       node.append(pills, toolbar);
-      const wave3Host = el('div');
       const results = el('div');
-      node.append(wave3Host, results);
+      node.append(results);
       let version = 0;
-      const loadWave3 = () => {
-        wave3Host.replaceChildren();
-        const queryCtx = ctxSelect ? ctxSelect.value : activeCtx;
-        return window.EvoWave3?.renderSpringEnhancements?.(
-          wave3Host,
-          { ...env, context: queryCtx },
-          api,
-          { onOpenSource: (p, ln) => openCapturedSourceModal(env, p, ln) }
-        );
-      };
       async function load() {
         syncPills();
         const current = ++version, category = select.value, target = el('div');
@@ -3973,12 +3764,12 @@
             { size: 50, ...(cursor ? { cursor } : {}) },
             { context: queryCtx }
           ), item => row(item, () => inspectEntity(item, { ...env, context: queryCtx, request: M.request(queryCtx) })),
-            'No Spring evidence available in this context', 'Select a Spring module context or inspect captured configurations.');
+            'No Spring evidence available in this context', 'Select a Spring module context.');
           if (!env.signal.aborted && current === version) results.replaceChildren(target);
         } catch (error) { if (!env.signal.aborted && current === version) results.replaceChildren(empty('Spring evidence unavailable', error.message), btn('Retry', load)); }
       }
-      if (ctxSelect) ctxSelect.addEventListener('change', () => { activeCtx = ctxSelect.value; safe(load); safe(loadWave3); });
-      select.addEventListener('change', () => safe(load)); await Promise.all([load(), loadWave3()]); return node;
+      if (ctxSelect) ctxSelect.addEventListener('change', () => { activeCtx = ctxSelect.value; safe(load); });
+      select.addEventListener('change', () => safe(load)); await load(); return node;
     },
     async configurations(env) {
       const node = card('Compare configurations', 'Compare dependencies within this captured analysis. Recorded configurations and modeled examples are distinct from a running application.');
@@ -4061,10 +3852,9 @@
             if (!entry.scopes.includes(scope.value)) { scope.value = [...scope.options].find(option => !option.disabled).value; selectedSubject = env.context; subjectLabel.textContent = 'Using the selected context at a scope supported by this metric.'; }
           }
           const value = await env.query('metric', { metric: metric.value, subject: selectedSubject }, undefined, { scope: scope.value, relationshipKinds: relationshipKinds(scope.value) }); if (env.signal.aborted || current !== version) return;
-          const data = value.items[0]; definition.replaceChildren(); if (entry) definition.append(el('p', 'muted', entry.meaning), append(el('details'), el('summary', '', 'Definition, formula & population'), el('p', '', entry.formula), el('p', 'muted small', entry.population), btn('Full definition', () => inspect('Metric definition', 'METRIC DEFINITION', entry), 'text-button')));
-          result.replaceChildren(); if (!data) { result.append(empty('Metric unavailable', 'The backend did not publish a value.')); return; }
+          const data = value.items[0]; definition.replaceChildren(); if (entry) definition.append(el('p', 'muted', entry.meaning));
+          result.replaceChildren(); if (!data) { result.append(empty('Metric unavailable', 'The metric could not be computed for this context.')); return; }
           result.append(append(el('div', 'metric-result'), el('strong', 'metric-value', data.value == null ? 'Unavailable' : data.value.amount + ' ' + data.value.unit)));
-          result.append(append(el('div', 'toolbar'), btn('Inputs, distribution & evidence', () => inspect('Metric details', 'CANONICAL METRIC', value), 'text-button'), btn('Download metric JSON', () => download(value, 'architecture-metric.json'), 'text-button')));
           const rankings = data.details?.ranking || data.details?.hotspots; if (Array.isArray(rankings)) {
             await resolveLabels(rankings.map(value => value.identity), env); if (env.signal.aborted || current !== version) return;
             result.append(el('h3', '', 'Ranked dependencies & coupling hotspots'), el('p', 'muted small', rankings.length + ' rows shown' + (data.details.rankingPopulation == null ? '' : ' from ' + data.details.rankingPopulation + ' ranked entities') + (data.details.rankingTruncated ? ' · Ranking is bounded' : '')));
@@ -4403,7 +4193,7 @@
     }
   };
   const presetBox = $('policy-presets');
-  if (presetBox && Array.isArray(M.policyTemplates)) {
+  if (presetBox && Array.isArray(M.policyTemplates) && $('repository-policy')) {
     for (const preset of M.policyTemplates) {
       const chip = btn(preset.label, () => { $('repository-policy').value = preset.yaml; $('connect-error').hidden = true; }, 'chip');
       chip.title = preset.description;
@@ -4411,12 +4201,12 @@
     }
   }
   document.querySelectorAll('[data-action=connect]').forEach(n => n.addEventListener('click', () => {
-    $('connect-title').textContent = 'Connect your code';
+    $('connect-title').textContent = 'Connect repository';
     $('connect-error').hidden = true;
     window.EvoGitHubHub?.setConnectTab?.('manual');
     $('connect-dialog').showModal();
   }));
-  $('policy-example').addEventListener('click', () => { if ($('repository-policy').value.trim()) { $('connect-error').textContent = 'The policy field already contains rules. Clear it before inserting an example.'; $('connect-error').hidden = false; return; } $('repository-policy').value = 'schema: architecture-policy:v1\nid: project.cycles\nversion: "1"\nrules:\n  - id: project.no-cycles\n    version: "1"\n    kind: ACYCLIC\n    severity: ERROR\n    scope: TYPE\n    relationships: [graph.depends-on]\n    within: {origins: [PROJECT]}\n'; });
+  $('policy-example')?.addEventListener('click', () => { if ($('repository-policy')?.value.trim()) { $('connect-error').textContent = 'The policy field already contains rules. Clear it before inserting an example.'; $('connect-error').hidden = false; return; } if ($('repository-policy')) $('repository-policy').value = 'schema: architecture-policy:v1\nid: project.cycles\nversion: "1"\nrules:\n  - id: project.no-cycles\n    version: "1"\n    kind: ACYCLIC\n    severity: ERROR\n    scope: TYPE\n    relationships: [graph.depends-on]\n    within: {origins: [PROJECT]}\n'; });
   document.querySelectorAll('[data-action=refresh]').forEach(n => n.addEventListener('click', () => safe(async () => {
     await connectServer();
     if (!state.job) return;
@@ -4448,14 +4238,14 @@
   $('context-picker-shell')?.addEventListener('focusin', labelContextOptions);
   $('context-picker-shell')?.addEventListener('pointerenter', labelContextOptions);
   $('analyze').addEventListener('click', () => safe(() => submit()));
-  $('analyze-force').addEventListener('click', () => safe(() => submit(true)));
+  $('analyze-force')?.addEventListener('click', () => safe(() => submit(true)));
   $('cancel-job').addEventListener('click', () => safe(async () => {
     const id = state.job?.id, generation = state.pollGeneration; if (!id) return;
     const job = await api('/analysis/jobs/' + id + '/cancel', {});
     if (selectedJob(id, generation) && job.revision >= state.job.revision) { state.job = job; renderJob(job); }
   }));
   $('history-more').addEventListener('click', () => safe(() => refreshHistory(true)));
-  $('context').addEventListener('change', () => { state.graphFocus = null; state.explorer = null; state.metricSubject = null; state.context = $('context').value; notifyContextsUpdated(); safe(() => loadTab(state.tab)); });
+  $('context').addEventListener('change', () => { chooseContext($('context').value); safe(() => loadTab(state.tab)); });
   $('tabs').addEventListener('click', event => { const tab = event.target.closest('[data-tab]'); if (tab) safe(() => loadTab(tab.dataset.tab)); });
   $('tabs').addEventListener('keydown', event => {
     if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
@@ -4548,19 +4338,19 @@
   window.addEventListener('resize', () => { state.cy?.resize(); syncSidebarState(); });
   syncSidebarState();
   $('open-wiki-dossier')?.addEventListener('click', () => {
-    $('workspace-tools').open = false;
+    if ($('workspace-tools')) $('workspace-tools').open = false;
     void window.EvoCommunityAdvisory?.openWikiDossierModal?.(api, state.graph, state.context);
   });
   $('header-mcp-trigger')?.addEventListener('click', () => {
-    $('workspace-tools').open = false;
+    if ($('workspace-tools')) $('workspace-tools').open = false;
     void (window.EvoMcpScipHub?.openMcpStudio || window.EvoCommunityAdvisory?.openMcpSetupModal)?.(api, state.capabilities);
   });
   $('open-mcp-setup')?.addEventListener('click', () => {
-    $('workspace-tools').open = false;
+    if ($('workspace-tools')) $('workspace-tools').open = false;
     void (window.EvoMcpScipHub?.openMcpStudio || window.EvoCommunityAdvisory?.openMcpSetupModal)?.(api, state.capabilities);
   });
   $('open-scip-upgrade')?.addEventListener('click', () => {
-    $('workspace-tools').open = false;
+    if ($('workspace-tools')) $('workspace-tools').open = false;
     void window.EvoMcpScipHub?.openScipDrawer?.(api, { graphId: state.graph, contextId: state.context });
   });
   window.EvoWorkbench = {

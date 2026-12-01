@@ -574,47 +574,20 @@
       const limited = chosenEngine === 'cytoscape' && !isCommunityMode && (visible.length < nodes.length || edges.length < graph.edges.length);
 
       const resolvedLevel = String(graph.metadata?.resolvedLevel || graph.metadata?.level || '').toUpperCase();
-      const cycleMode = String(graph.metadata?.cycleMode || 'SCC').toUpperCase();
-      const sccSummary = graph.metadata?.sccSummary || null;
       const isTruncated = Boolean(graph.metadata?.truncated || graph.metadata?.isTruncated);
 
       const countsText = resolvedLevel === 'MACRO'
-        ? `${nodes.length} community super-nodes · ${edges.length} inter-community edges`
-          + (graph.metadata?.totalProjectNodes ? ` (representing ${Number(graph.metadata.totalProjectNodes).toLocaleString()} entities)` : '')
+        ? `${nodes.length} communities · ${edges.length} connections`
+          + (graph.metadata?.totalProjectNodes ? ` (${Number(graph.metadata.totalProjectNodes).toLocaleString()} entities)` : '')
         : isCommunityMode
-          ? `${communityCompounds.length} Leiden communities · ${nodes.length} nodes`
-            + (Number(graph.metadata?.externalNodeCount || 0) > 0 ? ` (${graph.metadata.externalNodeCount} external)` : '')
-            + ` · ${graph.edges.length} edges · Q=${Number(graph.metadata?.communityModularity ?? 0).toFixed(3)} · ${graph.metadata?.misplacedCount ?? 0} misplaced`
+          ? `${communityCompounds.length} communities · ${nodes.length} nodes · ${graph.edges.length} edges`
           : visible.length.toLocaleString() + ' nodes · ' + edges.length.toLocaleString() + ' relationships' +
-            (limited ? ' shown of ' + nodes.length.toLocaleString() + ' nodes and ' + graph.edges.length.toLocaleString() + ' relationships returned' : '');
+            (limited ? ' (showing top ' + visible.length.toLocaleString() + ' of ' + nodes.length.toLocaleString() + ')' : '');
 
       const counts = el('p', 'graph-counts', countsText);
       counts.setAttribute('role', 'status');
 
-      // Honest metadata badges strip (Level, Engine, CycleMode: SCC, Truncated, TrustTier)
-      const metaStrip = el('div', 'evo-graph-meta-strip');
-      if (resolvedLevel) {
-        metaStrip.append(el('span', 'evo-graph-pill is-accent', 'Level: ' + resolvedLevel));
-      }
-      const engineBadge = el('span', 'evo-graph-pill', chosenEngine === 'webgl2' ? 'Renderer: WebGL2' : 'Renderer: Cytoscape');
-      metaStrip.append(engineBadge);
-      metaStrip.append(el('span', 'evo-graph-pill',
-        sccSummary && Number(sccSummary.cyclicBlockCount || 0) > 0
-          ? `Cycles: ${cycleMode} (${sccSummary.cyclicBlockCount} SCC blocks)`
-          : `Cycles: ${cycleMode}`
-      ));
-      if (isTruncated) {
-        const capInfo = graph.metadata?.cappedNodeCount ? ` (${Number(graph.metadata.cappedNodeCount).toLocaleString()} omitted)` : '';
-        metaStrip.append(el('span', 'evo-graph-pill is-warn', 'Truncated' + capInfo));
-      }
-      if (window.EvoTrust) {
-        const dominantTier = M.isPreliminaryTier?.(state.truthTier)
-          ? 'SOURCE_SYNTAX'
-          : (nodes[0] ? window.EvoTrust.inferFromRecord(nodes[0]) : 'COMPILER');
-        metaStrip.append(window.EvoTrust.renderBadge(dominantTier, { compact: true }));
-      }
-
-      const status = isTruncated ? el('p', 'graph-message', 'The query reached its bound. Expand a community or focus specific nodes for detail.') : null;
+      const status = isTruncated ? el('p', 'graph-message', 'Showing a focused view. Expand a community or select a node to inspect more.') : null;
       const edgesMissing = !graph.edges.length ? el('p', 'graph-message', 'This scope has nodes and no recorded relationships for the selected view.') : null;
 
       const shortCounts = new Map();
@@ -655,7 +628,7 @@
       const nodeList = () => append(el('div', 'graph-node-list'), ...visible.slice(0, 24).map(item =>
         btn(fullLabel(item), () => inspectNode(item), 'graph-node-link')));
 
-      content.replaceChildren(counts, metaStrip, ...[status, edgesMissing].filter(Boolean));
+      content.replaceChildren(counts, ...[status, edgesMissing].filter(Boolean));
       if (chosenEngine === 'none') {
         content.append(empty('Interactive view unavailable', 'Inspect the captured nodes below or download the projection.'),
           nodeList(), details, btn('Retry graph', () => load()));
@@ -951,6 +924,64 @@
       const hoverBar = el('div', 'evo-graph-hover-bar', 'Hover any node to preview trust tier and degree.');
       const dialog = el('dialog', 'map-fullscreen');
       dialog.setAttribute('aria-label', 'Expanded dependency map');
+      const openGraphExplorerNewTab = () => {
+        const token = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+        const ctxLabel = state.contextLabels?.get(selectedContext) || context.selectedOptions?.[0]?.textContent || '';
+        const repoTitle = document.querySelector('#repository-title')?.textContent?.trim() || '';
+        const payload = {
+          title: repoTitle || 'Architecture Graph',
+          repoName: repoTitle,
+          contextLabel: ctxLabel,
+          scope: scope.value,
+          graphId: env.graph || '',
+          contextId: selectedContext || '',
+          snapshotId: env.snapshot || '',
+          nodes: graph.nodes.map(n => ({ ...n, fullLabel: fullLabel(n) })),
+          edges: graph.edges,
+          metadata: graph.metadata || {}
+        };
+        try {
+          const prefix = 'evo-graph-tab:';
+          const existing = [];
+          for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith(prefix)) existing.push(k);
+          }
+          existing.sort();
+          while (existing.length >= 8) {
+            localStorage.removeItem(existing.shift());
+          }
+          localStorage.setItem(prefix + token, JSON.stringify(payload));
+        } catch (_) {}
+        const url = '/graph-explorer.html?key=' + encodeURIComponent(token)
+          + '&graph=' + encodeURIComponent(env.graph || '')
+          + '&context=' + encodeURIComponent(selectedContext || '');
+        window.open(url, '_blank');
+      };
+
+      const popoutBtn = btn('', openGraphExplorerNewTab, 'button graph-popout-button');
+      popoutBtn.id = 'open-graph-new-tab';
+      popoutBtn.setAttribute('aria-label', 'Open interactive graph in new tab');
+      popoutBtn.title = 'Open interactive dark graph in new tab';
+      const popoutSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+      popoutSvg.setAttribute('viewBox', '0 0 24 24');
+      popoutSvg.setAttribute('width', '14');
+      popoutSvg.setAttribute('height', '14');
+      popoutSvg.setAttribute('fill', 'none');
+      popoutSvg.setAttribute('stroke', 'currentColor');
+      popoutSvg.setAttribute('stroke-width', '2');
+      popoutSvg.setAttribute('stroke-linecap', 'round');
+      popoutSvg.setAttribute('stroke-linejoin', 'round');
+      popoutSvg.setAttribute('aria-hidden', 'true');
+      const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p1.setAttribute('d', 'M14 3h7v7');
+      const p2 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p2.setAttribute('d', 'M10 14L21 3');
+      const p3 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      p3.setAttribute('d', 'M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5');
+      popoutSvg.append(p1, p2, p3);
+      popoutBtn.append(popoutSvg, el('span', 'graph-popout-label', 'New tab'));
+
       const expand = btn('Expand map', () => {
         previousViewport = webgl ? webgl.getViewport() : (cy ? { zoom: cy.zoom(), pan: cy.pan() } : null);
         dialog.append(board);
@@ -959,7 +990,7 @@
         else if (cy) { cy.resize(); cy.fit(undefined, 34); }
       }, 'button graph-fullscreen-button');
       expand.title = 'Expand map (F)';
-      zoom.append(expand);
+      zoom.append(expand, popoutBtn);
 
       const stage = append(
         el('div', 'graph-stage'),
@@ -1491,91 +1522,6 @@
     }, { once: true });
 
     await setScope();
-    if (window.EvoWave3?.renderGraphCascadeAndDriftDrawer) {
-      const matchServiceName = (nodeData, serviceSet) => {
-        const labelStr = String(nodeData('fullLabel') || nodeData('label') || nodeData('id') || '').toLowerCase();
-        for (const s of serviceSet) {
-          if (s && labelStr.includes(String(s).toLowerCase())) return true;
-        }
-        return false;
-      };
-      const overlayApi = {
-        clearWave3Overlays() {
-          const cy = state.cy;
-          if (!cy) return;
-          cy.edges('.evo-runtime-shadow-injected').remove();
-          cy.elements().removeClass('evo-cascade-fail-close evo-cascade-fail-open evo-cascade-retry-storm evo-runtime-shadow evo-runtime-unexercised dimmed');
-        },
-        applyCascadeHighlight(cascadeReport) {
-          const cy = state.cy;
-          if (!cy || !window.EvoWave3?.summarizeCascadeReport) return;
-          overlayApi.clearWave3Overlays();
-          const sum = window.EvoWave3.summarizeCascadeReport(cascadeReport);
-          const fcSet = new Set(sum.failCloseServices);
-          const foSet = new Set(sum.failOpenServices);
-          const stormSet = new Set();
-          for (const rc of (sum.retryChains || [])) {
-            for (const s of (rc.serviceChain || [])) stormSet.add(s);
-          }
-          cy.nodes().forEach(n => {
-            if (matchServiceName(n.data.bind(n), fcSet)) n.addClass('evo-cascade-fail-close');
-            else if (matchServiceName(n.data.bind(n), foSet)) n.addClass('evo-cascade-fail-open');
-          });
-          cy.edges().forEach(e => {
-            const s = e.source();
-            const t = e.target();
-            const sFc = matchServiceName(s.data.bind(s), fcSet);
-            const tFc = matchServiceName(t.data.bind(t), fcSet);
-            if (sFc && tFc) {
-              e.addClass(stormSet.size && matchServiceName(s.data.bind(s), stormSet) ? 'evo-cascade-retry-storm' : 'evo-cascade-fail-close');
-            } else if (matchServiceName(s.data.bind(s), foSet) && matchServiceName(t.data.bind(t), foSet)) {
-              e.addClass('evo-cascade-fail-open');
-            }
-          });
-        },
-        applyRuntimeDriftOverlay(driftView) {
-          const cy = state.cy;
-          if (!cy) return;
-          overlayApi.clearWave3Overlays();
-          const findings = Array.isArray(driftView?.findings) ? driftView.findings : [];
-          const findNodeId = (nodeId, svcName) => {
-            if (nodeId && cy.getElementById(nodeId).length) return nodeId;
-            const low = String(svcName || '').toLowerCase();
-            if (!low) return null;
-            const match = cy.nodes().filter(n => {
-              const l = String(n.data('fullLabel') || n.data('label') || n.id()).toLowerCase();
-              return l.includes(low);
-            });
-            return match.length ? match[0].id() : null;
-          };
-          for (const f of findings) {
-            const cls = String(f.classification || '');
-            const srcId = findNodeId(f.sourceNodeId, f.source);
-            const dstId = findNodeId(f.targetNodeId, f.target);
-            if (cls === 'SHADOW_RUNTIME_DEPENDENCY' && srcId && dstId && srcId !== dstId) {
-              const eid = 'shadow:' + srcId + '->' + dstId;
-              if (!cy.getElementById(eid).length) {
-                cy.add({
-                  group: 'edges',
-                  data: {
-                    id: eid,
-                    source: srcId,
-                    target: dstId,
-                    runtimeLabel: 'SHADOW_RUNTIME' + (f.runtimeWeight != null ? ` (${f.runtimeWeight})` : '')
-                  },
-                  classes: 'evo-runtime-shadow evo-runtime-shadow-injected'
-                });
-              }
-            } else if (cls === 'UNEXERCISED_STATIC_PATH' && srcId && dstId) {
-              cy.edges().filter(e => e.source().id() === srcId && e.target().id() === dstId)
-                .addClass('evo-runtime-unexercised');
-            }
-          }
-        }
-      };
-      wave3Drawer = window.EvoWave3.renderGraphCascadeAndDriftDrawer(env, api, overlayApi);
-      node.append(wave3Drawer);
-    }
     return { node, after: () => safe(() => load(!focus.scope)) };
   }
 

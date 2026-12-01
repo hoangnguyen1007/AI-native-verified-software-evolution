@@ -1,16 +1,20 @@
 package com.evolution.backend.query;
 
 import com.evolution.analysis.graph.GraphJson;
+import com.evolution.analysis.graph.GraphEvidence;
 import com.evolution.analysis.graph.InMemoryGraphStore;
 import com.evolution.analysis.graph.KnowledgeGraph;
+import com.evolution.analysis.contract.common.ContentDigest;
 import com.evolution.analysis.contract.identity.AnalysisIdentity;
 import com.evolution.analysis.contract.serialization.CanonicalJson;
+import com.evolution.analysis.frontend.JavaSymbolName;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
 
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -277,6 +281,274 @@ class ArchitectureChatTest {
                 () -> false);
         assertEquals(409, repair.status(), () -> body(repair).toString());
         assertEquals("PRELIMINARY_GRAPH_PENDING", GraphJson.object(body(repair).get("error")).get("code"));
+    }
+
+    @Test void localSynthesisAnswersEnglishAndVietnameseQuestionsWithoutProviderClutter() {
+        var fixture = controllerFixture();
+        var api = new ArchitectureQueryApi(fixture.store());
+
+        var enInput = Map.of("context", fixture.context, "mode", "EXPLORE",
+                "messages", List.of(Map.of("role", "user", "content", "What risks, Spring beans, or components exist around OrderController?")));
+        var enFirst = send(api, fixture, enInput);
+        var enSecond = send(api, fixture, enInput);
+        assertEquals(200, enFirst.status(), () -> body(enFirst).toString());
+        assertArrayEquals(enFirst.body(), enSecond.body());
+        var enData = GraphJson.object(body(enFirst).get("data"));
+        assertEquals("EVIDENCE_ONLY", enData.get("status"));
+        assertNull(enData.get("model"));
+        String enAnswer = GraphJson.string(enData.get("answer"));
+        assertFalse(enAnswer.isBlank());
+        assertTrue(enAnswer.contains("OrderRepository"), enAnswer);
+        assertFalse(enAnswer.contains("Snapshot architecture summary"), enAnswer);
+        assertFalse(enAnswer.contains("[E1]"), () -> "Unexpected [E1] badge in synthesized answer: " + enAnswer);
+        var enLimits = GraphJson.array(enData.get("limitations"));
+        assertTrue(enLimits.stream().noneMatch(l -> l.toString().contains("Configure a chat provider")),
+                () -> "Unexpected provider-configure prompt in limitations: " + enLimits);
+
+        var viInput = Map.of("context", fixture.context, "mode", "EXPLORE",
+                "messages", List.of(Map.of("role", "user", "content", "Hệ thống này có cấu trúc và rủi ro nào không?")));
+        var viRes = send(api, fixture, viInput);
+        assertEquals(200, viRes.status(), () -> body(viRes).toString());
+        var viData = GraphJson.object(body(viRes).get("data"));
+        String viAnswer = GraphJson.string(viData.get("answer"));
+        assertFalse(viAnswer.isBlank());
+        assertFalse(viAnswer.contains("Tổng quan cấu trúc snapshot"), viAnswer);
+        assertFalse(viAnswer.contains("[E1]"), viAnswer);
+    }
+
+    @Test void offlineChatAnswersTheTurnAndCarriesAnExplicitFollowUpTarget() {
+        var fixture = controllerFixture();
+        var api = new ArchitectureQueryApi(fixture.store());
+        var greeting = localAnswer(api, fixture, List.of(Map.of("role", "user", "content", "Chào bạn")));
+        assertTrue(greeting.startsWith("Chào"), greeting);
+        assertFalse(greeting.contains("snapshot"), greeting);
+
+        var followUp = localAnswer(api, fixture, List.of(
+                Map.of("role", "user", "content", "Giải thích OrderController"),
+                Map.of("role", "assistant", "content", "An earlier reply about an invented ImaginaryService."),
+                Map.of("role", "user", "content", "Nó phụ thuộc vào đâu?")));
+        assertTrue(followUp.contains("OrderRepository"), followUp);
+        assertFalse(followUp.contains("ImaginaryService"), followUp);
+        assertFalse(followUp.contains("Tổng quan cấu trúc snapshot"), followUp);
+
+        var unknown = localAnswer(api, fixture, List.of(
+                Map.of("role", "user", "content", "Giải thích MissingService")));
+        assertTrue(unknown.contains("MissingService"), unknown);
+        assertFalse(unknown.contains("OrderController"), unknown);
+        assertFalse(unknown.contains("Tổng quan cấu trúc snapshot"), unknown);
+
+        var recall = localAnswer(api, fixture, List.of(
+                Map.of("role", "user", "content", "Đọc OrderController"),
+                Map.of("role", "assistant", "content", "This text is not from the user."),
+                Map.of("role", "user", "content", "Tôi vừa hỏi gì?")));
+        assertTrue(recall.contains("Đọc OrderController"), recall);
+        assertFalse(recall.contains("This text is not from the user"), recall);
+
+        var compoundGreeting = localAnswer(api, fixture, List.of(
+                Map.of("role", "user", "content", "Chào bạn, giải thích OrderController giúp mình")));
+        assertTrue(compoundGreeting.contains("OrderRepository"), compoundGreeting);
+        assertFalse(compoundGreeting.contains("Bạn muốn kiểm tra phần nào của repo?"), compoundGreeting);
+
+        var topicFollowUp = localAnswer(api, fixture, List.of(
+                Map.of("role", "user", "content", "Có controller nào không?"),
+                Map.of("role", "assistant", "content", "Ignored assistant text"),
+                Map.of("role", "user", "content", "Giải thích thêm")));
+        assertTrue(topicFollowUp.contains("OrderController"), topicFollowUp);
+        assertFalse(topicFollowUp.contains("Ignored assistant text"), topicFollowUp);
+    }
+
+    @Test void localSynthesisDoesNotSpamHotspotsOrRepairStudioAndAnswersTopicQuestions() {
+        var fixture = new QueryFixture();
+        for (String name : List.of("OrderController", "OrderService", "OrderRepository", "BillingClient")) {
+            var declaration = GraphEvidence.capture("java.declaration", Map.of(
+                    "entity", Map.of("canonicalName", JavaSymbolName.topLevelType("demo", name).canonicalName(),
+                            "origin", "PROJECT"), "spelling", name, "status", "RESOLVED"));
+            fixture.evidence.add(declaration);
+            fixture.nodes.add(new KnowledgeGraph.Node(QueryFixture.id(name), fixture.context, "TYPE", List.of(declaration.identity())));
+        }
+        fixture.edges.add(new KnowledgeGraph.Edge(QueryFixture.id("e1"), fixture.context, "graph.depends-on",
+                QueryFixture.id("OrderController"), new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED,
+                        List.of(QueryFixture.id("OrderService")), Optional.empty()), List.of(fixture.base.identity()), Optional.empty()));
+        fixture.edges.add(new KnowledgeGraph.Edge(QueryFixture.id("e2"), fixture.context, "graph.depends-on",
+                QueryFixture.id("OrderService"), new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED,
+                        List.of(QueryFixture.id("OrderRepository")), Optional.empty()), List.of(fixture.base.identity()), Optional.empty()));
+        fixture.edges.add(new KnowledgeGraph.Edge(QueryFixture.id("e3"), fixture.context, "graph.depends-on",
+                QueryFixture.id("OrderService"), new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED,
+                        List.of(QueryFixture.id("BillingClient")), Optional.empty()), List.of(fixture.base.identity()), Optional.empty()));
+        fixture.edges.add(new KnowledgeGraph.Edge(QueryFixture.id("e4"), fixture.context, "graph.depends-on",
+                QueryFixture.id("BillingClient"), new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED,
+                        List.of(QueryFixture.id("OrderService")), Optional.empty()), List.of(fixture.base.identity()), Optional.empty()));
+
+        byte[] pomBytes = "<project/>".getBytes(StandardCharsets.UTF_8);
+        byte[] ctrlBytes = "package demo;\nclass OrderController {}\n".getBytes(StandardCharsets.UTF_8);
+        fixture.evidence.add(GraphEvidence.capture("source.bytes", Map.of(
+                "document", Map.of("path", "pom.xml", "contentDigest", ContentDigest.sha256(pomBytes).value(), "size", pomBytes.length),
+                "bytesBase64", Base64.getEncoder().encodeToString(pomBytes))));
+        fixture.evidence.add(GraphEvidence.capture("source.bytes", Map.of(
+                "document", Map.of("path", "src/demo/OrderController.java", "contentDigest", ContentDigest.sha256(ctrlBytes).value(), "size", ctrlBytes.length),
+                "bytesBase64", Base64.getEncoder().encodeToString(ctrlBytes))));
+
+        var api = new ArchitectureQueryApi(fixture.store());
+
+        var techReq = Map.of("context", fixture.context, "mode", "DESIGN",
+                "messages", List.of(Map.of("role", "user", "content", "Dự án này làm gì và dùng công nghệ gì?")));
+        var techFirst = send(api, fixture, techReq);
+        var techSecond = send(api, fixture, techReq);
+        assertEquals(200, techFirst.status(), () -> body(techFirst).toString());
+        assertArrayEquals(techFirst.body(), techSecond.body());
+        String techAnswer = GraphJson.string(GraphJson.object(body(techFirst).get("data")).get("answer"));
+        assertTrue(techAnswer.contains("pom.xml") || techAnswer.contains("java"), techAnswer);
+        assertFalse(techAnswer.contains("Điểm nóng"), techAnswer);
+        assertFalse(techAnswer.contains("Repair Studio"), techAnswer);
+        assertFalse(techAnswer.contains("Bạn muốn kiểm tra phần nào của repo?"), techAnswer);
+
+        var ctrlRes = send(api, fixture, Map.of("context", fixture.context, "mode", "EXPLORE",
+                "messages", List.of(Map.of("role", "user", "content", "Có controller nào không?"))));
+        String ctrlAnswer = GraphJson.string(GraphJson.object(body(ctrlRes).get("data")).get("answer"));
+        assertTrue(ctrlAnswer.contains("OrderController"), ctrlAnswer);
+        assertFalse(ctrlAnswer.contains("Điểm nóng"), ctrlAnswer);
+        assertFalse(ctrlAnswer.contains("Repair Studio"), ctrlAnswer);
+
+        var changeRes = send(api, fixture, Map.of("context", fixture.context, "mode", "REPAIR",
+                "messages", List.of(Map.of("role", "user", "content", "Mình muốn cải thiện code phần này"))));
+        String changeAnswer = GraphJson.string(GraphJson.object(body(changeRes).get("data")).get("answer"));
+        assertFalse(changeAnswer.contains("Điểm nóng"), changeAnswer);
+        assertFalse(changeAnswer.contains("Repair Studio"), changeAnswer);
+
+        var hotspotRes = send(api, fixture, Map.of("context", fixture.context, "mode", "EXPLORE",
+                "messages", List.of(Map.of("role", "user", "content", "Cho tôi xem các điểm nóng và vòng lặp phụ thuộc"))));
+        String hotspotAnswer = GraphJson.string(GraphJson.object(body(hotspotRes).get("data")).get("answer"));
+        assertTrue(hotspotAnswer.contains("OrderService") || hotspotAnswer.contains("Vòng lặp"), hotspotAnswer);
+    }
+
+    @Test void vietnameseMetaQuestionsDoNotMatchThirdPartyTypes() {
+        var fixture = controllerFixture();
+        var notNullDecl = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "jakarta.validation.constraints.NotNull", "origin", "EXTERNAL"),
+                "spelling", "NotNull", "status", "RESOLVED"));
+        var txDecl = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "jakarta.transaction.Transactional", "origin", "EXTERNAL"),
+                "spelling", "Transactional", "status", "RESOLVED"));
+        fixture.evidence.add(notNullDecl);
+        fixture.evidence.add(txDecl);
+        fixture.nodes.add(new KnowledgeGraph.Node(QueryFixture.id("jakarta.validation.constraints.NotNull"),
+                fixture.context, "TYPE", List.of(notNullDecl.identity())));
+        fixture.nodes.add(new KnowledgeGraph.Node(QueryFixture.id("jakarta.transaction.Transactional"),
+                fixture.context, "TYPE", List.of(txDecl.identity())));
+
+        var api = new ArchitectureQueryApi(fixture.store());
+
+        String metaVi = localAnswer(api, fixture, List.of(
+                Map.of("role", "user", "content", "bạn trả lời tiếng việt dược khong")));
+        assertTrue(metaVi.contains("tiếng Việt"), metaVi);
+        assertFalse(metaVi.contains("jakarta"), metaVi);
+        assertFalse(metaVi.contains("Transactional"), metaVi);
+
+        String casualVi = localAnswer(api, fixture, List.of(
+                Map.of("role", "user", "content", "bạn trả lời bình thường đi")));
+        assertFalse(casualVi.contains("jakarta"), casualVi);
+        assertFalse(casualVi.contains("Transactional"), casualVi);
+    }
+
+    @Test void liveConsentedModelReceivesConversationalTurnNatively() throws Exception {
+        var fixture = controllerFixture();
+        var requests = new AtomicInteger();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            try (exchange) {
+                requests.incrementAndGet();
+                exchange.getRequestBody().readAllBytes();
+                String completion = "<conversation_title>Chào hỏi</conversation_title>\nChào bạn! Mình nói tiếng Việt tự nhiên như GPT/Gemini luôn nhé.";
+                byte[] response = bytes(Map.of("model", "live-model-2026", "choices", List.of(Map.of(
+                        "finish_reason", "stop", "message", Map.of("role", "assistant", "content", completion)))));
+                exchange.sendResponseHeaders(200, response.length);
+                exchange.getResponseBody().write(response);
+            }
+        });
+        server.start();
+        try {
+            var model = new ArchitectureChatModel(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1"),
+                    "live-model", null, false);
+            var api = ArchitectureQueryApi.withArchitectureChat(new ArchitectureQueryApi(fixture.store()), model);
+            var reply = send(api, fixture, Map.of("context", fixture.context, "mode", "EXPLORE", "messages",
+                    List.of(Map.of("role", "user", "content", "bạn trả lời tiếng việt được không"))));
+            assertEquals(200, reply.status(), () -> body(reply).toString());
+            assertEquals(1, requests.get(), "Live consented model should receive conversational turn directly");
+            String answer = GraphJson.string(GraphJson.object(body(reply).get("data")).get("answer"));
+            assertTrue(answer.contains("GPT/Gemini"), answer);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static QueryFixture controllerFixture() {
+        var fixture = new QueryFixture();
+        for (String name : List.of("OrderController", "OrderRepository")) {
+            var declaration = GraphEvidence.capture("java.declaration", Map.of(
+                    "entity", Map.of("canonicalName", JavaSymbolName.topLevelType("demo", name).canonicalName(),
+                            "origin", "PROJECT"), "spelling", name, "status", "RESOLVED"));
+            fixture.evidence.add(declaration);
+            fixture.nodes.add(new KnowledgeGraph.Node(QueryFixture.id(name), fixture.context, "TYPE", List.of(declaration.identity())));
+        }
+        fixture.edges.add(new KnowledgeGraph.Edge(QueryFixture.id("order-dependency"), fixture.context, "graph.depends-on",
+                QueryFixture.id("OrderController"), new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED,
+                        List.of(QueryFixture.id("OrderRepository")), Optional.empty()), List.of(fixture.base.identity()), Optional.empty()));
+        return fixture;
+    }
+
+    @Test void offlineChatCanOpenCapturedFileWithoutPuttingSourceBytesInTranscript() {
+        var fixture = new QueryFixture();
+        String path = "src/demo/OrderController.java";
+        byte[] content = "package demo;\nclass OrderController {}\n".getBytes(StandardCharsets.UTF_8);
+        fixture.evidence.add(GraphEvidence.capture("source.bytes", Map.of(
+                "document", Map.of("path", path, "contentDigest", ContentDigest.sha256(content).value(), "size", content.length),
+                "bytesBase64", Base64.getEncoder().encodeToString(content))));
+        var api = new ArchitectureQueryApi(fixture.store());
+        var response = send(api, fixture, Map.of("context", fixture.context, "mode", "EXPLORE",
+                "messages", List.of(Map.of("role", "user", "content", "Đọc OrderController.java:2"))));
+        assertEquals(200, response.status());
+        var data = GraphJson.object(body(response).get("data"));
+        assertFalse(GraphJson.string(data.get("answer")).contains("class OrderController"));
+        var cited = GraphJson.array(data.get("citations"));
+        assertEquals(1, cited.size());
+        var source = GraphJson.array(data.get("resolvedCitations")).stream().map(GraphJson::object)
+                .filter(row -> cited.getFirst().equals(row.get("id"))).findFirst().orElseThrow();
+        assertEquals(path, source.get("path"));
+        assertEquals(2, ((Number) source.get("startLine")).intValue());
+        assertEquals(2, ((Number) source.get("endLine")).intValue());
+    }
+
+    @Test void unavailableProviderFallsBackToRelevantSnapshotEvidence() throws Exception {
+        var fixture = controllerFixture();
+        var server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/v1/chat/completions", exchange -> {
+            try (exchange) {
+                exchange.getRequestBody().readAllBytes();
+                exchange.sendResponseHeaders(503, -1);
+            }
+        });
+        server.start();
+        try {
+            var model = new ArchitectureChatModel(URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1"),
+                    "fixture-model", null, false);
+            var api = ArchitectureQueryApi.withArchitectureChat(new ArchitectureQueryApi(fixture.store()), model);
+            var reply = send(api, fixture, Map.of("context", fixture.context, "mode", "EXPLORE", "messages",
+                    List.of(Map.of("role", "user", "content", "What does OrderController depend on?"))));
+            assertEquals(200, reply.status(), () -> body(reply).toString());
+            var data = GraphJson.object(body(reply).get("data"));
+            assertEquals("EVIDENCE_ONLY", data.get("status"));
+            assertTrue(GraphJson.string(data.get("answer")).contains("OrderRepository"));
+            assertTrue(GraphJson.array(data.get("limitations")).contains(
+                    "The model is unreachable. This reply uses local snapshot evidence."));
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static String localAnswer(ArchitectureQueryApi api, QueryFixture fixture, List<Map<String,String>> messages) {
+        var response = send(api, fixture, Map.of("context", fixture.context, "mode", "EXPLORE", "messages", messages));
+        assertEquals(200, response.status(), () -> body(response).toString());
+        return GraphJson.string(GraphJson.object(body(response).get("data")).get("answer"));
     }
 
     private static Map<String,Object> question(String context) {

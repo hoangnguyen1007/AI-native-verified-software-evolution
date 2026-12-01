@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Evo Graph Explorer</title>
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/graph-explorer.css?v=20261201b">
+<script defer src="/graph-explorer.js?v=20261201b"></script>
+</head>
+<body>
+<div id="graph-wrap">
+  <canvas id="graph-canvas" aria-label="Interactive architecture graph"></canvas>
+
+  <div class="explorer-brand" id="explorer-brand">
+    <img src="/logo.svg" alt="" class="explorer-brand-logo">
+    <div class="explorer-brand-copy">
+      <span class="explorer-brand-name">Evo Graph</span>
+      <span class="explorer-brand-sub" id="graph-title">Architecture Explorer</span>
+    </div>
+  </div>
+
+  <div class="canvas-controls" role="toolbar" aria-label="Graph controls">
+    <button type="button" id="zoom-out" class="ctrl-btn" title="Zoom out (-)" aria-label="Zoom out">−</button>
+    <button type="button" id="zoom-in" class="ctrl-btn" title="Zoom in (+)" aria-label="Zoom in">+</button>
+    <button type="button" id="zoom-fit" class="ctrl-btn" title="Fit to view (F)" aria-label="Fit to view">Fit</button>
+    <button type="button" id="toggle-physics" class="ctrl-btn is-active" aria-pressed="true" title="Toggle layout physics">Physics</button>
+    <button type="button" id="export-png" class="ctrl-btn" title="Download PNG image">PNG</button>
+    <button type="button" id="toggle-sidebar" class="ctrl-btn" aria-expanded="true" title="Toggle sidebar">Panel</button>
+  </div>
+
+  <div id="empty-state" class="empty-state" hidden>
+    <h2>No graph data loaded</h2>
+    <p id="empty-message">Open this explorer from an analyzed repository's Dependency map in Evo Workbench.</p>
+  </div>
+</div>
+
+<aside id="sidebar" aria-label="Graph details and communities">
+  <div id="theme-wrap" role="group" aria-label="Theme">
+    <button type="button" data-theme-choice="light">Light</button>
+    <button type="button" data-theme-choice="dark" aria-pressed="true">Dark</button>
+    <button type="button" data-theme-choice="system">System</button>
+  </div>
+
+  <div id="search-wrap">
+    <input id="search" type="text" placeholder="Search nodes... (/)" autocomplete="off" spellcheck="false" aria-label="Search nodes">
+    <div id="search-results"></div>
+  </div>
+
+  <div id="info-panel">
+    <h3>Node Info</h3>
+    <div id="info-content"><span class="empty">Click a node to inspect it</span></div>
+  </div>
+
+  <div id="legend-wrap">
+    <h3>Communities</h3>
+    <div id="legend-controls">
+      <label><input type="checkbox" id="select-all-cb" checked>Select All</label>
+    </div>
+    <div id="legend"></div>
+  </div>
+
+  <div id="stats">0 nodes &middot; 0 edges &middot; 0 communities</div>
+</aside>
+
+<dialog id="source-modal" aria-labelledby="source-modal-title">
+  <div class="source-modal-head">
+    <div>
+      <div class="source-modal-eyebrow">Captured Source</div>
+      <h2 id="source-modal-title">Source file</h2>
+    </div>
+    <button type="button" id="source-modal-close" class="ctrl-btn" aria-label="Close source viewer">&times;</button>
+  </div>
+  <div id="source-modal-body" class="source-modal-body"></div>
+</dialog>
+</body>
+</html>

@@ -30,11 +30,54 @@ public final class ConditionEvidenceLowering {
             .flatMap(e->e.annotationTypes().stream()).distinct().sorted().toList();
     private static final List<String> NON_CONDITION_SPRING_TYPES=SpringMechanismCatalog.entries().stream().filter(e->!e.id().startsWith("spring.condition."))
             .flatMap(e->e.annotationTypes().stream()).distinct().sorted().toList();
+    private static final List<String> KNOWN_NON_CONDITION_COMPAT_TYPES = concatCompatNonConditionTypes();
     private static final Set<String> CONDITION_TYPE_SET = Set.copyOf(CONDITION_TYPES);
     private static final Map<String, List<String>> CONDITION_TYPES_BY_SIMPLE = indexBySimpleName(CONDITION_TYPES);
-    private static final Set<String> NON_CONDITION_TYPE_SET = Set.copyOf(NON_CONDITION_SPRING_TYPES);
-    private static final Set<String> NON_CONDITION_SIMPLE_NAMES = indexSimpleNames(NON_CONDITION_SPRING_TYPES);
+    private static final Set<String> NON_CONDITION_TYPE_SET = Set.copyOf(KNOWN_NON_CONDITION_COMPAT_TYPES);
+    private static final Set<String> NON_CONDITION_SIMPLE_NAMES = indexSimpleNames(KNOWN_NON_CONDITION_COMPAT_TYPES);
     private static final Map<String, String> CONDITION_CANONICAL_TO_TYPE = indexConditionCanonicalTypes();
+
+    private static List<String> concatCompatNonConditionTypes() {
+        var all = new TreeSet<String>(NON_CONDITION_SPRING_TYPES);
+        all.addAll(List.of(
+                "org.springframework.web.bind.annotation.RestController",
+                "org.springframework.web.bind.annotation.RequestMapping",
+                "org.springframework.web.bind.annotation.GetMapping",
+                "org.springframework.web.bind.annotation.PostMapping",
+                "org.springframework.web.bind.annotation.PutMapping",
+                "org.springframework.web.bind.annotation.DeleteMapping",
+                "org.springframework.web.bind.annotation.PatchMapping",
+                "org.springframework.web.bind.annotation.RequestParam",
+                "org.springframework.web.bind.annotation.PathVariable",
+                "org.springframework.web.bind.annotation.RequestBody",
+                "org.springframework.web.bind.annotation.RequestHeader",
+                "org.springframework.web.bind.annotation.ResponseBody",
+                "org.springframework.web.bind.annotation.ResponseStatus",
+                "org.springframework.web.bind.annotation.ExceptionHandler",
+                "org.springframework.web.bind.annotation.CrossOrigin",
+                "org.springframework.web.bind.annotation.ControllerAdvice",
+                "org.springframework.web.bind.annotation.RestControllerAdvice",
+                "org.springframework.web.bind.annotation.ModelAttribute",
+                "org.springframework.validation.annotation.Validated",
+                "org.jspecify.annotations.NullMarked",
+                "org.jspecify.annotations.NullUnmarked",
+                "org.jspecify.annotations.Nullable",
+                "org.jspecify.annotations.NonNull",
+                "org.springframework.lang.Nullable",
+                "org.springframework.lang.NonNull",
+                "org.springframework.lang.NonNullApi",
+                "org.springframework.lang.NonNullFields",
+                "jakarta.annotation.Nullable",
+                "jakarta.annotation.Nonnull",
+                "javax.annotation.Nullable",
+                "javax.annotation.Nonnull",
+                "java.lang.Override",
+                "java.lang.Deprecated",
+                "java.lang.SuppressWarnings",
+                "java.lang.FunctionalInterface",
+                "java.lang.SafeVarargs"));
+        return List.copyOf(all);
+    }
 
     private static Map<String, List<String>> indexBySimpleName(List<String> types) {
         var map = new HashMap<String, List<String>>();
@@ -607,12 +650,94 @@ public final class ConditionEvidenceLowering {
         return CONDITION_TYPES_BY_SIMPLE.getOrDefault(written, List.of());
     }
     private static boolean isKnownNonConditionSpringAnnotation(RawObservation observation) {
+        if (SpringMechanismCatalog.isKnownNonSpringEcosystemAnnotation(observation.stableReference())) {
+            return true;
+        }
         var name = WRITTEN_ANNOTATION.matcher(observation.spelling());
         if (!name.find()) return false;
         String written = name.group(1);
         return written.indexOf('.') >= 0
-                ? NON_CONDITION_TYPE_SET.contains(written)
+                ? (NON_CONDITION_TYPE_SET.contains(written)
+                        || SpringMechanismCatalog.isKnownNonSpringEcosystemTypeName(written))
                 : NON_CONDITION_SIMPLE_NAMES.contains(written);
+    }
+
+    private static final Set<String> NON_DISCOVERY_COMPAT_TYPES = Set.of(
+            // DI / site / bean modifier metadata (never registers or discovers beans)
+            "org.springframework.beans.factory.annotation.Autowired",
+            "jakarta.inject.Inject",
+            "javax.inject.Inject",
+            "jakarta.inject.Named",
+            "javax.inject.Named",
+            "jakarta.annotation.Resource",
+            "javax.annotation.Resource",
+            "org.springframework.beans.factory.annotation.Value",
+            "org.springframework.beans.factory.annotation.Qualifier",
+            "org.springframework.context.annotation.Primary",
+            "org.springframework.context.annotation.Fallback",
+            "org.springframework.context.annotation.Lazy",
+            "org.springframework.core.annotation.Order",
+            "org.springframework.context.annotation.Scope",
+            "org.springframework.web.context.annotation.RequestScope",
+            "org.springframework.web.context.annotation.SessionScope",
+            "org.springframework.web.context.annotation.ApplicationScope",
+            "org.springframework.context.annotation.DependsOn",
+            // Web MVC mapping & parameter annotations
+            "org.springframework.web.bind.annotation.RequestMapping",
+            "org.springframework.web.bind.annotation.GetMapping",
+            "org.springframework.web.bind.annotation.PostMapping",
+            "org.springframework.web.bind.annotation.PutMapping",
+            "org.springframework.web.bind.annotation.DeleteMapping",
+            "org.springframework.web.bind.annotation.PatchMapping",
+            "org.springframework.web.bind.annotation.RequestParam",
+            "org.springframework.web.bind.annotation.PathVariable",
+            "org.springframework.web.bind.annotation.RequestBody",
+            "org.springframework.web.bind.annotation.RequestHeader",
+            "org.springframework.web.bind.annotation.ResponseBody",
+            "org.springframework.web.bind.annotation.ResponseStatus",
+            "org.springframework.web.bind.annotation.ExceptionHandler",
+            "org.springframework.web.bind.annotation.CrossOrigin",
+            "org.springframework.web.bind.annotation.ModelAttribute",
+            // Validation / AOP / nullness / JDK annotations
+            "org.springframework.validation.annotation.Validated",
+            "org.springframework.transaction.annotation.Transactional",
+            "jakarta.transaction.Transactional",
+            "javax.transaction.Transactional",
+            "org.springframework.cache.annotation.Cacheable",
+            "org.springframework.cache.annotation.CachePut",
+            "org.springframework.cache.annotation.CacheEvict",
+            "org.springframework.scheduling.annotation.Async",
+            "org.springframework.security.access.prepost.PreAuthorize",
+            "org.springframework.security.access.prepost.PostAuthorize",
+            "org.springframework.security.access.annotation.Secured",
+            "jakarta.annotation.security.RolesAllowed",
+            "org.jspecify.annotations.NullMarked",
+            "org.jspecify.annotations.NullUnmarked",
+            "org.jspecify.annotations.Nullable",
+            "org.jspecify.annotations.NonNull",
+            "org.springframework.lang.Nullable",
+            "org.springframework.lang.NonNull",
+            "org.springframework.lang.NonNullApi",
+            "org.springframework.lang.NonNullFields",
+            "jakarta.annotation.Nullable",
+            "jakarta.annotation.Nonnull",
+            "javax.annotation.Nullable",
+            "javax.annotation.Nonnull",
+            "java.lang.Override",
+            "java.lang.Deprecated",
+            "java.lang.SuppressWarnings",
+            "java.lang.FunctionalInterface",
+            "java.lang.SafeVarargs");
+    private static final Set<String> NON_DISCOVERY_COMPAT_SIMPLE_NAMES = indexSimpleNames(List.copyOf(NON_DISCOVERY_COMPAT_TYPES));
+
+    public static boolean isKnownNonDiscoveryCompatAnnotation(RawObservation observation) {
+        if (observation == null) return false;
+        var name = WRITTEN_ANNOTATION.matcher(observation.spelling());
+        if (!name.find()) return false;
+        String written = name.group(1);
+        return written.indexOf('.') >= 0
+                ? NON_DISCOVERY_COMPAT_TYPES.contains(written)
+                : NON_DISCOVERY_COMPAT_SIMPLE_NAMES.contains(written);
     }
     private static Optional<ConditionExpression.BuildPredicate> buildPredicate(String type) {
         return switch (type) {

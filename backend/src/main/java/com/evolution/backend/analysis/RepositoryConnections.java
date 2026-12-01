@@ -369,9 +369,11 @@ public final class RepositoryConnections {
         if (source.contains("://") || source.startsWith("git@") || source.startsWith("github:")) {
             return true;
         }
-        // Only treat bare "owner/repo" as GitHub if it has no drive letter / leading slash / spaces.
-        return !source.startsWith("/") && !source.startsWith("\\") && !source.contains(":") && !source.contains("\\")
-                && source.matches("[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}(?:\\.git)?");
+        // Only treat host-prefixed or bare "owner/repo" as GitHub if it has no drive letter / leading slash / backslash.
+        if (source.startsWith("/") || source.startsWith("\\") || source.contains("\\") || source.contains(":")) {
+            return false;
+        }
+        return GitHubCoordinates.tryParse(source).isPresent();
     }
 
     private String configuredRemote(URI uri) {

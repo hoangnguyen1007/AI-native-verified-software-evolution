@@ -80,10 +80,16 @@ public final class GitHubOAuthService {
         }
 
         public static Config fromEnvironment(Function<String, String> env, Function<String, String> props) {
-            String multiRaw = firstNonBlank(props.apply("evo.auth.multiUser"), env.apply("EVO_MULTI_USER_MODE"));
+            String multiRaw = firstNonBlank(
+                    props.apply("evo.auth.multiUser"),
+                    firstNonBlank(env.apply("EVO_MULTI_USER_MODE"), env.apply("EVO_MULTI_USER")));
             boolean multiUser = "true".equalsIgnoreCase(multiRaw) || "1".equals(multiRaw);
-            String clientId = firstNonBlank(props.apply("evo.github.oauth.clientId"), env.apply("EVO_GITHUB_OAUTH_CLIENT_ID"));
-            String clientSecret = firstNonBlank(props.apply("evo.github.oauth.clientSecret"), env.apply("EVO_GITHUB_OAUTH_CLIENT_SECRET"));
+            String clientId = firstNonBlank(
+                    props.apply("evo.github.oauth.clientId"),
+                    firstNonBlank(env.apply("EVO_GITHUB_OAUTH_CLIENT_ID"), env.apply("GITHUB_CLIENT_ID")));
+            String clientSecret = firstNonBlank(
+                    props.apply("evo.github.oauth.clientSecret"),
+                    firstNonBlank(env.apply("EVO_GITHUB_OAUTH_CLIENT_SECRET"), env.apply("GITHUB_CLIENT_SECRET")));
             String host = firstNonBlank(props.apply("evo.github.host"), env.apply("EVO_GITHUB_HOST"));
             String scopes = firstNonBlank(props.apply("evo.github.oauth.scopes"), env.apply("EVO_GITHUB_OAUTH_SCOPES"));
             String appId = firstNonBlank(props.apply("evo.github.app.id"), env.apply("EVO_GITHUB_APP_ID"));

@@ -473,6 +473,7 @@ public final class CanonicalGraphBuilder {
         Optional<SnapshotIdentity> javaBase = Optional.empty();
         Set<String> historicalGaps = Set.of();
         final Map<String, ContentDigest> gapDispositions = new HashMap<>();
+        final Map<String, com.evolution.analysis.evidence.CapabilityGapCoalescer.ContextualGap> pendingGaps = new LinkedHashMap<>();
         final Map<String, Set<ContentDigest>> nativeSupports = new HashMap<>();
         final Map<ContentDigest, ContentDigest> contentArtifacts = new HashMap<>();
         final Map<ModuleIdentity, ContentDigest> moduleArtifacts = new HashMap<>();
@@ -2159,6 +2160,17 @@ public final class CanonicalGraphBuilder {
                     && !javaBase.filter(gap.context().snapshotIdentity()::equals).isPresent())
                 throw new IllegalArgumentException("Foreign graph capability gap snapshot");
             var id = gap.gapIdentity();
+            if (historicalGaps.contains(id.value()) || gapDispositions.containsKey(id.value())
+                    || !gap.acquisitionAttemptReferences().isEmpty()) {
+                emitGapRecord(context, gap);
+                return;
+            }
+            pendingGaps.putIfAbsent(key(context, id.value()),
+                    new com.evolution.analysis.evidence.CapabilityGapCoalescer.ContextualGap(context, gap));
+        }
+
+        private void emitGapRecord(String context, CapabilityGapRecord gap) {
+            var id = gap.gapIdentity();
             var encoded = gapEvidence.get(id);
             if (encoded == null || !encoded.record().equals(gap)) {
                 encoded = new EncodedGap(gap, artifact("evidence.gap", gap));
@@ -2214,6 +2226,13 @@ public final class CanonicalGraphBuilder {
         }
 
         void complete() {
+            if (!pendingGaps.isEmpty()) {
+                for (var entry : com.evolution.analysis.evidence.CapabilityGapCoalescer
+                        .coalesceByContext(pendingGaps.values())) {
+                    emitGapRecord(entry.context(), entry.gap());
+                }
+                pendingGaps.clear();
+            }
             for (var reference : requiredAttempts.entrySet())
                 if (!nodes.containsKey(reference.getKey())) {
                     String context = reference.getKey().substring(0, reference.getKey().indexOf('|'));

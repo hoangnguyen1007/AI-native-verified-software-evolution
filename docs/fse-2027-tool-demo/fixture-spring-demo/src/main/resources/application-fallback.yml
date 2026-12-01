@@ -1,0 +1,4 @@
+routing:
+  strategy: fallback
+  fallback:
+    enabled: true

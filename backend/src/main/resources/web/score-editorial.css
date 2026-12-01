@@ -844,6 +844,10 @@
   align-items: start;
 }
 
+.evo-v2-hero.is-single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .evo-v2-range-badge {
   display: inline-flex;
   align-items: center;

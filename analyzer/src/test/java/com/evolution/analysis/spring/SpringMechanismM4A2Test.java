@@ -21,6 +21,81 @@ class SpringMechanismM4A2Test {
     private static final RelationshipKind DECLARES = new RelationshipKind("java.declares");
 
     @Test
+    void closedProjectMarkerDoesNotCreateSpringConditionsButMissingMetaEvidenceStillDoes() {
+        SourceInput input = sourceInput("fixture/Markers.java", """
+                package fixture;
+                @java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME) @interface Label {}
+                @Label @interface Reviewed {}
+                @Reviewed class Service {}
+                @vendor.Extension @interface Unknown {}
+                @Unknown class Other {}
+                """);
+        var declarations = new ArrayList<DeclarationRecord>();
+        var occurrences = new ArrayList<RelationshipOccurrence>();
+        var observations = new ArrayList<ObservationRecord>();
+        var annotations = new ArrayList<AnnotationUseRecord>();
+        var types = new LinkedHashMap<String, Entity>();
+        for (String name : List.of("Label", "Reviewed", "Service", "Unknown", "Other")) {
+            var symbol = JavaSymbolName.topLevelType("fixture", name);
+            String start = (List.of("Service", "Other").contains(name) ? "class " : "@interface ") + name;
+            var entity = projectType(symbol, spanOf(input, start, "}"));
+            types.put(name, entity);
+            declarations.add(new DeclarationRecord(entity, slice(input, entity.declaration().orElseThrow()),
+                    SemanticStatus.RESOLVED, direct(), List.of(), List.of()));
+        }
+        var retention = Entity.create(EntityOrigin.JDK,
+                EntityScope.external(EntityOrigin.JDK, "jdk-platform:21", ContentDigest.sha256Utf8("jdk-21")),
+                EntityKind.TYPE, JavaSymbolName.topLevelType("java.lang.annotation", "Retention").canonicalName(),
+                Optional.empty());
+        var extension = Entity.create(EntityOrigin.DEPENDENCY,
+                EntityScope.external(EntityOrigin.DEPENDENCY, "vendor:extensions:1", ContentDigest.sha256Utf8("extensions")),
+                EntityKind.TYPE, JavaSymbolName.topLevelType("vendor", "Extension").canonicalName(), Optional.empty());
+        for (var entity : List.of(retention, extension)) {
+            declarations.add(new DeclarationRecord(entity, entity.canonicalName(), SemanticStatus.RESOLVED,
+                    direct(), List.of(), List.of()));
+        }
+        addAnnotation(input, JavaSymbolName.topLevelType("fixture", "Label"), types.get("Label"), retention,
+                "@java.lang.annotation.Retention(java.lang.annotation.RetentionPolicy.RUNTIME)",
+                annotations, occurrences, observations);
+        addAnnotation(input, JavaSymbolName.topLevelType("fixture", "Reviewed"), types.get("Reviewed"), types.get("Label"),
+                "@Label", annotations, occurrences, observations);
+        addAnnotation(input, JavaSymbolName.topLevelType("fixture", "Service"), types.get("Service"), types.get("Reviewed"),
+                "@Reviewed", annotations, occurrences, observations);
+        addAnnotation(input, JavaSymbolName.topLevelType("fixture", "Unknown"), types.get("Unknown"), extension,
+                "@vendor.Extension", annotations, occurrences, observations);
+        addAnnotation(input, JavaSymbolName.topLevelType("fixture", "Other"), types.get("Other"), types.get("Unknown"),
+                "@Unknown", annotations, occurrences, observations);
+        var coverage = FrontendRequest.CATEGORIES.stream().map(category -> {
+            long count = category.equals("annotated-with") ? observations.size() : 0;
+            return new CategoryCoverage(new RelationshipKind("java." + category), CategoryCoverage.Support.PARTIAL,
+                    count, count, 0);
+        }).toList();
+        for (var state : List.of(SourceOutcome.State.PROCESSED, SourceOutcome.State.PARTIAL)) {
+            var diagnostics = state == SourceOutcome.State.PROCESSED ? List.<Diagnostic>of()
+                    : List.of(new Diagnostic(DiagnosticSeverity.WARNING, "fixture.incomplete-source",
+                            "Some annotation sites may be missing.", Optional.empty(), Map.of()));
+            var frontend = new FrontendResult(ANALYSIS, new VersionedIdentifier("frontend.fixture", "m4a2"),
+                    state == SourceOutcome.State.PROCESSED ? FrontendResult.State.COMPLETED : FrontendResult.State.PARTIAL,
+                    declarations, occurrences, observations,
+                    List.of(new SourceOutcome(input.document().identity(), state, diagnostics)), coverage, diagnostics,
+                    List.of(), annotations);
+            var inventory = SpringMechanismScanner.scan(new SpringMechanismScanRequest(
+                    frontend, validatedFramework531(), List.of(), List.of()));
+            var annotationUses = inventory.rawObservations().stream()
+                    .filter(raw -> raw.kind() == SpringMechanismInventory.RawKind.ANNOTATION_USE)
+                    .toList();
+            assertEquals(5, annotationUses.size());
+            var known = annotationUses.stream().filter(raw -> raw.spelling().equals("@Reviewed")).findFirst().orElseThrow();
+            var unknown = annotationUses.stream().filter(raw -> raw.spelling().equals("@Unknown")).findFirst().orElseThrow();
+            assertEquals(state == SourceOutcome.State.PROCESSED, inventory.markerObservations().contains(known.identity()));
+            assertFalse(inventory.markerObservations().contains(unknown.identity()));
+            assertTrue(inventory.obligations().stream().anyMatch(obligation ->
+                    obligation.rawObservationIdentity().equals(unknown.identity())
+                            && obligation.classification() == SpringMechanismInventory.Classification.UNCLASSIFIED));
+        }
+    }
+
+    @Test
     void composedAnnotationGraphRetainsCyclesAliasesDefaultsAndRepeatableContainer() {
         GraphFixture fixture = graphFixture();
 
@@ -55,6 +130,93 @@ class SpringMechanismM4A2Test {
                 SpringMechanismInventory.AnnotationMetaEdge.create(fixture.annotationA(), Optional.empty(),
                         "fixture.Unresolved", targetUse.identity(),
                         SpringMechanismInventory.EvidenceState.VERIFIED));
+    }
+
+    @Test
+    void standardEcosystemAnnotationsAndPlainLombokDtosProduceZeroFalseGaps() {
+        SourceInput input = sourceInput("fixture/EcosystemMarkers.java", """
+                package fixture;
+                @jakarta.persistence.Entity @lombok.Data class OrderEntity {
+                  @jakarta.persistence.Id @lombok.Getter Long id;
+                }
+                @lombok.Setter @jakarta.validation.Valid class OrderDto {}
+                @vendor.Extension class UnknownExt {}
+                """);
+        var declarations = new ArrayList<DeclarationRecord>();
+        var occurrences = new ArrayList<RelationshipOccurrence>();
+        var observations = new ArrayList<ObservationRecord>();
+        var annotations = new ArrayList<AnnotationUseRecord>();
+
+        var orderEntity = projectType(JavaSymbolName.topLevelType("fixture", "OrderEntity"),
+                spanOf(input, "class OrderEntity", "}"));
+        var idFieldSymbol = JavaSymbolName.field(JavaSymbolName.topLevelType("fixture", "OrderEntity"), "id");
+        var idField = Entity.create(EntityOrigin.PROJECT, EntityScope.project(MODULE.identity()), EntityKind.FIELD,
+                idFieldSymbol.canonicalName(), Optional.of(spanOf(input, "Long id", ";")));
+        var orderDto = projectType(JavaSymbolName.topLevelType("fixture", "OrderDto"),
+                spanOf(input, "class OrderDto", "{}"));
+        var unknownExt = projectType(JavaSymbolName.topLevelType("fixture", "UnknownExt"),
+                spanOf(input, "class UnknownExt", "{}"));
+        for (var e : List.of(orderEntity, idField, orderDto, unknownExt)) {
+            declarations.add(new DeclarationRecord(e, slice(input, e.declaration().orElseThrow()),
+                    SemanticStatus.RESOLVED, direct(), List.of(), List.of()));
+        }
+
+        var extScope = EntityScope.external(EntityOrigin.DEPENDENCY, "ecosystem:bundle:1",
+                ContentDigest.sha256Utf8("ecosystem"));
+        var jpaEntity = Entity.create(EntityOrigin.DEPENDENCY, extScope, EntityKind.TYPE,
+                JavaSymbolName.topLevelType("jakarta.persistence", "Entity").canonicalName(), Optional.empty());
+        var jpaId = Entity.create(EntityOrigin.DEPENDENCY, extScope, EntityKind.TYPE,
+                JavaSymbolName.topLevelType("jakarta.persistence", "Id").canonicalName(), Optional.empty());
+        var lombokData = Entity.create(EntityOrigin.DEPENDENCY, extScope, EntityKind.TYPE,
+                JavaSymbolName.topLevelType("lombok", "Data").canonicalName(), Optional.empty());
+        var lombokGetter = Entity.create(EntityOrigin.DEPENDENCY, extScope, EntityKind.TYPE,
+                JavaSymbolName.topLevelType("lombok", "Getter").canonicalName(), Optional.empty());
+        var lombokSetter = Entity.create(EntityOrigin.DEPENDENCY, extScope, EntityKind.TYPE,
+                JavaSymbolName.topLevelType("lombok", "Setter").canonicalName(), Optional.empty());
+        var validAnn = Entity.create(EntityOrigin.DEPENDENCY, extScope, EntityKind.TYPE,
+                JavaSymbolName.topLevelType("jakarta.validation", "Valid").canonicalName(), Optional.empty());
+        var vendorExt = Entity.create(EntityOrigin.DEPENDENCY, extScope, EntityKind.TYPE,
+                JavaSymbolName.topLevelType("vendor", "Extension").canonicalName(), Optional.empty());
+        for (var dep : List.of(jpaEntity, jpaId, lombokData, lombokGetter, lombokSetter, validAnn, vendorExt)) {
+            declarations.add(new DeclarationRecord(dep, dep.canonicalName(), SemanticStatus.RESOLVED,
+                    direct(), List.of(), List.of()));
+        }
+
+        addAnnotation(input, JavaSymbolName.topLevelType("fixture", "OrderEntity"), orderEntity, jpaEntity,
+                "@jakarta.persistence.Entity", annotations, occurrences, observations);
+        addAnnotation(input, JavaSymbolName.topLevelType("fixture", "OrderEntity"), orderEntity, lombokData,
+                "@lombok.Data", annotations, occurrences, observations);
+        addAnnotation(input, idFieldSymbol, idField, jpaId,
+                "@jakarta.persistence.Id", annotations, occurrences, observations);
+        addAnnotation(input, idFieldSymbol, idField, lombokGetter,
+                "@lombok.Getter", annotations, occurrences, observations);
+        addAnnotation(input, JavaSymbolName.topLevelType("fixture", "OrderDto"), orderDto, lombokSetter,
+                "@lombok.Setter", annotations, occurrences, observations);
+        addAnnotation(input, JavaSymbolName.topLevelType("fixture", "OrderDto"), orderDto, validAnn,
+                "@jakarta.validation.Valid", annotations, occurrences, observations);
+        addAnnotation(input, JavaSymbolName.topLevelType("fixture", "UnknownExt"), unknownExt, vendorExt,
+                "@vendor.Extension", annotations, occurrences, observations);
+
+        var coverage = FrontendRequest.CATEGORIES.stream().map(category -> {
+            long count = category.equals("annotated-with") ? observations.size() : 0;
+            return new CategoryCoverage(new RelationshipKind("java." + category), CategoryCoverage.Support.IMPLEMENTED,
+                    count, count, 0);
+        }).toList();
+        var frontend = new FrontendResult(ANALYSIS, new VersionedIdentifier("frontend.fixture", "m4a2"),
+                FrontendResult.State.COMPLETED, declarations, occurrences, observations,
+                List.of(new SourceOutcome(input.document().identity(), SourceOutcome.State.PROCESSED, List.of())),
+                coverage, List.of(), List.of(), annotations);
+        var inventory = SpringMechanismScanner.scan(new SpringMechanismScanRequest(
+                frontend, validatedFramework531(), List.of(), List.of()));
+
+        assertEquals(6, inventory.markerObservations().size(),
+                "JPA, Jakarta Validation, and non-Spring Lombok DTO annotations must stay markers");
+        assertEquals(1, inventory.coverage().unclassifiedObservationCount(),
+                "Only @vendor.Extension should remain unclassified");
+        assertTrue(inventory.problems().stream().noneMatch(p ->
+                p.reason() == SpringMechanismInventory.ProblemReason.GENERATED_MEMBER_NOT_ACQUIRED));
+        assertTrue(inventory.problems().stream().anyMatch(p ->
+                p.reason() == SpringMechanismInventory.ProblemReason.ANNOTATION_GRAPH_INCOMPLETE));
     }
 
     @Test

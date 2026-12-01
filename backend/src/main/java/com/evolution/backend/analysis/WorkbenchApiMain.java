@@ -530,6 +530,11 @@ public final class WorkbenchApiMain {
                     var accountStore = new com.evolution.backend.auth.UserAccountStore(authDir.resolve("accounts.db"));
                     var githubTokens = new com.evolution.backend.github.GitHubTokenBroker();
                     githubTokens.setMultiUserMode(oauthConfig.multiUserMode());
+                    String allowHostRaw = firstNonBlank(
+                            System.getProperty("evo.github.allowHostToken"),
+                            System.getenv("EVO_GITHUB_ALLOW_HOST_TOKEN"));
+                    boolean allowHostTokens = "true".equalsIgnoreCase(allowHostRaw) || "1".equals(allowHostRaw);
+                    githubTokens.setAmbientHostTokensEnabled(!oauthConfig.multiUserMode() && allowHostTokens);
                     var gitHostPolicy = new GitHostPolicy(Set.of(), Map.of(), java.net.InetAddress::getAllByName,
                             githubTokens.readOnlyGitCredentials());
                     var sessionStore = new com.evolution.backend.auth.UserSessionStore(

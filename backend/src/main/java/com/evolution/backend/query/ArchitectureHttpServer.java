@@ -1094,7 +1094,10 @@ public final class ArchitectureHttpServer implements AutoCloseable {
         }
         var headers = exchange.getResponseHeaders();
         headers.set("Content-Type", mimeType(path));
-        headers.set("Cache-Control", "no-cache");
+        headers.set("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+        headers.set("CDN-Cache-Control", "no-store");
+        headers.set("Cloudflare-CDN-Cache-Control", "no-store");
+        headers.set("Pragma", "no-cache");
         headers.set("X-Content-Type-Options", "nosniff");
         boolean allowGitHubAvatars = api.auth() != null
                 && (api.auth().isMultiUserMode()
@@ -1229,8 +1232,14 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                     allowedOrigins.add(canonicalFwdOrigin);
                 }
                 proxyHostAllowed = true;
-            } else if (trustedFwdProto != null && allowedHosts.contains(hostLower)) {
-                allowedOrigins.add(formatOrigin(trustedFwdProto, hostLower));
+            } else if (trustedFwdProto != null) {
+                if (allowedHosts.contains(hostLower)) {
+                    allowedOrigins.add(formatOrigin(trustedFwdProto, hostLower));
+                } else if (publicOrigin.isEmpty()) {
+                    allowedHosts.add(hostLower);
+                    allowedOrigins.add(formatOrigin(trustedFwdProto, hostLower));
+                    proxyHostAllowed = true;
+                }
             }
         }
         boolean hostAllowed = allowedHosts.contains(hostLower) || proxyHostAllowed || (wildcardBind && publicOrigin.isEmpty());

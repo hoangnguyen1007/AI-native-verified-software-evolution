@@ -219,5 +219,37 @@ class ReadinessReportsTest {
         assertTrue(outcome.gaps().stream().anyMatch(g -> g.reasonCode().equals("ANALYZED_PLATFORM_REQUIRED")),
                 "Unanalyzed broken module must retain its ANALYZED_PLATFORM_REQUIRED gap");
     }
+    @Test void explicitMavenNoProcessingClosesOnlyTheProvenGeneratorRequirement() throws Exception {
+        String basePom = pom("minimal").replace("</properties>",
+                "<maven.compiler.proc>none</maven.compiler.proc></properties>");
+        var noGenerator = analyzeMavenGenerationFixture("no-generator", basePom);
+        assertFalse(noGenerator.gaps().stream().anyMatch(g -> g.reasonCode().equals("GENERATOR_CLOSURE_REQUIRED")));
+        assertTrue(noGenerator.gaps().stream().anyMatch(g -> g.reasonCode().equals("NATIVE_BUILD_VALIDATION_REQUIRED")));
+
+        String externalGenerator = basePom.replace("</project>", """
+                <build><plugins><plugin><groupId>org.example</groupId><artifactId>generator</artifactId><version>1</version>
+                <executions><execution><phase>generate-sources</phase><goals><goal>generate</goal></goals></execution></executions>
+                </plugin></plugins></build></project>
+                """);
+        var configuredGenerator = analyzeMavenGenerationFixture("plugin-generator", externalGenerator);
+        assertTrue(configuredGenerator.gaps().stream().anyMatch(g -> g.reasonCode().equals("GENERATOR_CLOSURE_REQUIRED")));
+
+        var unknownProcessing = analyzeMavenGenerationFixture("unknown-processing", pom("default-processing"));
+        assertTrue(unknownProcessing.gaps().stream().anyMatch(g -> g.reasonCode().equals("GENERATOR_CLOSURE_REQUIRED")));
+    }
+
+    private AnalysisJobs.Outcome analyzeMavenGenerationFixture(String name, String pom) throws Exception {
+        Path source = Files.createDirectory(root.resolve(name));
+        Path main = Files.createDirectories(source.resolve("src/main/java/demo"));
+        Files.writeString(main.resolve("Example.java"), "package demo; public class Example {}");
+        Files.writeString(source.resolve("pom.xml"), pom);
+        var runner = new LocalAnalysisRunner(new LocalAnalysisRunner.Input(source,
+                RepositoryIdentity.fromCanonicalCoordinate("urn:test:" + name),
+                Path.of(System.getProperty("java.home")), 21, Files.createDirectory(root.resolve(name + "-cache")),
+                Optional.empty(), true, false, List.of(), Optional.empty(), LocalAnalysisRunner.SpringInput.absent()),
+                root.resolve(name + "-intake"));
+        return runner.analyzeDirect(name, () -> false);
+    }
+
     private static String pom(String artifact){return "<project><modelVersion>4.0.0</modelVersion><groupId>t</groupId><artifactId>"+artifact+"</artifactId><version>1</version><properties><maven.compiler.release>21</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties></project>";}
 }

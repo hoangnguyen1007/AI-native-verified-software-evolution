@@ -262,7 +262,9 @@ final class MavenArtifactModelReader {
             if (!explicit && activation != null) {
                 boolean unsupportedJdk = activation.getJdk() != null
                         && (configuredJdk.isEmpty() || !isValidJdkActivationSpec(activation.getJdk()));
-                if (unsupportedJdk || activation.getOs() != null || activation.getFile() != null) {
+                boolean unsupportedOsOrFile = (activation.getOs() != null || activation.getFile() != null)
+                        && profileAffectsClasspath(profile);
+                if (unsupportedJdk || unsupportedOsOrFile) {
                     issues.add(issue(
                             Reason.UNSUPPORTED_PROFILE_ACTIVATION,
                             coordinate.notation(),
@@ -284,6 +286,18 @@ final class MavenArtifactModelReader {
             }
         }
         return tolerant;
+    }
+
+    private static boolean profileAffectsClasspath(Profile profile) {
+        if (profile.getDependencies() != null && !profile.getDependencies().isEmpty()) {
+            return true;
+        }
+        if (profile.getDependencyManagement() != null
+                && profile.getDependencyManagement().getDependencies() != null
+                && !profile.getDependencyManagement().getDependencies().isEmpty()) {
+            return true;
+        }
+        return profile.getProperties() != null && !profile.getProperties().isEmpty();
     }
 
     private static boolean validateDuplicateDependencies(

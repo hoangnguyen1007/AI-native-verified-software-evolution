@@ -197,10 +197,14 @@ public final class SpringMechanismScanner {
                         if (candidate.owner().isEmpty()
                                         || !sourceAnnotations.containsKey(candidate.owner().orElseThrow()))
                                 continue;
-                        output.annotationMetaEdges.add(AnnotationMetaEdge.create(candidate.owner().orElseThrow(),
+                        var edge = AnnotationMetaEdge.create(candidate.owner().orElseThrow(),
                                         candidate.resolvedTarget(), candidate.stableReference(), entry.getKey(),
-                                        candidate.state()));
+                                        candidate.state());
+                        output.annotationMetaEdges.add(edge);
+                        output.annotationEdgesByDeclaration.computeIfAbsent(edge.declaration(),
+                                        ignored -> new ArrayList<>()).add(edge);
                 }
+                output.annotationEdgesByDeclaration.values().forEach(edges -> edges.sort(Comparator.naturalOrder()));
 
                 List<AnnotationCycle> cycles = annotationCycles(sourceAnnotations.keySet(), output.annotationMetaEdges);
                 output.annotationCycles.addAll(cycles);
@@ -211,8 +215,8 @@ public final class SpringMechanismScanner {
                 TreeMap<EntityIdentity, AnnotationDeclarationParts> partsByDeclaration = new TreeMap<>();
                 for (DeclarationRecord declaration : sourceAnnotations.values()) {
                         EntityIdentity declarationIdentity = declaration.entity().identity();
-                        List<AnnotationMetaEdge> outgoing = output.annotationMetaEdges.stream()
-                                        .filter(edge -> edge.declaration().equals(declarationIdentity)).toList();
+                        List<AnnotationMetaEdge> outgoing = output.annotationEdgesByDeclaration
+                                        .getOrDefault(declarationIdentity, List.of());
                         List<AnnotationAttributeEvidence> attributes = output.declarations.values().stream()
                                         .filter(value -> value.entity().kind() == EntityKind.METHOD)
                                         .filter(value -> containers.get(value.entity().identity()) != null
@@ -461,6 +465,10 @@ public final class SpringMechanismScanner {
                 }
                 if (declaration.entity().origin() == EntityOrigin.JDK)
                         return true;
+                if (declaration.entity().origin() == EntityOrigin.DEPENDENCY
+                                && SpringMechanismCatalog.isKnownNonSpringEcosystemAnnotation(
+                                                declaration.entity().canonicalName()))
+                        return true;
                 return declaration.entity().origin() == EntityOrigin.DEPENDENCY
                                 && frameworkEvidence.containsEntityScope(declaration.entity().stableScope())
                                 && !SpringMechanismCatalog.entriesForAnnotationKey(
@@ -473,21 +481,20 @@ public final class SpringMechanismScanner {
                 if (declaration == null)
                         return false;
                 String key = declaration.entity().canonicalName();
-                return SpringMechanismCatalog.isNonSpringMarker(key)
-                                && declaration.entity().origin() == EntityOrigin.JDK
-                                || !SpringMechanismCatalog.entriesForAnnotationKey(key).isEmpty()
+                return (SpringMechanismCatalog.isNonSpringMarker(key)
+                                && declaration.entity().origin() == EntityOrigin.JDK)
+                                || ((declaration.entity().origin() == EntityOrigin.DEPENDENCY
+                                                || declaration.entity().origin() == EntityOrigin.JDK)
+                                                && SpringMechanismCatalog.isKnownNonSpringEcosystemAnnotation(key))
+                                || (!SpringMechanismCatalog.entriesForAnnotationKey(key).isEmpty()
                                                 && declaration.entity().origin() == EntityOrigin.DEPENDENCY
                                                 && frameworkEvidence.containsEntityScope(
-                                                                declaration.entity().stableScope());
+                                                                declaration.entity().stableScope()));
         }
 
         private static List<SpringMechanismCatalog.Entry> composedAnnotationFamilies(EntityIdentity start,
                         Optional<EntityIdentity> useOwner, Map<EntityIdentity, DeclarationRecord> declarations,
                         SpringFrameworkEvidence frameworkEvidence, Accumulator output) {
-                TreeMap<EntityIdentity, List<AnnotationMetaEdge>> adjacency = new TreeMap<>();
-                output.annotationMetaEdges.forEach(edge -> adjacency.computeIfAbsent(edge.declaration(),
-                                ignored -> new ArrayList<>()).add(edge));
-                adjacency.values().forEach(edges -> edges.sort(Comparator.naturalOrder()));
                 TreeSet<EntityIdentity> visited = new TreeSet<>();
                 ArrayDeque<EntityIdentity> queue = new ArrayDeque<>();
                 queue.add(start);
@@ -496,7 +503,8 @@ public final class SpringMechanismScanner {
                         EntityIdentity current = queue.removeFirst();
                         if (!visited.add(current))
                                 continue;
-                        for (AnnotationMetaEdge edge : adjacency.getOrDefault(current, List.of())) {
+                        for (AnnotationMetaEdge edge : output.annotationEdgesByDeclaration
+                                        .getOrDefault(current, List.of())) {
                                 if (edge.evidenceState() != EvidenceState.VERIFIED || edge.target().isEmpty())
                                         continue;
                                 EntityIdentity target = edge.target().orElseThrow();
@@ -517,11 +525,39 @@ public final class SpringMechanismScanner {
                                         }
                                 }
                                 if (output.annotationDeclarationsByEntity.containsKey(target)
-                                                || adjacency.containsKey(target))
+                                                || output.annotationEdgesByDeclaration.containsKey(target))
                                         queue.addLast(target);
                         }
                 }
                 return List.copyOf(families.values());
+        }
+
+        /** A closed chain of source markers can terminate only at known, verified Java meta-annotations. */
+        private static boolean closedProjectMarker(EntityIdentity start, Accumulator output) {
+                var remaining = new ArrayDeque<EntityIdentity>();
+                var visited = new HashSet<EntityIdentity>();
+                remaining.add(start);
+                while (!remaining.isEmpty()) {
+                        EntityIdentity id = remaining.removeFirst();
+                        if (!visited.add(id)) continue;
+                        var declaration = output.declarations.get(id);
+                        if (declaration == null || declaration.status() != SemanticStatus.RESOLVED) return false;
+                        var entity = declaration.entity();
+                        if (entity.origin() == EntityOrigin.JDK
+                                        && SpringMechanismCatalog.isNonSpringMarker(entity.canonicalName())) continue;
+                        var annotation = output.annotationDeclarationsByEntity.get(id);
+                        if (entity.origin() != EntityOrigin.PROJECT || annotation == null || !annotation.graphComplete()
+                                        || !annotation.attributes().isEmpty() || !annotation.repeatableContainerTargets().isEmpty()
+                                        || entity.declaration().filter(span -> output.processedDocuments.contains(span.document())).isEmpty()
+                                        || !SpringMechanismCatalog.entriesForAnnotationKey(entity.canonicalName()).isEmpty()) {
+                                return false;
+                        }
+                        for (var edge : output.annotationEdgesByDeclaration.getOrDefault(id, List.of())) {
+                                if (edge.evidenceState() != EvidenceState.VERIFIED || edge.target().isEmpty()) return false;
+                                remaining.addLast(edge.target().orElseThrow());
+                        }
+                }
+                return true;
         }
 
         private static List<AnnotationCycle> annotationCycles(Set<EntityIdentity> declarations,
@@ -585,12 +621,49 @@ public final class SpringMechanismScanner {
         }
 
         private static void classifyAnnotations(SpringFrameworkEvidence frameworkEvidence, Accumulator output) {
+                List<Map.Entry<RawObservation, AnnotationCandidate>> deferredGenerated = new ArrayList<>();
                 for (Map.Entry<ContentDigest, AnnotationCandidate> entry : output.annotationCandidates.entrySet()) {
                         RawObservation raw = output.raw.stream()
                                         .filter(value -> value.identity().equals(entry.getKey()))
                                         .findFirst().orElseThrow();
+                        if (isGeneratedConstructorCandidate(raw, entry.getValue(), output.declarations, frameworkEvidence)) {
+                                deferredGenerated.add(Map.entry(raw, entry.getValue()));
+                                continue;
+                        }
                         classifyAnnotation(raw, entry.getValue(), output.declarations, frameworkEvidence, output);
                 }
+                if (!deferredGenerated.isEmpty()) {
+                        Set<EntityIdentity> springCandidateOwners = new HashSet<>();
+                        Map<ContentDigest, RawObservation> rawById = new HashMap<>(output.raw.size() * 2);
+                        output.raw.forEach(r -> rawById.put(r.identity(), r));
+                        for (SemanticObligation obligation : output.obligations) {
+                                if (obligation.classification() != Classification.CLASSIFIED) continue;
+                                RawObservation obs = rawById.get(obligation.rawObservationIdentity());
+                                if (obs != null) obs.owner().ifPresent(springCandidateOwners::add);
+                        }
+                        for (var deferred : deferredGenerated) {
+                                RawObservation raw = deferred.getKey();
+                                if (raw.owner().filter(springCandidateOwners::contains).isPresent()) {
+                                        classifyAnnotation(raw, deferred.getValue(), output.declarations, frameworkEvidence, output);
+                                } else {
+                                        output.markers.add(raw.identity());
+                                }
+                        }
+                }
+        }
+
+        private static boolean isGeneratedConstructorCandidate(RawObservation raw, AnnotationCandidate candidate,
+                        Map<EntityIdentity, DeclarationRecord> declarations,
+                        SpringFrameworkEvidence frameworkEvidence) {
+                if (raw.evidenceState() != EvidenceState.VERIFIED || raw.resolvedTarget().isEmpty()) return false;
+                DeclarationRecord target = declarations.get(raw.resolvedTarget().orElseThrow());
+                if (target == null || target.entity().origin() != EntityOrigin.DEPENDENCY) {
+                        return false;
+                }
+                List<SpringMechanismCatalog.Entry> entries = SpringMechanismCatalog
+                                .entriesForAnnotationKey(target.entity().canonicalName());
+                return entries.size() == 1
+                                && entries.getFirst().id().equals("spring.injection.constructor.generated");
         }
 
         private static AnnotationCandidate candidate(AnnotationUseRecord annotation, ObservationRecord observation,
@@ -647,13 +720,22 @@ public final class SpringMechanismScanner {
                         return;
                 }
                 String annotationKey = target.entity().canonicalName();
-                if (SpringMechanismCatalog.isNonSpringMarker(annotationKey)
-                                && target.entity().origin() == EntityOrigin.JDK) {
+                if ((SpringMechanismCatalog.isNonSpringMarker(annotationKey)
+                                && target.entity().origin() == EntityOrigin.JDK)
+                                || ((target.entity().origin() == EntityOrigin.DEPENDENCY
+                                                || target.entity().origin() == EntityOrigin.JDK)
+                                                && SpringMechanismCatalog.isKnownNonSpringEcosystemAnnotation(annotationKey))) {
                         output.markers.add(raw.identity());
                         return;
                 }
                 List<SpringMechanismCatalog.Entry> entries = SpringMechanismCatalog
                                 .entriesForAnnotationKey(annotationKey);
+                if (entries.isEmpty() && target.entity().origin() == EntityOrigin.PROJECT
+                                && output.closedProjectMarkers.computeIfAbsent(target.entity().identity(),
+                                                id -> closedProjectMarker(id, output))) {
+                        output.markers.add(raw.identity());
+                        return;
+                }
                 if (!entries.isEmpty() && (target.entity().origin() != EntityOrigin.DEPENDENCY
                                 || !frameworkEvidence.containsEntityScope(target.entity().stableScope()))) {
                         addUnclassified(raw, ProblemReason.ANNOTATION_SEMANTICS_NOT_ADJUDICATED,
@@ -2029,6 +2111,9 @@ public final class SpringMechanismScanner {
                 final List<AnnotationDeclarationEvidence> annotationDeclarations = new ArrayList<>();
                 final Map<EntityIdentity, AnnotationDeclarationEvidence> annotationDeclarationsByEntity = new TreeMap<>();
                 final List<AnnotationMetaEdge> annotationMetaEdges = new ArrayList<>();
+                final Map<EntityIdentity, List<AnnotationMetaEdge>> annotationEdgesByDeclaration = new HashMap<>();
+                final Map<EntityIdentity, Boolean> closedProjectMarkers = new HashMap<>();
+                final Set<SourceDocumentIdentity> processedDocuments;
                 final List<AnnotationCycle> annotationCycles = new ArrayList<>();
                 final Set<EntityIdentity> incompleteAnnotationDeclarations = new TreeSet<>();
                 final Map<EntityIdentity, RawObservation> javaDeclarationRows = new TreeMap<>();
@@ -2038,6 +2123,9 @@ public final class SpringMechanismScanner {
                         declarations = frontend.declarations().stream()
                                         .collect(java.util.stream.Collectors.toMap(value -> value.entity().identity(),
                                                         value -> value));
+                        processedDocuments = frontend.sources().stream()
+                                        .filter(source -> source.state() == SourceOutcome.State.PROCESSED)
+                                        .map(SourceOutcome::document).collect(java.util.stream.Collectors.toUnmodifiableSet());
                 }
         }
 

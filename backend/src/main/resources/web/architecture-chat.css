@@ -3,7 +3,7 @@
   grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   min-width: 0;
-  max-width: 1240px;
+  max-width: 960px;
   margin-inline: auto;
 }
 
@@ -130,36 +130,40 @@
 
 .architecture-chat-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(240px, 31%);
-  gap: clamp(12px, 2vw, 24px);
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
 }
 
 .architecture-chat-layout.is-single-col {
   grid-template-columns: minmax(0, 1fr);
 }
 
-.architecture-chat-conversation,
-.architecture-chat-evidence {
+.architecture-chat-conversation {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   background: var(--surface);
   border: 1px solid var(--wb-rule);
-  border-radius: 14px;
+  border-radius: 16px;
+  overflow: hidden;
+  box-shadow: 0 8px 28px -20px rgba(0, 0, 0, 0.25);
 }
 
 .architecture-chat-log {
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  min-height: 190px;
-  max-height: clamp(190px, calc(100dvh - 465px), 560px);
+  min-height: 260px;
+  max-height: clamp(260px, calc(100dvh - 330px), 660px);
   overflow-y: auto;
-  padding: clamp(12px, 2.2vw, 24px);
-  gap: 15px;
+  padding: clamp(16px, 2.4vw, 26px);
+  gap: 16px;
   scrollbar-width: thin;
 }
 
 .architecture-chat-welcome {
   margin: auto 0;
+  padding: clamp(14px, 2vw, 24px) 4px;
 }
 
 .architecture-chat-welcome h3,
@@ -168,7 +172,8 @@
 }
 
 .architecture-chat-welcome h3 {
-  font: 500 clamp(1.48rem, 2.8vw, 2rem)/1.12 var(--font-display, Georgia);
+  font: 650 clamp(1.25rem, 2.2vw, 1.55rem)/1.2 var(--font-sans, system-ui, sans-serif);
+  letter-spacing: -0.02em;
 }
 
 .architecture-chat-welcome p {
@@ -190,22 +195,25 @@
 }
 
 .architecture-chat-message {
-  padding: 11px 14px;
-  border-radius: 11px;
+  padding: 13px 16px;
+  border-radius: 12px;
   min-width: 0;
 }
 
 .architecture-chat-user {
   width: fit-content;
-  max-width: 90%;
+  max-width: 82%;
   align-self: end;
-  background: var(--wb-paper);
-  border-bottom-right-radius: 3px;
+  background: color-mix(in srgb, var(--wb-accent) 10%, var(--wb-paper));
+  border: 1px solid color-mix(in srgb, var(--wb-accent) 24%, var(--wb-rule));
+  border-bottom-right-radius: 4px;
 }
 
 .architecture-chat-assistant {
-  border-inline-start: 2px solid var(--wb-accent);
-  border-top-left-radius: 3px;
+  background: var(--surface-2);
+  border: 1px solid var(--line, var(--wb-rule));
+  border-inline-start: 3px solid var(--wb-accent);
+  border-top-left-radius: 4px;
 }
 
 .architecture-chat-redirect {
@@ -292,8 +300,9 @@
 }
 
 .architecture-chat-form {
-  padding: 12px clamp(12px, 2vw, 22px) 15px;
+  padding: 12px clamp(14px, 2vw, 22px) 14px;
   border-top: 1px solid var(--wb-rule);
+  background: var(--surface-2);
   gap: 10px;
 }
 
@@ -341,7 +350,7 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 8px 12px;
 }
 

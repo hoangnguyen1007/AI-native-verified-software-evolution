@@ -12,6 +12,17 @@
   };
   const request = context => ({context, scope: 'TYPE', projection: 'BOUNDED_UNION', direction: 'OUTGOING', relationshipKinds: ['graph.depends-on']});
   const assessment = value => value?.score == null ? 'Unavailable' : `${value.score} / 100`;
+  const reviewSummary = (reports, context) => {
+    const scoped = reports.filter(report => report.context === context);
+    const first = scoped.find(report => report.findingCount > 0) ?? reports.find(report => report.findingCount > 0);
+    const relevant = first && first.context !== context ? reports.filter(report => report.context === first.context) : scoped;
+    const incomplete = relevant.some(report => report.status !== 'COMPLETE' || !Number.isInteger(report.findingCount));
+    if (first) return {
+      kind: 'findings', report: first, reportsWithFindings: relevant.filter(report => report.findingCount > 0).length, incomplete
+    };
+    if (incomplete) return {kind: 'incomplete', report: scoped.find(report => report.status !== 'COMPLETE') ?? scoped[0]};
+    return {kind: scoped.some(report => report.ruleCount > 0) ? 'clear' : 'unchecked'};
+  };
   const summaryCards = summary => {
     const counts = summary.items?.[0]?.nodeCounts;
     return [
@@ -38,8 +49,12 @@
       a: left.has(id) ? 'Present' : completePage(a) ? 'Absent in this view' : 'Not established',
       b: right.has(id) ? 'Present' : completePage(b) ? 'Absent in this view' : 'Not established'}));
   };
-  const apiError = code => ({
-    INVALID_REQUEST: 'Check the input. Use an existing local folder or a public HTTPS repository URL allowed by the endpoint policy.',
+  const apiError = (code, context = '') => ({
+    INVALID_REQUEST: context === 'job'
+      ? 'The analysis request parameters were rejected by the server. Refresh the page and try running analysis again.'
+      : 'Check the input. Use an existing local folder or a public HTTPS repository URL allowed by the endpoint policy.',
+    LOCAL_CHECKOUT_DISABLED_IN_ONLINE_MODE: 'Local host folders are disabled in online mode. Enter a public HTTPS Git URL or GitHub owner/repo shorthand (for example, owner/repository).',
+    FORBIDDEN_ORIGIN: 'Request blocked by the server origin security policy.',
     CONNECTIONS_UNAVAILABLE: 'This server does not enable repository connections.',
     JOBS_UNAVAILABLE: 'Analysis is unavailable on this read-only server.',
     JOB_HISTORY_FULL: 'The server has reached its retained analysis limit. Restart it to begin a new session.',
@@ -89,6 +104,8 @@
   })[code] || `The request could not be completed (${code || 'connection unavailable'}).`;
   const shortDigest = value => typeof value === 'string' && /^sha256:[0-9a-f]{16,}$/i.test(value) ? '#' + value.slice(7, 15) : String(value ?? '');
   const reasonCatalog = {
+    SYNTAX_FAST_SEMANTIC_SKIPPED: ['Detailed code checks were skipped', 'This run read the source and configuration for a quick map.', 'Choose Deep analysis in Options and run analysis again to check more of the code.'],
+    TOPOLOGY_FAST_SEMANTIC_SKIPPED: ['Detailed code checks were skipped', 'This run mapped structure from source and configuration.', 'Choose Deep analysis in Options and run analysis again to check more of the code.'],
     SEMANTIC_UNRESOLVED: ['Unresolved symbol or call', 'A method call, type reference or field access could not be bound to a verified declaration in the available classpath.', 'Prepare dependencies (--prepare-dependencies) or supply missing library artifacts.'],
     OPAQUE_CONDITION: ['Opaque Spring condition', 'A custom or complex @Conditional predicate cannot be statically evaluated without runtime context.', 'Inspect the condition class and compare modeled configuration views.'],
     POTENTIAL_CONDITION_UNCLASSIFIED: ['Unclassified conditional rule', 'A conditional annotation or bean guard uses parameters outside the static condition vocabulary.', 'Review the bean declaration and configuration properties.'],
@@ -455,6 +472,9 @@
     if (job.state === 'CANCELLED') {
       return {determinate: true, ratio: Math.max(0.15, stageRatio), tone: 'warn', statusLabel: 'Cancelled', done: true};
     }
+    if (job.state === 'PARTIAL') {
+      return {determinate: true, ratio: 1, tone: 'warn', statusLabel: 'Partial', done: true};
+    }
     return {determinate: true, ratio: 1, tone: 'mint', statusLabel: job.reuse ? 'Reused' : 'Done', done: true};
   };
 
@@ -690,8 +710,9 @@
       const repoUrl = `https://github.com/${owner}/${repo}`;
       return {kind: 'GITHUB_REPO', owner, repo, pullNumber: null, ref, repoUrl, normalizedSource: repoUrl, displayLabel: ref ? `${owner}/${repo}@${ref}` : `${owner}/${repo}`};
     }
-    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(trimmed) && !trimmed.startsWith('.')) {
-      const [owner, rawRepo] = trimmed.split('/');
+    const cleanShort = trimmed.replace(/\/+$/, '');
+    if (/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cleanShort) && !cleanShort.startsWith('.')) {
+      const [owner, rawRepo] = cleanShort.split('/');
       const repo = rawRepo.replace(/\.git$/i, '');
       const repoUrl = `https://github.com/${owner}/${repo}`;
       return {kind: 'GITHUB_REPO', owner, repo, pullNumber: null, ref: null, repoUrl, normalizedSource: repoUrl, displayLabel: `${owner}/${repo}`};
@@ -1256,7 +1277,7 @@
     return src.replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || 'GH';
   };
 
-  const model = {terminal, label, pageInfo, request, assessment, summaryCards, scoreEvidence, apiError, realizationRequest, compareEdges, completePage, shortDigest, humanReason, summarizeGaps, policyTemplates, parseCitations, classifySseToolEvent, buildImpactQuery, rankApplicableRecipes, classifyGapObligation, formatContextOption, selectDefaultContext, findPreferredSpringContext, shouldAutoExpandRunLog, jobProgress, formatHealthRange, confidenceBadge, v2DimensionTone, v2OverallTone, subMetricPosition, isPreliminaryTier, truthTierInfo, formatEtaDuration, formatThroughput, summarizeIncremental, buildCompareHash, parseToolHash, parseRepositoryInput, parseUnifiedDiffFiles, summarizePatch, formatScoreV2Delta, repairTrustMeta, behavioralVerdictMeta, springPreservationMeta, evaluateConfirmationGate, metricPlainHelp, explainMetric, gapRemediationActions, pipelineStageSummary, isSafeHttpUrl, buildGitHubPermalink, matchCodeownersForPath, formatQualityGateBadge, formatRateLimit, formatRelativeTime, sanitizeAvatarMonogram};
+  const model = {terminal, label, pageInfo, request, assessment, reviewSummary, summaryCards, scoreEvidence, apiError, realizationRequest, compareEdges, completePage, shortDigest, humanReason, summarizeGaps, policyTemplates, parseCitations, classifySseToolEvent, buildImpactQuery, rankApplicableRecipes, classifyGapObligation, formatContextOption, selectDefaultContext, findPreferredSpringContext, shouldAutoExpandRunLog, jobProgress, formatHealthRange, confidenceBadge, v2DimensionTone, v2OverallTone, subMetricPosition, isPreliminaryTier, truthTierInfo, formatEtaDuration, formatThroughput, summarizeIncremental, buildCompareHash, parseToolHash, parseRepositoryInput, parseUnifiedDiffFiles, summarizePatch, formatScoreV2Delta, repairTrustMeta, behavioralVerdictMeta, springPreservationMeta, evaluateConfirmationGate, metricPlainHelp, explainMetric, gapRemediationActions, pipelineStageSummary, isSafeHttpUrl, buildGitHubPermalink, matchCodeownersForPath, formatQualityGateBadge, formatRateLimit, formatRelativeTime, sanitizeAvatarMonogram};
   if (typeof module !== 'undefined') module.exports = model;
   else root.EvoModel = model;
 })(globalThis);

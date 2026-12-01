@@ -321,6 +321,36 @@ class TestComprehensionChecklistBenchmark(unittest.TestCase):
             self.assertEqual(5, len(t2_rep["by_language"]))
             self.assertGreater(t2_rep["holdout_only"]["question_count"], 0)
 
+    def test_closed_denominator_preserves_unanswered_and_timeout_questions(self) -> None:
+        t2 = bench.build_tier2_repoprobe_polyglot_suite()[:2]
+        q1, q2 = t2[0], t2[1]
+        raw_answers = {
+            q1.question_id: {"id": q1.question_id, "answer": "Valid trace at src/App.java:12"},
+            q2.question_id: {"id": q2.question_id, "answer": "Valid trace at src/Other.java:12"},
+        }
+        evo_answers = {
+            q1.question_id: {"id": q1.question_id, "answer": "Valid trace at src/App.java:12"},
+            q2.question_id: {"id": q2.question_id, "status": "TIMEOUT", "answer": ""},
+        }
+        judges = [("j1", "openai"), ("j2", "google"), ("j3", "anthropic")]
+        raw_evals = []
+        evo_evals = []
+        for q in (q1, q2):
+            for jid, fam in judges:
+                raw_evals.append(bench.JudgeEvaluation(jid, fam, q.question_id, "raw_grep", {"pct_score": 80.0, "error_tags": []}))
+        for jid, fam in judges:
+            evo_evals.append(bench.JudgeEvaluation(jid, fam, q1.question_id, "evo_mcp", {"pct_score": 100.0, "error_tags": []}))
+
+        paired = bench.evaluate_paired_tier2(t2, raw_answers, evo_answers, raw_evals, evo_evals, strict_cross_family=True)
+        self.assertEqual(2, paired["evo_mcp"]["assigned_question_count"])
+        self.assertEqual(1, paired["evo_mcp"]["answered_question_count"])
+        self.assertEqual(1, paired["evo_mcp"]["timeout_count"])
+        self.assertEqual(50.0, paired["evo_mcp"]["overall_pct"])
+        self.assertEqual(100.0, paired["evo_mcp"]["completed_only_overall_pct"])
+        self.assertEqual(80.0, paired["raw_file_grep"]["overall_pct"])
+        self.assertEqual(1, paired["complete_pairs"]["question_count"])
+        self.assertEqual(100.0, paired["complete_pairs"]["evo_overall_pct"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -79,20 +79,24 @@
     const hasRatio = typeof rawRatio === 'number' && Number.isFinite(rawRatio);
     const ratio = hasRatio ? Math.max(0, Math.min(1, rawRatio))
       : truth === 'MUST' ? 1 : truth === 'NEVER' ? 0 : null;
-    const validWorlds = Number(region?.validWorldCount ?? region?.totalWorldCount ?? 0);
+    const exactWorldsStr = region?.validWorldCountExact ? String(region.validWorldCountExact).trim() : '';
+    const rawWorlds = region?.validWorldCount ?? region?.totalWorldCount ?? 0;
+    const validWorlds = Number(rawWorlds);
+    const exceedsSafeInt = exactWorldsStr.length > 15 && (!Number.isSafeInteger(validWorlds) || exactWorldsStr !== String(validWorlds));
+    const worldsDisplay = exceedsSafeInt ? exactWorldsStr : String(validWorlds);
     const trueWorlds = Number.isFinite(Number(region?.trueWorldCount))
       ? Number(region.trueWorldCount)
-      : (ratio != null && validWorlds > 0 ? Math.round(ratio * validWorlds) : null);
+      : (!exceedsSafeInt && ratio != null && validWorlds > 0 ? Math.round(ratio * validWorlds) : null);
     const ratioPct = ratio != null ? Number((ratio * 100).toFixed(1)) : null;
     let label = truth;
     if (truth === 'MAY' && ratioPct != null) {
       label = validWorlds > 0 && trueWorlds != null
         ? `MAY ${ratioPct.toFixed(1)}% — ${trueWorlds}/${validWorlds} valid worlds`
-        : `MAY ${ratioPct.toFixed(1)}%`;
+        : (exceedsSafeInt ? `MAY ${ratioPct.toFixed(1)}% (${worldsDisplay} valid worlds)` : `MAY ${ratioPct.toFixed(1)}%`);
     } else if (truth === 'MUST') {
-      label = validWorlds > 0 ? `MUST 100.0% — ${validWorlds}/${validWorlds} worlds` : 'MUST (All Valid Worlds)';
+      label = (exceedsSafeInt || validWorlds > 0) ? `MUST 100.0% — ${worldsDisplay}/${worldsDisplay} worlds` : 'MUST (All Valid Worlds)';
     } else if (truth === 'NEVER') {
-      label = validWorlds > 0 ? `NEVER 0.0% — 0/${validWorlds} worlds` : 'NEVER (UNSAT)';
+      label = (exceedsSafeInt || validWorlds > 0) ? `NEVER 0.0% — 0/${worldsDisplay} worlds` : 'NEVER (UNSAT)';
     } else {
       label = 'UNKNOWN (Bounded Residual)';
     }
@@ -101,6 +105,7 @@
       truth,
       ratioPct,
       validWorlds,
+      validWorldsExact: exactWorldsStr || (Number.isFinite(validWorlds) ? String(validWorlds) : '0'),
       trueWorlds,
       label,
       tone,

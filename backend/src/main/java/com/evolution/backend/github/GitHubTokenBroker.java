@@ -49,6 +49,7 @@ public final class GitHubTokenBroker implements AutoCloseable {
     private final Function<String, String> envReader;
     private final Function<String, Optional<String>> ghCliReader;
     private volatile boolean multiUserMode;
+    private volatile boolean ambientHostTokensEnabled = true;
     private char[] sessionToken;
     private String sessionHost;
     private CachedGhToken cachedGh;
@@ -68,6 +69,14 @@ public final class GitHubTokenBroker implements AutoCloseable {
 
     public boolean isMultiUserMode() {
         return multiUserMode;
+    }
+
+    public void setAmbientHostTokensEnabled(boolean enabled) {
+        this.ambientHostTokensEnabled = enabled;
+    }
+
+    public boolean isAmbientHostTokensEnabled() {
+        return ambientHostTokensEnabled;
     }
 
     /** Stores a RAM-only session PAT for the active Workbench process; never touches disk. */
@@ -120,6 +129,9 @@ public final class GitHubTokenBroker implements AutoCloseable {
                 return Optional.empty();
             }
         } else if (this.multiUserMode) {
+            return Optional.empty();
+        }
+        if (!this.ambientHostTokensEnabled) {
             return Optional.empty();
         }
         synchronized (this) {

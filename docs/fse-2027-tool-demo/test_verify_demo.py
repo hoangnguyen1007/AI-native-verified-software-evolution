@@ -47,8 +47,12 @@ class Fse2027DemoPackageTest(unittest.TestCase):
         expected_files = [
             FIXTURE_DIR / "pom.xml",
             FIXTURE_DIR / "src" / "main" / "resources" / "application.yml",
+            FIXTURE_DIR / "src" / "main" / "resources" / "application-fallback.yml",
             FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "package-info.java",
             FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "PaymentRoutingConfig.java",
+            FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "FallbackPaymentGateway.java",
+            FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "PrimaryPaymentGateway.java",
+            FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "AuditReceiptSink.java",
             FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "OrderRoutingService.java",
             FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "OrderRoutingController.java",
             FIXTURE_DIR / "src" / "main" / "java" / "com" / "acme" / "demo" / "DemoBeanRegistrar.java",
@@ -56,9 +60,12 @@ class Fse2027DemoPackageTest(unittest.TestCase):
         for path in expected_files:
             self.assertTrue(path.is_file(), f"Missing fixture file: {path}")
 
+        pom_src = expected_files[0].read_text(encoding="utf-8")
+        self.assertIn("<artifactId>fse2027-demo</artifactId>", pom_src)
+        self.assertIn("<proc>none</proc>", pom_src)
         registrar_src = expected_files[-1].read_text(encoding="utf-8")
         self.assertIn("implements BeanRegistrar", registrar_src)
-        pkg_src = expected_files[2].read_text(encoding="utf-8")
+        pkg_src = expected_files[3].read_text(encoding="utf-8")
         self.assertIn("NullMarked", pkg_src)
 
     def test_verify_demo_cli_modes_parse_cleanly(self) -> None:

@@ -124,55 +124,17 @@
   }
 
   function renderAuthPills() {
-    const targets = [
-      $('connect-github-auth'),
-      $('github-hub-auth-slot')
-    ].filter(Boolean);
-    const enabled = isGitHubEnabled();
-    for (const host of targets) {
-      if (!enabled) {
+    for (const id of ['connect-github-auth', 'github-hub-auth-slot']) {
+      const host = $(id);
+      if (host) {
         host.hidden = true;
         host.replaceChildren();
-        continue;
       }
-      host.hidden = false;
-      const info = formatAuthLabel(hubState.authStatus);
-      const dot = el('span', 'gh-auth-dot is-' + info.tone);
-      dot.setAttribute('aria-hidden', 'true');
-      const label = el('span', 'gh-auth-label', info.text);
-      const meta = info.detail ? el('span', 'gh-auth-meta', info.detail) : null;
-      const manageBtn = btn(
-        hubState.authStatus?.authenticated ? 'Session token…' : 'Add session PAT…',
-        () => openSessionPatDialog(),
-        'text-button gh-auth-action'
-      );
-      const multiSignIn = (!hubState.authStatus?.authenticated && window.EvoGitHubAuth?.openSignInModal && (getAppState()?.capabilities?.multiUserAuthEnabled || getAppState()?.capabilities?.oauthWebEnabled || getAppState()?.capabilities?.deviceFlowEnabled))
-        ? btn('Sign in (OAuth / Device)…', () => window.EvoGitHubAuth.openSignInModal(), 'text-button')
-        : null;
-      host.replaceChildren(...[dot, label, meta, multiSignIn, manageBtn].filter(Boolean));
     }
   }
 
   function openSessionPatDialog() {
-    const dialog = $('github-session-dialog');
-    if (!dialog) return;
-    const input = $('github-session-pat-input');
-    const err = $('github-session-pat-error');
-    const statusNote = $('github-session-pat-status');
-    const clearBtn = $('github-session-pat-clear');
-    if (input) input.value = '';
-    if (err) { err.hidden = true; err.textContent = ''; }
-    const s = hubState.authStatus;
-    if (statusNote) {
-      statusNote.textContent = s?.authenticated
-        ? `Currently signed in as @${s.login || s.username || 'user'} via ${s.source || 'token'}.`
-        : 'No active session token. Public GitHub repositories use unauthenticated limits (60 req/hr).';
-    }
-    if (clearBtn) {
-      clearBtn.hidden = !(s?.authenticated && String(s.source || '').toUpperCase() === 'SESSION_PAT');
-    }
-    if (!dialog.open) dialog.showModal();
-    input?.focus();
+    window.EvoGitHubAuth?.openSignInModal?.('pat');
   }
 
   function wireSessionPatDialog() {
@@ -613,33 +575,11 @@
         updateCompareBtnLabel();
       });
 
-      const authSlot = el('div', 'gh-auth-pill');
-      authSlot.id = 'github-hub-auth-slot';
-
-      const caps = getAppState()?.capabilities || {};
-      let entCluster = null;
-      if ((caps.githubEnterpriseEnabled || caps.sarifExportEnabled || caps.webhooksEnabled) && window.EvoGitHubEnterprise?.openEnterpriseHub) {
-        entCluster = el('div', 'gh-ent-bar-btns');
-        entCluster.append(
-          btn('PRs & Quality Gate', () => window.EvoGitHubEnterprise.openEnterpriseHub(setupId, 'pulls'), 'button subtle gh-ent-bar-btn'),
-          btn('SARIF', () => window.EvoGitHubEnterprise.openEnterpriseHub(setupId, 'sarif'), 'button subtle gh-ent-bar-btn'),
-          btn('CI YAML', () => window.EvoGitHubEnterprise.openEnterpriseHub(setupId, 'ci'), 'button subtle gh-ent-bar-btn'),
-          btn('Webhooks', () => window.EvoGitHubEnterprise.openEnterpriseHub(setupId, 'webhooks'), 'button subtle gh-ent-bar-btn')
-        );
-      }
-
-      append(controls, refSel, comparePrBtn, entCluster, authSlot);
+      append(controls, refSel, comparePrBtn);
       bar.replaceChildren(leftGroup, controls);
-      renderAuthPills();
     } catch (e) {
       if (controller.signal.aborted) return;
-      const authSlot = el('div', 'gh-auth-pill');
-      authSlot.id = 'github-hub-auth-slot';
-      bar.replaceChildren(
-        el('span', 'small muted', e.message || 'GitHub metadata unavailable.'),
-        authSlot
-      );
-      renderAuthPills();
+      bar.replaceChildren(el('span', 'small muted', e.message || 'GitHub metadata unavailable.'));
     }
   }
 
@@ -781,10 +721,9 @@
     }
   }
 
-  /* ── 5. Vercel / SonarCloud-Style GitHub Repo & Org Browser in Connect Dialog ── */
+  /* ── 5. GitHub Repo Browser in Connect Dialog ── */
   function isRepoBrowserAvailable() {
-    const caps = getAppState()?.capabilities || {};
-    return Boolean(caps.githubEnterpriseEnabled || caps.multiUserAuthEnabled || caps.oauthWebEnabled || caps.deviceFlowEnabled);
+    return Boolean(isGitHubEnabled());
   }
 
   function syncConnectTabsVisibility() {

@@ -3,6 +3,7 @@
 **/.evo/
 .env.local
 .env.*.local
+.env.demo
 *.pem
 *.key
 credentials.json

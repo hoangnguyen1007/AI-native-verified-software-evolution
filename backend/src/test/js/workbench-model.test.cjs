@@ -1,6 +1,28 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const model = require('../../main/resources/web/model.js');
+test('the result summary links to findings in the selected scope and keeps separate reports separate', () => {
+  const reports = [
+    {identity: 'outside', context: 'api', ruleCount: 1, findingCount: 5, status: 'COMPLETE'},
+    {identity: 'core-a', context: 'core', ruleCount: 2, findingCount: 1, status: 'COMPLETE'},
+    {identity: 'core-b', context: 'core', ruleCount: 1, findingCount: 1, status: 'PARTIAL'}
+  ];
+  assert.deepEqual(model.reviewSummary(reports, 'core'), {
+    kind: 'findings', report: reports[1], reportsWithFindings: 2, incomplete: true
+  });
+  assert.equal(model.reviewSummary(reports, 'repository').report, reports[0]);
+});
+test('only completed checks can say that no findings were reported', () => {
+  const base = {identity: 'rule', context: 'core', ruleCount: 1, findingCount: 0};
+  assert.equal(model.reviewSummary([{...base, status: 'COMPLETE'}], 'core').kind, 'clear');
+  assert.equal(model.reviewSummary([{...base, status: 'PARTIAL'}], 'core').kind, 'incomplete');
+  assert.equal(model.reviewSummary([{...base, ruleCount: 0, status: 'COMPLETE'}], 'core').kind, 'unchecked');
+  assert.equal(model.reviewSummary([], 'core').kind, 'unchecked');
+  assert.equal(model.reviewSummary([
+    {...base, status: 'COMPLETE'},
+    {...base, identity: 'unread', status: 'WITHHELD'}
+  ], 'core').kind, 'incomplete');
+});
 test('default packages have a useful label rather than an internal name tuple', () => {
   assert.equal(model.label({kind:'PACKAGE',qualifiedName:'',canonicalName:'java:v1:["package",[]]'}),'(default package)');
 });
@@ -123,7 +145,7 @@ test('jobProgress maps submitting, queued, active stages, reuse, cancellation, a
   assert.equal(analyzing.done, false);
   assert.ok(analyzing.ratio > 0.4 && analyzing.ratio < 0.8);
   const done = model.jobProgress({state: 'PARTIAL', stage: 'FINISHED'});
-  assert.deepEqual(done, {determinate: true, ratio: 1, tone: 'mint', statusLabel: 'Done', done: true});
+  assert.deepEqual(done, {determinate: true, ratio: 1, tone: 'warn', statusLabel: 'Partial', done: true});
   const reused = model.jobProgress({state: 'SUCCEEDED', stage: 'REUSED', reuse: {sourceJob: 'prev'}});
   assert.equal(reused.statusLabel, 'Reused');
   assert.equal(reused.ratio, 1);
@@ -1003,4 +1025,22 @@ test('Wave 3 scientific workbench pure helpers compute exposure, proxy traps, ca
   assert.match(badge.label, /c=0\.65/);
   assert.match(badge.label, /STALE_DECAY/);
   assert.equal(badge.tone, 'warn');
+});
+
+test('Run-analysis and connect input error messages stay contextual and env-free', () => {
+  assert.match(model.apiError('INVALID_REQUEST'), /Check the input/);
+  assert.match(model.apiError('INVALID_REQUEST', 'job'), /analysis request parameters/i);
+  assert.match(model.apiError('LOCAL_CHECKOUT_DISABLED_IN_ONLINE_MODE'), /online mode/i);
+  assert.match(model.apiError('FORBIDDEN_ORIGIN'), /origin security policy/i);
+  assert.equal(model.parseRepositoryInput('github.com/spring-projects/spring-petclinic').normalizedSource, 'https://github.com/spring-projects/spring-petclinic');
+  assert.equal(model.parseRepositoryInput('spring-projects/spring-petclinic/').normalizedSource, 'https://github.com/spring-projects/spring-petclinic');
+
+  const Wave3 = require('../../main/resources/web/wave3-workbench.js');
+  const hugeExp = Wave3.formatExposureLabel({
+    truth: 'MUST',
+    validWorldCount: 1152921504606846976,
+    validWorldCountExact: '1152921504606846976'
+  });
+  assert.equal(hugeExp.validWorldsExact, '1152921504606846976');
+  assert.match(hugeExp.label, /1152921504606846976/);
 });

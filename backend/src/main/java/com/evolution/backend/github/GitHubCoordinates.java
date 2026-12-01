@@ -23,7 +23,7 @@ public final class GitHubCoordinates {
     private static final Pattern SCP_SSH_PATTERN = Pattern.compile(
             "^git@([A-Za-z0-9.-]+):([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+?)(?:\\.git)?/?$");
     private static final Pattern SHORTHAND_PATTERN = Pattern.compile(
-            "^(?:github:)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/([A-Za-z0-9._-]{1,100}?)(?:\\.git)?$");
+            "^(?:github:)?([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)/([A-Za-z0-9._-]{1,100}?)(?:\\.git)?/?$");
     private static final Set<String> RESERVED_PROTECTED_BRANCHES = Set.of("main", "master", "HEAD");
 
     public record Coordinates(
@@ -144,6 +144,15 @@ public final class GitHubCoordinates {
             return new Coordinates(host, scp.group(2), stripDotGit(scp.group(3)), Optional.empty(), Optional.empty());
         }
 
+        if (!trimmed.contains("://") && !trimmed.startsWith("git@")) {
+            String lower = trimmed.toLowerCase(Locale.ROOT);
+            boolean hostPrefixed = lower.startsWith("github.com/") || lower.startsWith("www.github.com/")
+                    || configuredEnterpriseHost().map(h -> lower.startsWith(h + "/")).orElse(false);
+            if (hostPrefixed) {
+                trimmed = "https://" + (lower.startsWith("www.github.com/") ? trimmed.substring(4) : trimmed);
+            }
+        }
+
         if (trimmed.contains("://")) {
             URI uri;
             try {
@@ -186,6 +195,8 @@ public final class GitHubCoordinates {
                     refBuf.append(segs[i]);
                 }
                 ref = Optional.of(validateRef(refBuf.toString()));
+            } else if (segs.length >= 4 && "blob".equals(segs[2])) {
+                ref = Optional.of(validateRef(segs[3]));
             } else if (segs.length >= 4 && ("pull".equals(segs[2]) || "pulls".equals(segs[2]))) {
                 int num;
                 try {

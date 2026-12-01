@@ -1,6 +1,8 @@
 spring:
   application:
     name: acme-orders
+  profiles:
+    active: fallback
 routing:
   strategy: primary
   fallback:

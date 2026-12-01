@@ -2,7 +2,7 @@
   'use strict';
   const sessions = new Map();
   const prompts = {
-    EXPLORE: 'What does this snapshot establish about the architecture, and what remains uncertain?',
+    EXPLORE: 'What does this project do, what stack does it use, and how is it structured?',
     DESIGN: 'Which design changes are worth considering here? Explain the trade-offs and how to test them.',
     REPAIR: 'What is the smallest architecture change to address this finding, and how should I verify it?'
   };
@@ -61,34 +61,8 @@
     if (n >= 1_000) return (n / 1_000).toFixed(1).replace(/\.0$/, '') + 'k';
     return String(n);
   }
-  function renderUsageBadge(result) {
-    const usage = result?.model?.usage || result?.promptCacheMetrics || result?.model?.promptCacheMetrics;
-    if (!usage || typeof usage !== 'object') return null;
-    const input = Math.max(0, Number(usage.inputTokens) || 0);
-    const output = Math.max(0, Number(usage.outputTokens) || 0);
-    const cacheRead = Math.max(0, Number(usage.cacheReadTokens) || 0);
-    const cacheCreate = Math.max(0, Number(usage.cacheCreationTokens) || 0);
-    if (input === 0 && output === 0 && cacheRead === 0 && cacheCreate === 0) return null;
-    const totalIn = Math.max(input, cacheRead);
-    const rawPct = usage.estimatedCacheSavingsPct != null && Number.isFinite(Number(usage.estimatedCacheSavingsPct))
-      ? Number(usage.estimatedCacheSavingsPct)
-      : (totalIn > 0 && cacheRead > 0 ? Math.min(100, (cacheRead / totalIn) * 100) : 0);
-    const pct = Math.round(rawPct);
-    const outPart = output > 0 ? ' · ' + formatCompactTokens(output) + ' out' : '';
-    let labelText;
-    let tone = '';
-    if (cacheRead > 0) {
-      labelText = `Cache ${pct}% · ${formatCompactTokens(cacheRead)} read / ${formatCompactTokens(totalIn)} in${outPart}`;
-      tone = ' is-cache-hit';
-    } else if (cacheCreate > 0) {
-      labelText = `Cache warm · ${formatCompactTokens(cacheCreate)} cached / ${formatCompactTokens(totalIn)} in${outPart}`;
-      tone = ' is-cache-warm';
-    } else {
-      labelText = `Tokens · ${formatCompactTokens(totalIn)} in / ${formatCompactTokens(output)} out`;
-    }
-    const badge = make('span', 'architecture-chat-usage-badge' + tone, labelText);
-    badge.title = `Prompt token economy — Input: ${input.toLocaleString()}, Output: ${output.toLocaleString()}, Cache read: ${cacheRead.toLocaleString()}, Cache write: ${cacheCreate.toLocaleString()}, Estimated cache savings: ${rawPct.toFixed(1)}%`;
-    return badge;
+  function renderUsageBadge() {
+    return null;
   }
 
   function appendCitationIds(parent, raw, onCite) {
@@ -113,19 +87,8 @@
     for (const seg of segs) {
       if (seg.type !== 'citations') {
         parent.append(document.createTextNode(seg.value));
-        continue;
       }
-      if (typeof onCite !== 'function') {
-        parent.append(document.createTextNode(raw));
-        continue;
-      }
-      const group = seg.ids.length > 1 ? make('span', 'architecture-chat-cite-group') : parent;
-      for (const citeId of seg.ids) {
-        const pill = button('[' + citeId + ']', () => onCite(citeId), 'architecture-chat-inline-cite');
-        pill.title = 'Open evidence ' + citeId;
-        group.append(pill);
-      }
-      if (group !== parent) parent.append(group);
+      // Omit raw [E1]/[E2] citation pills from chat prose so answers read cleanly.
     }
   }
 
@@ -540,6 +503,11 @@
     };
   }
 
+  function isLegacyPlaceholderAnswer(answer) {
+    const trimmed = typeof answer === 'string' ? answer.trim() : '';
+    return !trimmed || /^Evidence retrieved \(\d+ items?\)\.?$/i.test(trimmed);
+  }
+
   function hydrateServerTurns(rawTurns) {
     const turns = [];
     if (!Array.isArray(rawTurns)) return turns;
@@ -550,6 +518,11 @@
       if (role === 'user') {
         pendingUser = String(item.content || '');
       } else if (role === 'assistant') {
+        const answer = String(item.content || '');
+        if (isLegacyPlaceholderAnswer(answer)) {
+          pendingUser = null;
+          continue;
+        }
         const evidence = Array.isArray(item.evidence) ? item.evidence : [];
         const resolvedCitations = Array.isArray(item.resolvedCitations) ? item.resolvedCitations
           : (Array.isArray(item.citations) && item.citations.length && typeof item.citations[0] === 'object' ? item.citations : []);
@@ -560,7 +533,7 @@
           question: pendingUser || '(Previous message)',
           result: {
             status: item.status || 'ADVICE',
-            answer: String(item.content || ''),
+            answer,
             evidence,
             evidenceIdentity: item.inputDigest || item.evidenceIdentity || '',
             citations,
@@ -590,7 +563,7 @@
       turns:[],mode:scope.finding ? 'REPAIR' : 'EXPLORE',focus:'',draft:'',
       conversationId:null,
       agentic:Boolean(scope.agentEnabled),reviewerAgentic:false,
-      includeSource:Boolean(scope.provider && (scope.finding || !scope.provider.remote))
+      includeSource:Boolean(scope.provider && !scope.provider.remote)
     });
     const newId = () => crypto.randomUUID();
     let active;
@@ -603,7 +576,13 @@
       try {
         const saved = JSON.parse(localStorage.getItem(prefix + id));
         if (saved && Array.isArray(saved.turns) && ['EXPLORE','DESIGN','REPAIR'].includes(saved.mode)
-            && typeof saved.focus === 'string' && typeof saved.draft === 'string') return saved;
+            && typeof saved.focus === 'string' && typeof saved.draft === 'string') {
+          const hadTurns = saved.turns.length > 0;
+          saved.turns = saved.turns.filter(turn =>
+            turn && typeof turn === 'object' && !isLegacyPlaceholderAnswer(turn.result?.answer));
+          if (hadTurns && saved.turns.length === 0) saved.conversationId = null;
+          return saved;
+        }
       } catch (_) { /* A missing or unreadable record starts a new conversation. */ }
       return defaults();
     }
@@ -618,7 +597,7 @@
     const node = make('section','architecture-chat');
     const head = make('header','architecture-chat-header');
     const title = make('div','architecture-chat-header-main');
-    title.append(make('h2','architecture-chat-title','AI Chat'));
+    title.append(make('h2','architecture-chat-title','Evo Assistant'));
     const fresh = button('New chat',reset);
     const history = make('select','architecture-chat-history');
     history.setAttribute('aria-label','Conversation history');
@@ -651,7 +630,7 @@
       preNotice.setAttribute('role','status');
       const tierLabel = scope.truthTier === 'PARTIAL_CONTEXTS' ? 'Partial module analysis' : 'Preliminary structure';
       preNotice.append(make('strong','',tierLabel + ' · '),
-        document.createTextNode('Chat is currently grounded in the early structural preview while deep Java semantic resolution, Spring SAT, and Architecture Health v2 finish in the background.'));
+        document.createTextNode('Deep analysis is still finishing in the background.'));
     }
 
     const layout = make('div','architecture-chat-layout is-single-col');
@@ -663,56 +642,18 @@
     const status = make('p','architecture-chat-status muted');
     status.setAttribute('role','status');
     const form = make('form','architecture-chat-form');
-    const settings = make('div','architecture-chat-settings');
-    const mode = make('select');
-    for (const [value,text] of Object.entries({EXPLORE:'Explore', DESIGN:'Design review', REPAIR:'Plan a repair'})) {
-      const option = make('option','',text);
-      option.value = value;
-      mode.append(option);
-    }
-    mode.value = session.mode;
-    mode.addEventListener('change',() => { session.mode = mode.value; save(); });
-    const focus = make('input');
-    focus.maxLength = 256;
-    focus.value = session.focus;
-    focus.placeholder = 'Class, package or symbol ID';
-    focus.addEventListener('input',() => { session.focus = focus.value; save(); });
-    settings.append(label('Task',mode),label('Focus symbol (optional)',focus));
     const input = make('textarea');
     input.maxLength = 2400;
     input.rows = 2;
     input.required = true;
     input.setAttribute('aria-label','Question');
-    input.placeholder = 'Ask a question about this codebase…';
+    input.placeholder = 'Ask anything about this repo, a class, file, or idea…';
     input.value = session.draft;
     input.addEventListener('input',() => { session.draft = input.value; save(); });
-    const providerModelName = scope.provider?.model ? ' · ' + scope.provider.model : '';
-    const modelState = make('span','architecture-chat-model-state',
-      scope.provider ? ((scope.provider.remote ? 'Remote' : 'Local') + providerModelName) : 'Snapshot search');
-    modelState.dataset.probe = scope.provider ? 'idle' : 'offline';
-    modelState.title = scope.provider?.model || 'Connect an AI provider to generate conversational answers.';
-    title.append(modelState);
-    if (scope.provider && typeof scope.probeProvider === 'function') {
-      const probeBtn = button('Check', async () => {
-        probeBtn.disabled = true;
-        probeBtn.textContent = 'Checking…';
-        try {
-          const probe = await scope.probeProvider(scope.signal);
-          const reachable = Boolean(probe?.ok ?? probe?.reachable ?? probe?.healthy);
-          modelState.dataset.probe = reachable ? 'ok' : 'fail';
-          const latency = probe?.latencyMs != null ? ` (${probe.latencyMs} ms)` : '';
-          modelState.textContent = (scope.provider.remote ? 'Remote' : 'Local') +
-            (probe?.model ? ' · ' + probe.model : providerModelName) +
-            (reachable ? ' · Ready' + latency : ' · Unreachable');
-          probeBtn.textContent = reachable ? 'Ready' : 'Retry';
-        } catch (_) {
-          modelState.dataset.probe = 'fail';
-          probeBtn.textContent = 'Retry';
-        } finally {
-          probeBtn.disabled = false;
-        }
-      }, 'text-button architecture-chat-probe-btn');
-      title.append(probeBtn);
+    if (scope.provider) {
+      const modelState = make('span','architecture-chat-model-state','AI');
+      modelState.dataset.probe = 'ok';
+      title.append(modelState);
     }
     const repairAction = scope.finding && scope.openRepair ? button('Open repair workflow', async () => {
       repairAction.disabled = true;
@@ -721,79 +662,33 @@
       finally { repairAction.disabled = false; }
     },'button subtle') : null;
     if (repairAction) pins.append(repairAction);
-    const source = make('input');
-    source.type = 'checkbox';
-    source.name = 'includeSource';
-    source.checked = session.includeSource !== undefined
-      ? Boolean(session.includeSource)
-      : Boolean(scope.provider && (scope.finding || !scope.provider.remote));
-    source.addEventListener('change', () => { session.includeSource = source.checked; save(); });
-    const sourceOption = make('label','architecture-chat-consent');
-    sourceOption.append(source,make('span','', scope.finding ? 'Include finding code' : 'Include source'));
-    if (scope.provider?.remote) modelState.title = 'Questions, chat history and selected evidence are sent to ' + scope.provider.endpoint;
     const controls = make('div','architecture-chat-controls');
-    const agentToggleInput = make('input');
-    agentToggleInput.type = 'checkbox';
-    agentToggleInput.name = 'agentic';
-    agentToggleInput.checked = session.agentic !== false && Boolean(scope.agentEnabled);
-    agentToggleInput.addEventListener('change', () => { session.agentic = agentToggleInput.checked; save(); });
-    const agentToggleLabel = make('label','architecture-chat-agent-toggle');
-    agentToggleLabel.title = 'Allow the AI assistant to inspect RepoMap, symbols, source files, Spring conditions, impact, and insights via read-only graph tools.';
-    agentToggleLabel.append(agentToggleInput, make('span','','Deep graph & code search'));
-    const reviewerAgenticInput = make('input');
-    reviewerAgenticInput.type = 'checkbox';
-    reviewerAgenticInput.name = 'reviewerAgentic';
-    reviewerAgenticInput.checked = Boolean(session.reviewerAgentic && scope.agentEnabled);
-    reviewerAgenticInput.addEventListener('change', () => { session.reviewerAgentic = reviewerAgenticInput.checked; save(); });
-    const reviewerAgenticLabel = make('label','architecture-chat-agent-toggle');
-    reviewerAgenticLabel.title = 'Opt-in: allow the second-pass architecture reviewer to run independent graph and source tools before critiquing the answer.';
-    reviewerAgenticLabel.append(reviewerAgenticInput, make('span','','Reviewer code tools'));
     const stop = button('Stop',() => pending?.abort(),'button subtle');
     stop.hidden = true;
-    const submit = make('button','button primary',scope.provider ? 'Send' : 'Search snapshot');
+    const submit = make('button','button primary','Send');
     submit.type = 'submit';
-    const optionsDrawer = make('div','architecture-chat-options-drawer');
-    optionsDrawer.hidden = true;
-    optionsDrawer.append(settings);
-    if (scope.agentEnabled && scope.provider) {
-      const toolRow = make('div','architecture-chat-agent-row');
-      toolRow.append(agentToggleLabel, reviewerAgenticLabel);
-      optionsDrawer.append(toolRow);
-    }
-    const optionsBtn = button('Options', () => {
-      optionsDrawer.hidden = !optionsDrawer.hidden;
-      optionsBtn.setAttribute('aria-expanded', String(!optionsDrawer.hidden));
-    }, 'button subtle architecture-chat-options-btn');
-    optionsBtn.setAttribute('aria-expanded', 'false');
     const leftControls = make('div','architecture-chat-controls-left');
-    leftControls.append(optionsBtn);
-    if (scope.provider) leftControls.append(sourceOption);
     const rightControls = make('div','architecture-chat-controls-right');
     rightControls.append(stop, submit);
     controls.append(leftControls, rightControls);
     const inputField = make('div','architecture-chat-field');
     inputField.append(input);
-    form.append(inputField,optionsDrawer,controls);
-    const evidence = make('aside','architecture-chat-evidence');
-    evidence.setAttribute('aria-label','Captured architecture evidence');
-    evidence.hidden = true;
+    form.append(inputField,controls);
     conversation.append(log,status,form);
-    layout.append(conversation,evidence);
+    layout.append(conversation);
     node.append(head,pins,threadsDetails);
     if (preNotice) node.append(preNotice);
     node.append(layout);
     let pending = null;
-    const reviewSlots = new WeakMap();
-    const activeReviewControllers = new Set();
     let unsubChatSeed = null;
     if (window.EvoBus) {
       unsubChatSeed = window.EvoBus.on('evo:chat-seed', payload => {
         if (scope.signal?.aborted || !payload) return;
         if (payload.mode && ['EXPLORE', 'DESIGN', 'REPAIR'].includes(payload.mode)) {
-          mode.value = session.mode = payload.mode;
+          session.mode = payload.mode;
         }
         if (typeof payload.focusNodeId === 'string' && payload.focusNodeId.trim()) {
-          focus.value = session.focus = payload.focusNodeId.trim().slice(0, 256);
+          session.focus = payload.focusNodeId.trim().slice(0, 256);
         }
         if (typeof payload.prompt === 'string' && payload.prompt.trim()) {
           input.value = session.draft = payload.prompt.trim().slice(0, 2400);
@@ -805,8 +700,6 @@
     }
     scope.signal?.addEventListener('abort', () => {
       unsubChatSeed?.();
-      for (const c of activeReviewControllers) c.abort();
-      activeReviewControllers.clear();
     }, { once: true });
 
     function renderThreadsStrip() {
@@ -858,6 +751,11 @@
         const res = await apiFn('/conversations/' + encodeURIComponent(conversationId), undefined, scope.signal, 'GET', 15000);
         if (scope.signal?.aborted) return;
         const conv = res?.conversation || {};
+        if (conv.graphDigest !== scope.graph || conv.contextId !== scope.context
+            || (conv.findingId || null) !== (scope.finding?.identity || null)) {
+          status.textContent = 'This conversation belongs to a different snapshot, context, or finding.';
+          return;
+        }
         active = 'srv:' + conversationId;
         session = {
           ...defaults(),
@@ -877,17 +775,17 @@
       }
     }
 
-    async function ensureServerConversation(firstQuestion) {
+    async function ensureServerConversation(firstQuestion, abortSignal = scope.signal) {
       if (!serverThreadsAvailable || !apiFn || !scope.graph) return null;
       if (session.conversationId) return session.conversationId;
       try {
         const res = await apiFn('/graphs/' + scope.graph + '/conversations', {
           contextId: scope.context,
           snapshotDigest: scope.snapshot || scope.graph,
-          mode: mode.value,
+          mode: session.mode || 'EXPLORE',
           title: String(firstQuestion || 'Architecture conversation').slice(0, 80),
           ...(scope.finding?.identity ? { findingId: scope.finding.identity } : {})
-        }, scope.signal, 'POST', 10000);
+        }, abortSignal, 'POST', 10000);
         const createdId = res?.conversation?.conversationId || res?.conversationId || null;
         if (createdId) {
           session.conversationId = createdId;
@@ -895,6 +793,7 @@
           return createdId;
         }
       } catch (err) {
+        if (abortSignal?.aborted) throw err;
         if (err?.status === 404 || err?.status === 405 || err?.status === 501 || err?.status === 503) {
           serverThreadsAvailable = false;
           threadsDetails.hidden = true;
@@ -904,14 +803,7 @@
     }
 
     function syncSessionControls() {
-      mode.value = session.mode;
-      focus.value = session.focus;
       input.value = session.draft;
-      source.checked = session.includeSource !== undefined
-        ? Boolean(session.includeSource)
-        : Boolean(scope.provider && (scope.finding || !scope.provider.remote));
-      agentToggleInput.checked = session.agentic !== false && Boolean(scope.agentEnabled);
-      reviewerAgenticInput.checked = Boolean(session.reviewerAgentic && scope.agentEnabled);
     }
 
     function save() {
@@ -976,7 +868,7 @@
     });
 
     function startQuestion(task, customText = null) {
-      mode.value = session.mode = task;
+      session.mode = task;
       input.value = session.draft = customText || prompts[task];
       save();
       input.focus();
@@ -1081,139 +973,19 @@
       }
     }
 
-    function renderEvidence(turn, selected) {
-      const result = turn?.result || {};
-      const evidenceRows = Array.isArray(result.evidence) ? result.evidence : [];
-      const resolvedRows = Array.isArray(result.resolvedCitations) ? result.resolvedCitations : [];
-      const hasRecords = Boolean(turn && (evidenceRows.length || resolvedRows.length));
-      if (!hasRecords) {
-        evidence.hidden = true;
-        layout.classList.add('is-single-col');
-        evidence.replaceChildren();
-        return;
-      }
-      evidence.hidden = false;
-      layout.classList.remove('is-single-col');
-      const heading = make('header','architecture-chat-evidence-header');
-      heading.append(make('h3','','Evidence'));
-      const digest = make('code','architecture-chat-digest',window.EvoModel.shortDigest(result.evidenceIdentity));
-      digest.title = result.evidenceIdentity || '';
-      if (evidenceRows.length) heading.append(digest);
-      const closeEv = button('×', () => {
-        evidence.hidden = true;
-        layout.classList.add('is-single-col');
-      }, 'architecture-chat-evidence-close');
-      closeEv.setAttribute('aria-label', 'Close evidence panel');
-      heading.append(closeEv);
-      evidence.replaceChildren(heading);
-      for (const row of evidenceRows) {
-        const citeInfo = resolveCitationInfo(result, row.id);
-        const details = make('details','architecture-chat-record');
-        details.open = row.id === selected || (!selected && row === evidenceRows[0]);
-        const recordTitle = make('summary');
-        recordTitle.append(make('span','architecture-chat-ref',row.id),make('span','',row.label));
-        if (citeInfo.trustTier && window.EvoTrust) {
-          recordTitle.append(window.EvoTrust.renderBadge(citeInfo.trustTier, { compact: true }));
-        }
-        details.append(recordTitle);
-        if (citeInfo.nodeIds.length || citeInfo.path) {
-          const citeActions = make('div', 'architecture-chat-cite-actions');
-          if (citeInfo.nodeIds.length && window.EvoBus) {
-            citeActions.append(button('Focus on Dependency Map', () => focusCanvasForCitation(citeInfo), 'architecture-chat-cite-pill-btn'));
-          }
-          if (citeInfo.path) {
-            const loc = citeInfo.path + (citeInfo.startLine ? ':' + citeInfo.startLine : '');
-            citeActions.append(button('Open source (' + loc + ')', () => openSourceForCitation(citeInfo, row.data), 'architecture-chat-cite-pill-btn'));
-          }
-          details.append(citeActions);
-        }
-        renderRecord(details,row);
-        evidence.append(details);
-        if (row.id === selected) {
-          details.firstElementChild.focus({preventScroll:true});
-          details.scrollIntoView({block:'nearest'});
-        }
-      }
-      if (!evidenceRows.length && resolvedRows.length) {
-        for (const rc of resolvedRows) {
-          const citeInfo = resolveCitationInfo(result, rc.id);
-          const details = make('details', 'architecture-chat-record');
-          details.open = rc.id === selected;
-          const summaryEl = make('summary');
-          summaryEl.append(make('span', 'architecture-chat-ref', rc.id), make('span', '', citeInfo.label));
-          if (citeInfo.trustTier && window.EvoTrust) {
-            summaryEl.append(window.EvoTrust.renderBadge(citeInfo.trustTier, { compact: true }));
-          }
-          details.append(summaryEl);
-          const citeActions = make('div', 'architecture-chat-cite-actions');
-          if (citeInfo.nodeIds.length && window.EvoBus) {
-            citeActions.append(button('Focus on Dependency Map', () => focusCanvasForCitation(citeInfo), 'architecture-chat-cite-pill-btn'));
-          }
-          if (citeInfo.path) {
-            citeActions.append(button('Open captured source', () => openSourceForCitation(citeInfo, null), 'architecture-chat-cite-pill-btn'));
-          }
-          if (citeActions.childElementCount) details.append(citeActions);
-          evidence.append(details);
-        }
-      }
-    }
-
-    function buildReviewDetails(reviewResult) {
-      const review = make('details','architecture-chat-review');
-      const reviewOnCite = id => handleCitationClick(null, id, reviewResult);
-      review.append(make('summary','','Independent review' +
-        (reviewResult.agentTrace?.length ? ' (' + reviewResult.agentTrace.length + ' checks)' : '')),
-        renderMarkdown(reviewResult.answer || 'The reviewer returned no answer.', reviewOnCite));
-      if (Array.isArray(reviewResult.agentTrace) && reviewResult.agentTrace.length) {
-        const rTrace = make('details','architecture-chat-trace');
-        rTrace.append(make('summary','','Reviewer tool steps (' + reviewResult.agentTrace.length + ')'));
-        const rList = make('ol','architecture-chat-trace-list');
-        for (const step of reviewResult.agentTrace) {
-          const item = make('li','architecture-chat-trace-item');
-          const toolPill = make('span','architecture-chat-trace-tool ' + toolTone(step.tool), formatToolName(step.tool));
-          toolPill.title = step.tool || '';
-          item.append(toolPill, make('span','',step.summary || ''));
-          if (typeof step.durationMs === 'number') item.append(make('span','architecture-chat-trace-ms',step.durationMs + ' ms'));
-          rList.append(item);
-        }
-        rTrace.append(rList);
-        review.append(rTrace);
-      }
-      const links = make('div','architecture-chat-links');
-      for (const id of reviewResult.citations || []) {
-        const row = (reviewResult.evidence || []).find(item => item.id === id);
-        if (row) links.append(button(id + ' · ' + row.label,() => renderEvidence({result:reviewResult},id),'button subtle'));
-      }
-      if (links.childElementCount) review.append(links);
-      if (reviewResult.model) {
-        const reviewUsage = renderUsageBadge(reviewResult);
-        if (reviewUsage) {
-          const rFooter = make('div', 'architecture-chat-turn-footer');
-          rFooter.append(reviewUsage);
-          review.append(rFooter);
-        }
-      }
-      if (reviewResult.limitations?.length) {
-        const reviewLimits = make('ul','architecture-chat-limitations');
-        reviewResult.limitations.forEach(value => reviewLimits.append(make('li','',value)));
-        review.append(reviewLimits);
-      }
-      return review;
+    function renderEvidence() {
+      layout.classList.add('is-single-col');
     }
 
     function appendTurn(turn) {
       const question = make('article','architecture-chat-message architecture-chat-user');
       question.append(make('h3','','You'),make('p','architecture-chat-copy',turn.question));
       const result = turn.result || {};
-      const evidenceRows = Array.isArray(result.evidence) ? result.evidence : [];
       const citations = Array.isArray(result.citations) ? result.citations : [];
-      const limitations = Array.isArray(result.limitations) ? result.limitations : [];
       const reply = make('article','architecture-chat-message architecture-chat-assistant');
-      const labels = {ADVICE:'Architecture advice', NEEDS_EVIDENCE:'More evidence needed',
-        UNVERIFIED_ADVICE:'Unverified model suggestion',EVIDENCE_ONLY:'Captured evidence',OUT_OF_SCOPE:'Outside architecture scope'};
       if (result.status === 'OUT_OF_SCOPE') reply.classList.add('architecture-chat-redirect');
       const msgHead = make('div','architecture-chat-message-head');
-      msgHead.append(make('h3','',labels[result.status] || 'Architecture response'));
+      msgHead.append(make('h3','','Evo'));
       if (result.answer) {
         const copyReply = button('Copy', async () => {
           try {
@@ -1229,72 +1001,25 @@
       }
       const onCite = id => handleCitationClick(turn, id);
       reply.append(msgHead,
-        renderMarkdown(result.answer || 'The evidence panel shows the records retrieved from this snapshot.', onCite));
-      if (Array.isArray(result.agentTrace) && result.agentTrace.length) {
-        const traceDetails = make('details','architecture-chat-trace');
-        traceDetails.append(make('summary','','Investigation steps (' + result.agentTrace.length + ')'));
-        const list = make('ol','architecture-chat-trace-list');
-        for (const step of result.agentTrace) {
-          const item = make('li','architecture-chat-trace-item');
-          const toolPill = make('span','architecture-chat-trace-tool ' + toolTone(step.tool), formatToolName(step.tool));
-          toolPill.title = step.tool + (step.arguments ? ' ' + JSON.stringify(step.arguments) : '');
-          item.append(toolPill);
-          item.append(make('span','',step.summary || ''));
-          if (Array.isArray(step.evidenceIds) && step.evidenceIds.length) {
-            for (const eid of step.evidenceIds) {
-              const eBtn = button('[' + eid + ']', () => onCite(eid), 'architecture-chat-inline-cite');
-              eBtn.title = 'Open evidence ' + eid;
-              item.append(eBtn);
-            }
-          }
-          if (typeof step.durationMs === 'number') {
-            item.append(make('span','architecture-chat-trace-ms',step.durationMs + ' ms'));
-          }
-          list.append(item);
-        }
-        traceDetails.append(list);
-        reply.append(traceDetails);
-      }
+        renderMarkdown(result.answer || 'No matching details were found in this repository.', onCite));
       const references = make('div','architecture-chat-links');
-      const citedIds = [...new Set([
-        ...citations,
-        ...((Array.isArray(result.resolvedCitations) ? result.resolvedCitations : []).map(c => c?.id).filter(Boolean))
-      ])];
+      const seenPaths = new Set();
+      const citedIds = [...new Set(citations)];
       for (const id of citedIds) {
         const citeInfo = resolveCitationInfo(result, id);
-        if (!citeInfo.row && !citeInfo.resolved) continue;
-        references.append(button(id + ' · ' + citeInfo.label, () => renderEvidence(turn, id), 'button subtle'));
-        if (citeInfo.nodeIds.length && window.EvoBus) {
-          references.append(button('Map ' + id, () => focusCanvasForCitation(citeInfo), 'architecture-chat-cite-pill-btn'));
-        }
-        if (citeInfo.path) {
-          references.append(button('Source ' + id, () => openSourceForCitation(citeInfo, citeInfo.row?.data), 'architecture-chat-cite-pill-btn'));
-        }
+        if (!citeInfo.path || seenPaths.has(citeInfo.path) || seenPaths.size >= 6) continue;
+        seenPaths.add(citeInfo.path);
+        const baseName = citeInfo.path.split(/[\\/]/).pop() || citeInfo.path;
+        const locLabel = baseName + (citeInfo.startLine ? ':' + citeInfo.startLine : '');
+        const fileBtn = button(locLabel, () => openSourceForCitation(citeInfo, citeInfo.row?.data), 'architecture-chat-cite-pill-btn');
+        fileBtn.title = citeInfo.path + (citeInfo.startLine ? ':' + citeInfo.startLine : '');
+        references.append(fileBtn);
       }
-      if (scope.openRepair && result.status !== 'OUT_OF_SCOPE' && !(result.status === 'EVIDENCE_ONLY' && result.answer))
-        references.append(button('Open repair workflow',() => scope.openRepair()));
+      if (!scope.preliminary && result.status !== 'OUT_OF_SCOPE' && (scope.finding || citedIds.length > 0)) {
+        if (scope.openRepair) references.append(button('Open repair workflow', () => scope.openRepair()));
+        else if (scope.openRepairDraft) references.append(button('Draft a code change', () => scope.openRepairDraft(turn.question)));
+      }
       if (references.childElementCount) reply.append(references);
-      const reviewSlot = make('div','architecture-chat-review-slot');
-      if (turn.review) {
-        reviewSlot.append(buildReviewDetails(turn.review));
-      } else if (turn.reviewError) {
-        reviewSlot.append(make('p','architecture-chat-limitations',turn.reviewError));
-      } else if (turn._reviewPending) {
-        reviewSlot.append(make('span','architecture-chat-review-pending','Reviewing…'));
-      }
-      reply.append(reviewSlot);
-      reviewSlots.set(turn, reviewSlot);
-      if (limitations.length) {
-        const list = make('ul','architecture-chat-limitations');
-        limitations.forEach(text => list.append(make('li','',text)));
-        reply.append(list);
-      }
-      const usageBadge = renderUsageBadge(result);
-      if (usageBadge) {
-        const footer = make('div', 'architecture-chat-turn-footer');
-        footer.append(usageBadge);
-        reply.append(footer);
-      }
       log.append(question,reply);
     }
 
@@ -1305,17 +1030,18 @@
       deleteBtn.hidden = !hasTurns;
       if (!hasTurns) {
         const empty = make('article','architecture-chat-welcome');
-        empty.append(make('p','muted',scope.finding ? 'Ask about this finding or how to fix it safely.' :
-          'Ask about modules, dependencies, risks, or refactoring.'));
+        empty.append(make('h3','',scope.finding ? 'Finding assistant' : 'Ask anything about this codebase'),
+          make('p','muted',scope.finding ? 'Ask about root cause, blast radius, or how to fix this safely.' :
+            'Ask naturally about features, modules, files, classes, dependencies, or risks — in English or Vietnamese.'));
         const quickPrompts = scope.finding
           ? [
               ['Explain root cause & impact', 'REPAIR', 'Trace the root cause of this finding in captured source and estimate the blast radius of removing the offending dependency.'],
               ['Minimal safe fix', 'REPAIR', 'Outline the minimal code patch to resolve this finding without breaking callers, and list the tests to run in sandbox verification.']
             ]
           : [
-              ['Understand the structure', 'EXPLORE', prompts.EXPLORE],
-              ['Top risks & cycles', 'EXPLORE', 'What are the highest-risk architectural hotspots, dependency cycles, and SDP violations in this snapshot?'],
-              ['Key entrypoints', 'EXPLORE', 'Summarize the main modules and highest-centrality entrypoints in this repository with source citations.']
+              ['What does this repo do?', 'EXPLORE', prompts.EXPLORE],
+              ['Main modules & entrypoints', 'EXPLORE', 'Summarize the main modules, controllers, and key entrypoints in this repository.'],
+              ['Risks & hotspots', 'EXPLORE', 'Are there any high-risk hotspots, dependency cycles, or notable architecture issues?']
             ];
         const quickChips = make('div','architecture-chat-quick-chips');
         for (const [chipTitle, chipTask, chipPrompt] of quickPrompts) {
@@ -1385,8 +1111,6 @@
 
     function reset() {
       save();
-      for (const c of activeReviewControllers) c.abort();
-      activeReviewControllers.clear();
       active = newId();
       session = defaults();
       session.updated = Date.now();
@@ -1414,29 +1138,16 @@
         historyBytes += pairBytes;
       }
       messages.push({role:'user',content:question});
-      const useAgent = Boolean(!evidenceOnly && scope.agentEnabled && agentToggleInput.checked);
-      const useReviewerAgent = Boolean(!evidenceOnly && scope.agentEnabled && reviewerAgenticInput.checked);
-      const conversationId = await ensureServerConversation(question);
-      const query = {context:scope.context,mode:mode.value,messages,
-        ...(conversationId ? {conversationId} : {}),
-        ...(scope.job ? {job:scope.job} : {}),
-        ...(focus.value.trim() ? {focus:focus.value.trim()} : {}),
-        ...(scope.finding ? {finding:scope.finding} : {}),
-        ...(useAgent ? {agentic:true} : {}),
-        ...(!evidenceOnly && source.checked ? {includeSource:true} : {}),
-        ...(evidenceOnly ? {evidenceOnly:true} : scope.provider?.remote ? {allowRemote:true} : {})};
+      const useAgent = Boolean(!evidenceOnly && scope.agentEnabled);
       pending = new AbortController();
       const request = pending;
       const signal = AbortSignal.any([scope.signal,request.signal]);
-      submit.disabled = fresh.disabled = mode.disabled = focus.disabled = true;
+      submit.disabled = fresh.disabled = true;
       history.disabled = true;
-      source.disabled = true;
-      agentToggleInput.disabled = true;
-      reviewerAgenticInput.disabled = true;
       input.readOnly = true;
       stop.hidden = false;
-      status.textContent = evidenceOnly ? 'Reading snapshot evidence…' : 'Reading snapshot evidence and waiting for the model…';
-      let liveBox = null, liveTimeline = null, liveBody = null, liveStage = null, liveStageLabel = null;
+      status.textContent = evidenceOnly ? 'Searching codebase…' : 'Thinking…';
+      let liveBox = null, liveBody = null, liveStage = null, liveStageLabel = null;
       let streamedText = '', rafScheduled = false;
       const ensureLiveBox = () => {
         if (liveBox) return;
@@ -1452,49 +1163,40 @@
         const starSvg = svgEl('svg', { viewBox: '0 0 24 24' });
         starSvg.append(svgEl('path', { d: 'M12 1.6c.8 5.3 5.1 9.6 10.4 10.4-5.3.8-9.6 5.1-10.4 10.4C11.2 17.1 6.9 12.8 1.6 12 6.9 11.2 11.2 6.9 12 1.6Z' }));
         star.append(starSvg);
-        liveStageLabel = make('span','u453-a','Investigating snapshot…');
+        liveStageLabel = make('span','u453-a','Thinking…');
         liveStage.append(star, liveStageLabel);
-        liveTimeline = make('div','architecture-chat-stream-timeline');
-        liveTimeline.hidden = true;
         liveBody = make('div','architecture-chat-markdown');
-        liveBox.append(liveStage,liveTimeline,liveBody);
+        liveBox.append(liveStage,liveBody);
         log.append(qEl,liveBox);
         log.scrollTop = log.scrollHeight;
       };
-      try {
-        let result;
+      const buildQuery = conversationId => ({
+        context:scope.context,mode:session.mode || 'EXPLORE',messages,
+        ...(conversationId ? {conversationId} : {}),
+        ...(scope.job ? {job:scope.job} : {}),
+        ...(session.focus?.trim() ? {focus:session.focus.trim()} : {}),
+        ...(scope.finding ? {finding:scope.finding} : {}),
+        ...(useAgent ? {agentic:true} : {}),
+        ...(!evidenceOnly ? {includeSource:true} : {}),
+        ...(evidenceOnly ? {evidenceOnly:true} : scope.provider?.remote ? {allowRemote:true} : {})
+      });
+      const dispatchChat = async activeQuery => {
         if (!evidenceOnly && typeof streamFn === 'function') {
           try {
-            result = await streamFn(query, signal, {
+            return await streamFn(activeQuery, signal, {
               onStage(msg) {
                 ensureLiveBox();
-                if (liveStageLabel) liveStageLabel.textContent = msg || 'Working…';
-                else liveStage.textContent = msg || 'Working…';
-                status.textContent = msg || 'Working…';
+                if (liveStageLabel) liveStageLabel.textContent = msg || 'Thinking…';
+                else liveStage.textContent = msg || 'Thinking…';
+                status.textContent = msg || 'Thinking…';
               },
-              onToolStart(info) {
+              onToolStart() {
                 ensureLiveBox();
-                liveTimeline.hidden = false;
-                const row = make('div','architecture-chat-trace-item');
-                row.dataset.step = String(info.step ?? '');
-                const pill = make('span','architecture-chat-trace-tool is-running ' + toolTone(info.tool), formatToolName(info.tool));
-                pill.title = info.tool || '';
-                row.append(pill, make('span','muted','Running…'));
-                liveTimeline.append(row);
-                log.scrollTop = log.scrollHeight;
+                if (liveStageLabel) liveStageLabel.textContent = 'Checking codebase…';
               },
-              onToolComplete(step) {
+              onToolComplete() {
                 ensureLiveBox();
-                liveTimeline.hidden = false;
-                const stepKey = String(step.step ?? '');
-                const row = Array.from(liveTimeline.children).find(r => r.dataset.step === stepKey) || make('div','architecture-chat-trace-item');
-                if (!row.parentNode) liveTimeline.append(row);
-                const pill = make('span','architecture-chat-trace-tool ' + toolTone(step.tool), formatToolName(step.tool));
-                pill.title = step.tool || '';
-                row.replaceChildren(
-                  pill,
-                  make('span','',step.summary || ''),
-                  make('span','architecture-chat-trace-ms',(step.durationMs || 0) + ' ms'));
+                if (liveStageLabel) liveStageLabel.textContent = 'Writing reply…';
               },
               onDelta(chunk) {
                 if (!chunk) return;
@@ -1514,10 +1216,27 @@
             });
           } catch (streamErr) {
             if (signal.aborted || liveBox) throw streamErr;
-            result = await scope.send(query,signal);
+            return await scope.send(activeQuery,signal);
           }
-        } else {
-          result = await scope.send(query,signal);
+        }
+        return await scope.send(activeQuery,signal);
+      };
+      try {
+        let conversationId = await ensureServerConversation(question, signal);
+        let query = buildQuery(conversationId);
+        let result;
+        try {
+          result = await dispatchChat(query);
+        } catch (sendErr) {
+          if (!signal.aborted && sendErr?.code === 'CONVERSATION_NOT_FOUND' && conversationId) {
+            session.conversationId = null;
+            save();
+            conversationId = await ensureServerConversation(question, signal);
+            query = buildQuery(conversationId);
+            result = await dispatchChat(query);
+          } else {
+            throw sendErr;
+          }
         }
         if (signal.aborted) return;
         const pin = result?.pin;
@@ -1527,8 +1246,7 @@
         if (result.conversationId && typeof result.conversationId === 'string') {
           session.conversationId = result.conversationId;
         }
-        const shouldReview = Boolean(!evidenceOnly && result.status !== 'EVIDENCE_ONLY' && result.status !== 'OUT_OF_SCOPE');
-        const turn = {question,result,_reviewPending:shouldReview};
+        const turn = {question,result};
         session.turns.push(turn);
         if (!session.title && typeof result.conversationTitle === 'string' && result.conversationTitle.trim())
           session.title = result.conversationTitle.trim().slice(0,100);
@@ -1538,63 +1256,27 @@
         renderConversation();
         void refreshServerThreads();
 
-        // Fire automatic second-pass reviewer non-blocking so the user can immediately type the next message!
-        if (shouldReview) {
-          const reviewQuery = {...query,reviewer:true};
-          delete reviewQuery.conversationId;
-          if (useReviewerAgent) reviewQuery.agentic = true;
-          else delete reviewQuery.agentic;
-          const reviewController = new AbortController();
-          activeReviewControllers.add(reviewController);
-          const reviewSignal = AbortSignal.any([scope.signal, reviewController.signal]);
-          const sessionAtDispatch = session;
-          const reviewPromise = scope.send(reviewQuery, reviewSignal).then(value => ({value}), error => ({error}));
-          reviewPromise.then(review => {
-            activeReviewControllers.delete(reviewController);
-            turn._reviewPending = false;
-            if (reviewSignal.aborted) return;
-            const candidate = review.value;
-            if (candidate && candidate.pin?.graph === scope.graph && candidate.pin?.context === scope.context && candidate.pin?.snapshot === scope.snapshot
-                && ['identity','bundle','report'].every(field => candidate.pin?.finding?.[field] === scope.finding?.[field])) {
-              turn.review = candidate;
-            } else {
-              turn.reviewError = candidate ? 'Reviewer response did not match this snapshot and was withheld.'
-                : 'The reviewer could not respond. The primary answer is shown.';
-            }
-            const slot = reviewSlots.get(turn);
-            if (slot && slot.isConnected) {
-              if (turn.review) slot.replaceChildren(buildReviewDetails(turn.review));
-              else if (turn.reviewError) slot.replaceChildren(make('p','architecture-chat-limitations',turn.reviewError));
-            }
-            if (session === sessionAtDispatch) save();
-          });
-        }
-
         // Unlock controls immediately BEFORE setting status so input.readOnly is false the instant 'Reply received.' appears
         pending = null;
         if (!scope.signal.aborted) {
-          submit.disabled = fresh.disabled = mode.disabled = focus.disabled = input.readOnly = false;
-          source.disabled = false;
-          agentToggleInput.disabled = false;
-          reviewerAgenticInput.disabled = false;
+          submit.disabled = fresh.disabled = input.readOnly = false;
           history.disabled = false;
           stop.hidden = true;
         }
-        if (stored) status.textContent = result.status === 'OUT_OF_SCOPE' ? 'Try a software architecture question.'
-          : evidenceOnly ? 'Captured evidence loaded.' : 'Reply received.';
+        if (stored) status.textContent = result.status === 'OUT_OF_SCOPE' ? 'Try a software or codebase question.' : 'Reply received.';
       } catch (error) {
+        const stoppedByUser = request.signal.aborted;
         request.abort();
         if (!scope.signal.aborted) {
           if (liveBox) renderConversation();
-          status.textContent = request.signal.aborted ? 'Stopped waiting. The question is ready to retry.' : error.message;
+          status.textContent = stoppedByUser
+            ? 'Stopped waiting. The question is ready to retry.'
+            : (error?.message || 'Could not complete the chat request. Please retry.');
         }
       } finally {
         pending = null;
         if (!scope.signal.aborted) {
-          submit.disabled = fresh.disabled = mode.disabled = focus.disabled = input.readOnly = false;
-          source.disabled = false;
-          agentToggleInput.disabled = false;
-          reviewerAgenticInput.disabled = false;
+          submit.disabled = fresh.disabled = input.readOnly = false;
           history.disabled = false;
           const restore = document.activeElement === stop;
           stop.hidden = true;
@@ -1620,7 +1302,7 @@
   };
 
   function createView(env, host) {
-    const { M, state, $, api, inspect, inspectFinding, inspectDiagnosis, inspectCapturedRepair, loadTab, openCapturedSourceModal } = host;
+    const { M, state, $, api, inspect, inspectFinding, inspectDiagnosis, inspectCapturedRepair, loadTab, openCapturedSourceModal, openChatRepairDraft } = host;
     const selected = state.chatFinding;
     const finding = selected?.graph === env.graph && selected.context === env.context ? selected : null;
     const findingRef = finding && { report: finding.report, identity: finding.item.identity, bundle: finding.item.bundleIdentity };
@@ -1645,6 +1327,8 @@
       streamEnabled: Boolean(state.capabilities?.architectureChatStreamEnabled),
       clearFinding: () => { state.chatFinding = null; return loadTab('architecture-chat'); },
       openFinding: finding && (() => inspectFinding(finding.item, finding.report, env)),
+      openRepairDraft: state.capabilities?.adHocRepairEnabled && typeof openChatRepairDraft === 'function'
+        ? question => openChatRepairDraft(env, question) : undefined,
       openRepair: finding && (async () => {
         const args = { identity: finding.item.identity, bundle: finding.item.bundleIdentity, context: env.context };
         const diagnosis = await api('/graphs/' + env.graph + '/reports/' + finding.report + '/diagnosis', { arguments: args }, env.signal);

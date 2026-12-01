@@ -371,7 +371,18 @@ public final class SourceToSpringPlan {
                         "org.springframework.boot.autoconfigure.condition.ConditionalOnWebApplication",
                         "org.springframework.boot.autoconfigure.condition.ConditionalOnNotWebApplication",
                         "org.springframework.boot.autoconfigure.condition.ConditionalOnResource",
-                        "org.springframework.boot.autoconfigure.condition.ConditionalOnJava");
+                        "org.springframework.boot.autoconfigure.condition.ConditionalOnJava",
+                        "org.springframework.web.bind.annotation.RequestMapping",
+                        "org.springframework.web.bind.annotation.CrossOrigin",
+                        "org.springframework.validation.annotation.Validated",
+                        "org.jspecify.annotations.NullMarked",
+                        "org.jspecify.annotations.NullUnmarked",
+                        "org.jspecify.annotations.Nullable",
+                        "org.jspecify.annotations.NonNull",
+                        "org.springframework.lang.Nullable",
+                        "org.springframework.lang.NonNull",
+                        "jakarta.annotation.Nullable",
+                        "jakarta.annotation.Nonnull");
         private static final Set<String> SITE_METADATA = Set.of(
                         "org.springframework.beans.factory.annotation.Autowired",
                         "org.springframework.beans.factory.annotation.Qualifier", "jakarta.inject.Inject",

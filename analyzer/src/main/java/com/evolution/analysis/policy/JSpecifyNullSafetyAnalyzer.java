@@ -70,9 +70,9 @@ public final class JSpecifyNullSafetyAnalyzer {
     private static final Pattern CLASS_DECL = Pattern.compile(
             "(?:^|[;{}]|\\R)\\s*((?:(?:@[A-Za-z0-9_.$]+(?:\\([^)]*\\))?|public|protected|private|abstract|final|static)\\s+)*)class\\s+([A-Za-z_][A-Za-z0-9_]*)\\b");
     private static final Pattern BEAN_METHOD_DECL = Pattern.compile(
-            "(?:^|[;{}])\\s*((?:(?:@[A-Za-z0-9_.$]+(?:\\([^)]*\\))?|public|protected|private|static|final|synchronized|default)\\s+)*)(?:([A-Za-z_@][A-Za-z0-9_.<>@?$\\[\\],\\s]*?)\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*\\(([^)]*)\\)\\s*(?:throws\\s+[^{;]+)?\\{");
+            "(?:^|(?<=[;{}]))\\s*((?:(?:@[A-Za-z0-9_.$]+(?:\\([^)]*\\))?|public|protected|private|static|final|synchronized|default)\\s+)*)(?:([A-Za-z_@][A-Za-z0-9_.<>@?$\\[\\],\\s]*?)\\s+)?([A-Za-z_][A-Za-z0-9_]*)\\s*\\(([^)]*)\\)\\s*(?:throws\\s+[^{;]+)?\\{");
     private static final Pattern FIELD_INJECTION = Pattern.compile(
-            "(?:^|[;{}])\\s*((?:(?:@[A-Za-z0-9_.$]+(?:\\([^)]*\\))?|private|protected|public|final|static|transient|volatile)\\s+)+)([A-Za-z_@][A-Za-z0-9_.<>@?$\\[\\],\\s]*?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*;");
+            "(?:^|(?<=[;{}]))\\s*((?:(?:@[A-Za-z0-9_.$]+(?:\\([^)]*\\))?|private|protected|public|final|static|transient|volatile)\\s+)+)([A-Za-z_@][A-Za-z0-9_.<>@?$\\[\\],\\s]*?)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*;");
     private static final Pattern ANN_TOKEN = Pattern.compile("@([A-Za-z0-9_.$]+)(?:\\(([^)]*)\\))?");
 
     public enum Nullness {

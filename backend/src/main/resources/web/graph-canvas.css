@@ -280,6 +280,32 @@
   margin: 4px 0 8px;
 }
 
+.graph-popout-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: var(--accent-line, rgba(140, 226, 185, 0.45));
+  background: var(--accent-s, rgba(140, 226, 185, 0.14));
+  color: var(--accent, #8ce2b9);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.graph-popout-button:hover {
+  border-color: var(--accent, #8ce2b9);
+  background: color-mix(in srgb, var(--accent, #8ce2b9) 22%, transparent);
+}
+
+:root[data-theme="light"] .graph-popout-button {
+  color: var(--raw-emerald-800, #0f563e);
+  border-color: rgba(20, 108, 78, 0.45);
+  background: rgba(20, 108, 78, 0.11);
+}
+
+.graph-popout-button svg {
+  flex-shrink: 0;
+}
+
 @media (max-width: 640px) {
   .evo-graph-multiscale-bar {
     gap: 6px;

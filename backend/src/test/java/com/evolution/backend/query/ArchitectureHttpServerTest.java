@@ -4,6 +4,7 @@ import com.evolution.analysis.contract.serialization.CanonicalJson;
 import com.evolution.analysis.contract.common.ContentDigest;
 import com.evolution.analysis.graph.GraphManifest;
 import com.evolution.analysis.graph.GraphStore;
+import com.evolution.analysis.graph.InMemoryGraphStore;
 import com.evolution.analysis.graph.KnowledgeGraph;
 import com.evolution.analysis.graph.GraphJson;
 import java.net.*;
@@ -253,5 +254,80 @@ class ArchitectureHttpServerTest {
         assertEquals(9443, explicitFlags.port());
         assertEquals("urn:evo:demo:app", explicitFlags.coordinate());
         assertEquals(21, explicitFlags.release());
+    }
+
+    @Test void cloudflareTunnelForwardedProtoHostPreservesSameOriginAndBlocksForeignOrigin() throws Exception {
+        var f = new QueryFixture().node("a").node("b").edge("a", "b");
+        var api = new ArchitectureQueryApi(f.store(), new PublishedReports(), ApiLimits.defaults());
+        try (var server = new ArchitectureHttpServer(api, "127.0.0.1", 0, 15_000L, true)) {
+            server.start();
+            int port = server.uri().getPort();
+
+            String sameOriginResp = rawHttpGet(port, "/api/v1/health",
+                    "Host: demo-evo.trycloudflare.com\r\n"
+                            + "X-Forwarded-Proto: https\r\n"
+                            + "Origin: https://demo-evo.trycloudflare.com\r\n");
+            assertTrue(sameOriginResp.startsWith("HTTP/1.1 200 "), sameOriginResp);
+
+            String foreignOriginResp = rawHttpGet(port, "/api/v1/health",
+                    "Host: demo-evo.trycloudflare.com\r\n"
+                            + "X-Forwarded-Proto: https\r\n"
+                            + "Origin: https://evil.example\r\n");
+            assertTrue(foreignOriginResp.startsWith("HTTP/1.1 403 "), foreignOriginResp);
+            assertTrue(foreignOriginResp.contains("FORBIDDEN_ORIGIN"), foreignOriginResp);
+
+            String missingProtoResp = rawHttpGet(port, "/api/v1/health",
+                    "Host: demo-evo.trycloudflare.com\r\n");
+            assertTrue(missingProtoResp.startsWith("HTTP/1.1 403 "), missingProtoResp);
+            assertTrue(missingProtoResp.contains("FORBIDDEN_ORIGIN"), missingProtoResp);
+        }
+    }
+
+    @Test void submitAnalysisJobWithRefAcceptsAnalysisProfileAliasAndRejectsConflicts(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tmpDir) throws Exception {
+        var repoDir = java.nio.file.Files.createDirectory(tmpDir.resolve("sample-repo"));
+        java.nio.file.Files.writeString(repoDir.resolve("README.md"), "# Sample\n");
+        var store = new InMemoryGraphStore();
+        var reports = new PublishedReports();
+        var jobs = new com.evolution.backend.analysis.AnalysisJobs(
+                List.of(), store, reports, new com.evolution.backend.analysis.AnalysisJobs.Limits(1, 1, 4, 30_000, 100));
+        var connections = new com.evolution.backend.analysis.RepositoryConnections(
+                jobs, java.nio.file.Path.of(System.getProperty("java.home")), 21,
+                tmpDir.resolve("m2"), tmpDir.resolve("state"), Optional.empty());
+        var conn = connections.connect(repoDir.toString(), Optional.empty());
+        var api = new ArchitectureQueryApi(store, reports, ApiLimits.defaults(), jobs, connections);
+        try {
+            var okResp = api.handle("POST", "/api/v1/analysis/jobs", "application/json",
+                    CanonicalJson.write(Map.of(
+                            "setup", conn.setup(),
+                            "idempotencyKey", "alias-key-1",
+                            "mode", "FAST_ARCHITECTURE",
+                            "analysisProfile", "FAST_ARCHITECTURE",
+                            "projectionProfile", "strict")).getBytes(StandardCharsets.UTF_8),
+                    () -> false);
+            assertEquals(202, okResp.status(), () -> new String(okResp.body(), StandardCharsets.UTF_8));
+
+            var conflictResp = api.handle("POST", "/api/v1/analysis/jobs", "application/json",
+                    CanonicalJson.write(Map.of(
+                            "setup", conn.setup(),
+                            "idempotencyKey", "conflict-key-2",
+                            "mode", "FULL",
+                            "analysisProfile", "FAST_ARCHITECTURE",
+                            "projectionProfile", "strict")).getBytes(StandardCharsets.UTF_8),
+                    () -> false);
+            assertEquals(400, conflictResp.status(), () -> new String(conflictResp.body(), StandardCharsets.UTF_8));
+            assertTrue(new String(conflictResp.body(), StandardCharsets.UTF_8).contains("INVALID_REQUEST"));
+        } finally {
+            jobs.close();
+        }
+    }
+
+    private static String rawHttpGet(int port, String path, String headers) throws Exception {
+        try (var socket = new Socket("127.0.0.1", port)) {
+            socket.setSoTimeout(5000);
+            String req = "GET " + path + " HTTP/1.1\r\n" + headers + "Connection: close\r\n\r\n";
+            socket.getOutputStream().write(req.getBytes(StandardCharsets.US_ASCII));
+            socket.getOutputStream().flush();
+            return new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        }
     }
 }

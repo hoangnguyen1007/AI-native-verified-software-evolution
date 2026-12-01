@@ -5,9 +5,11 @@ import com.evolution.analysis.contract.serialization.CanonicalJson;
 import com.evolution.analysis.graph.GraphEvidence;
 import com.evolution.analysis.graph.GraphJson;
 import com.evolution.analysis.graph.KnowledgeGraph;
+import com.evolution.analysis.policy.ArchitecturePolicy;
 import com.evolution.analysis.policy.MetadataConsistencyRulePack;
 import com.evolution.analysis.policy.PolicyEvaluation;
 import com.evolution.analysis.query.ArchitectureQuery;
+import com.evolution.analysis.query.ArchitectureQueryService;
 import com.evolution.backend.query.CapturedFileIndex;
 import com.evolution.backend.query.GitHubProvenance;
 import com.evolution.backend.query.PublishedReports;
@@ -167,13 +169,30 @@ public final class SarifExporter {
             Optional<PublishedReports.Report> reportOpt) {
         Objects.requireNonNull(graph, "graph");
         Objects.requireNonNull(reportOpt, "reportOpt");
+        return exportComprehensive(graph, reportOpt.stream().toList());
+    }
+
+    /**
+     * Produces a comprehensive deterministic SARIF 2.1.0 bundle aggregating policy violations across all
+     * published reports (when present), Spring proxy traps, transitive Fail-Close cascade risks, and
+     * metadata-consistency findings ({@code U4.1}).
+     */
+    public static ExportedSarif exportComprehensive(
+            KnowledgeGraph graph,
+            List<PublishedReports.Report> publishedReports) {
+        Objects.requireNonNull(graph, "graph");
+        Objects.requireNonNull(publishedReports, "publishedReports");
 
         var ruleDescriptors = new LinkedHashMap<String, Map<String, Object>>();
         var results = new ArrayList<Map<String, Object>>();
-        ContentDigest reportDigest = reportOpt.map(PublishedReports.Report::identity).orElse(graph.identity());
+        var sortedReports = new ArrayList<>(publishedReports);
+        sortedReports.sort(Comparator.comparing(r -> r.identity().value()));
+        ContentDigest reportDigest = sortedReports.isEmpty()
+                ? graph.identity()
+                : sortedReports.getFirst().identity();
 
-        if (reportOpt.isPresent()) {
-            var base = export(graph, reportOpt.orElseThrow());
+        for (var report : sortedReports) {
+            var base = export(graph, report);
             var parsed = GraphJson.object(GraphJson.read(base.json(),
                     new GraphJson.Limits(16 * 1024 * 1024, 32, 250_000)));
             for (var runObj : GraphJson.array(parsed.get("runs"))) {
@@ -185,7 +204,7 @@ public final class SarifExporter {
                         var r = GraphJson.object(rObj);
                         String id = str(r.get("id"));
                         if (!id.isEmpty()) {
-                            ruleDescriptors.put(id, new LinkedHashMap<>(r));
+                            ruleDescriptors.putIfAbsent(id, new LinkedHashMap<>(r));
                         }
                     }
                 }
@@ -404,6 +423,66 @@ public final class SarifExporter {
                     "evidenceDigest", ev.identity().value(),
                     "graphDigest", graph.identity().value()));
             out.add(res);
+        }
+
+        if (out.isEmpty()) {
+            var service = new ArchitectureQueryService(graph);
+            var pack = new MetadataConsistencyRulePack();
+            var opts = MetadataConsistencyRulePack.EvaluationOptions.offlineIncomplete();
+            var contextIds = graph.contexts().stream()
+                    .filter(c -> c.analysis().isPresent())
+                    .map(KnowledgeGraph.Context::identity)
+                    .toList();
+            if (contextIds.isEmpty()) {
+                contextIds = graph.contexts().isEmpty()
+                        ? List.of("")
+                        : List.of(graph.contexts().getFirst().identity());
+            }
+            for (String ctx : contextIds) {
+                var report = pack.evaluatePack(
+                        service,
+                        ctx,
+                        MetadataConsistencyRulePack.ClasspathTypeLookup.emptyComplete(),
+                        opts);
+                for (var f : report.findings()) {
+                    if (f.classification() == ArchitectureQuery.Classification.UNKNOWN) {
+                        continue;
+                    }
+                    boolean isJSpecify = MetadataConsistencyRulePack.RULE_JSPECIFY_DI_NULL_SAFETY.equalsIgnoreCase(f.ruleId());
+                    String sarifRuleId = isJSpecify ? "evo.spring.jspecify-null-safety" : "evo.spring.metadata-consistency";
+                    String fp = ContentDigest.sha256Utf8(sarifRuleId + "|" + f.identity().value()).value();
+                    if (!seen.add(fp)) continue;
+
+                    var res = new LinkedHashMap<String, Object>();
+                    res.put("ruleId", sarifRuleId);
+                    String level = (f.severity() == ArchitecturePolicy.Severity.ERROR
+                            && f.classification() == ArchitectureQuery.Classification.MUST)
+                            ? "error"
+                            : "warning";
+                    res.put("level", level);
+                    res.put("message", Map.of("text", f.message()));
+                    if (f.sourceFile().isPresent()) {
+                        String normPath = CapturedFileIndex.normalizePath(f.sourceFile().orElseThrow());
+                        int line = Math.max(1, f.line());
+                        res.put("locations", List.of(Map.of(
+                                "physicalLocation", Map.of(
+                                        "artifactLocation", Map.of("uri", normPath),
+                                        "region", Map.of("startLine", line, "endLine", line)))));
+                    }
+                    res.put("partialFingerprints", Map.of("evoFindingDigest", fp));
+                    var props = new LinkedHashMap<String, Object>();
+                    props.put("ruleId", f.ruleId());
+                    props.put("subCode", f.subCode());
+                    props.put("classification", f.classification().name());
+                    props.put("trustTier", f.trustTier().name());
+                    if (!f.counterexampleWitness().isEmpty()) {
+                        props.put("counterexampleWitness", f.counterexampleWitness());
+                    }
+                    props.put("graphDigest", graph.identity().value());
+                    res.put("properties", Collections.unmodifiableMap(props));
+                    out.add(res);
+                }
+            }
         }
         return out;
     }

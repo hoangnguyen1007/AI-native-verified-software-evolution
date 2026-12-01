@@ -17,6 +17,7 @@ services:
       EVO_M2_REPOSITORY: "/data/evo-store/m2-cache"
       EVO_TRUST_PROXY_HEADERS: "${EVO_TRUST_PROXY_HEADERS:-true}"
       EVO_PUBLIC_BASE_URL: "${EVO_PUBLIC_BASE_URL:-}"
+      EVO_GITHUB_ALLOW_HOST_TOKEN: "false"
       EVO_MULTI_USER: "${EVO_MULTI_USER:-false}"
       EVO_MAX_SSE_CLIENTS: "${EVO_MAX_SSE_CLIENTS:-64}"
       EVO_MAX_CHAT_SSE_CLIENTS: "${EVO_MAX_CHAT_SSE_CLIENTS:-32}"
@@ -24,16 +25,45 @@ services:
       EVO_OIDC_ISSUER: "${EVO_OIDC_ISSUER:-}"
       EVO_OIDC_CLIENT_ID: "${EVO_OIDC_CLIENT_ID:-}"
       EVO_OIDC_AUDIENCE: "${EVO_OIDC_AUDIENCE:-}"
+      # Optional: configure a GitHub OAuth App so any visitor can click "Continue with GitHub" (public repos work without login).
       GITHUB_CLIENT_ID: "${GITHUB_CLIENT_ID:-}"
       GITHUB_CLIENT_SECRET: "${GITHUB_CLIENT_SECRET:-}"
-      EVO_GITHUB_TOKEN: "${EVO_GITHUB_TOKEN:-}"
       EVO_LLM_PROVIDER: "${EVO_LLM_PROVIDER:-}"
+      EVO_ARCH_CHAT_ENDPOINT: "${EVO_ARCH_CHAT_ENDPOINT:-}"
+      EVO_ARCH_CHAT_MODEL: "${EVO_ARCH_CHAT_MODEL:-}"
+      EVO_ARCH_CHAT_API_KEY: "${EVO_ARCH_CHAT_API_KEY:-}"
+      EVO_ARCH_CHAT_ALLOW_REMOTE: "${EVO_ARCH_CHAT_ALLOW_REMOTE:-false}"
+      EVO_ARCH_CHAT_REQUEST_BYTES: "${EVO_ARCH_CHAT_REQUEST_BYTES:-}"
+      EVO_ARCH_CHAT_MAX_OUTPUT_TOKENS: "${EVO_ARCH_CHAT_MAX_OUTPUT_TOKENS:-}"
+      EVO_ARCH_CHAT_TOKEN_PARAMETER: "${EVO_ARCH_CHAT_TOKEN_PARAMETER:-}"
+      EVO_ARCH_CHAT_JSON_MODE: "${EVO_ARCH_CHAT_JSON_MODE:-}"
+      EVO_REPAIR_AI_ENDPOINT: "${EVO_REPAIR_AI_ENDPOINT:-}"
+      EVO_REPAIR_AI_MODEL: "${EVO_REPAIR_AI_MODEL:-}"
+      EVO_REPAIR_AI_API_KEY: "${EVO_REPAIR_AI_API_KEY:-}"
+      EVO_REPAIR_AI_ALLOW_REMOTE: "${EVO_REPAIR_AI_ALLOW_REMOTE:-false}"
+      EVO_REPAIR_AI_REQUEST_BYTES: "${EVO_REPAIR_AI_REQUEST_BYTES:-}"
+      EVO_REPAIR_AI_MAX_OUTPUT_TOKENS: "${EVO_REPAIR_AI_MAX_OUTPUT_TOKENS:-}"
+      EVO_REPAIR_AI_TOKEN_PARAMETER: "${EVO_REPAIR_AI_TOKEN_PARAMETER:-}"
+      EVO_REPAIR_AI_JSON_MODE: "${EVO_REPAIR_AI_JSON_MODE:-}"
       OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
       GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       JAVA_OPTS: "${JAVA_OPTS:--Xms512m -Xmx4g -XX:+UseG1GC -XX:SoftRefLRUPolicyMSPerMB=1}"
     volumes:
       - evo_online_state:/data/evo-store
+
+  # Optional permanent Cloudflare Named Tunnel sidecar:
+  # Run with: docker compose --profile cloudflare up -d --build
+  # In Cloudflare Zero Trust -> Tunnel Public Hostname, point https://evo.yourdomain.com -> http://evo-web:8080
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: evo-cloudflared
+    restart: unless-stopped
+    profiles: ["cloudflare"]
+    command: tunnel --no-autoupdate run --token ${CLOUDFLARE_TUNNEL_TOKEN}
+    depends_on:
+      evo-web:
+        condition: service_healthy
 
 volumes:
   evo_online_state:

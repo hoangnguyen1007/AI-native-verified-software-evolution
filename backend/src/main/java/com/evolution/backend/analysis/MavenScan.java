@@ -21,12 +21,45 @@ public final class MavenScan {
             java.net.URI.create("https://plugins.gradle.org/m2/"),
             java.net.URI.create("https://jitpack.io/"));
     public static final BuildModelPolicy POLICY=new BuildModelPolicy(List.of(),List.of(),Map.of(),10_000_000,1000,128);
+    private static final java.util.regex.Pattern POM_JAVA_VERSION_PATTERN = java.util.regex.Pattern.compile(
+            "<(?:java\\.version|maven\\.compiler\\.release|maven\\.compiler\\.target)>\\s*([^<\\s]+)\\s*</(?:java\\.version|maven\\.compiler\\.release|maven\\.compiler\\.target)>");
+
+    static BuildModelPolicy policyFor(RepositoryAcquisitionResult acquisition) {
+        String jdkVersion = detectProjectJavaVersion(acquisition)
+                .orElseGet(() -> String.valueOf(Runtime.version().feature()));
+        return new BuildModelPolicy(
+                POLICY.activeProfiles(),
+                POLICY.inactiveProfiles(),
+                Map.of("java.version", jdkVersion),
+                POLICY.maxPomBytes(),
+                POLICY.maxPomCount(),
+                POLICY.maxModelReads());
+    }
+
+    private static Optional<String> detectProjectJavaVersion(RepositoryAcquisitionResult acquisition) {
+        if (acquisition == null || acquisition.workspacePoms().isEmpty()) return Optional.empty();
+        var paths = acquisition.workspacePoms().keySet().stream().sorted().toList();
+        for (String path : paths) {
+            PomInput pom = acquisition.workspacePoms().get(path);
+            if (pom == null) continue;
+            String text = new String(pom.bytes(), java.nio.charset.StandardCharsets.UTF_8);
+            var matcher = POM_JAVA_VERSION_PATTERN.matcher(text);
+            while (matcher.find()) {
+                String candidate = matcher.group(1).trim();
+                if (!candidate.isEmpty() && !candidate.startsWith("${") && Character.isDigit(candidate.charAt(0))) {
+                    return Optional.of(candidate);
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
     public static MavenPomResolutionPolicy pomPolicy(List<java.net.URI> repositories){
         return new MavenPomResolutionPolicy(4096,4_000_000,256_000_000L,64,repositories,5000,15000);
     }
     public static Optional<MavenBuildModelResolution> model(RepositoryAcquisitionResult acquisition,Path cache){
         prepareCache(cache,DEFAULT_REPOSITORIES);
-        return acquisition.buildModelRequest(POLICY).map(r->new MavenBuildModelResolver(cache).resolve(r,pomPolicy(DEFAULT_REPOSITORIES)));
+        return acquisition.buildModelRequest(policyFor(acquisition)).map(r->new MavenBuildModelResolver(cache).resolve(r,pomPolicy(DEFAULT_REPOSITORIES)));
     }
     public static List<MavenBuildModelResolution> models(RepositoryAcquisitionResult acquisition,Path cache){
         return models(acquisition,cache,DEFAULT_REPOSITORIES);
@@ -49,9 +82,10 @@ public final class MavenScan {
         var ownedSession = com.evolution.analysis.input.VerifiedArtifactSession.current().isEmpty()
                 ? com.evolution.analysis.input.VerifiedArtifactSession.open() : null;
         try {
+            var effectivePolicy = policyFor(acquisition);
             for(String path:paths){
                 if(modeled.contains(path))continue;
-                var request=new BuildModelRequest(acquisition.snapshot().orElseThrow(),path,poms,Map.of(),POLICY);
+                var request=new BuildModelRequest(acquisition.snapshot().orElseThrow(),path,poms,Map.of(),effectivePolicy);
                 var result=new MavenBuildModelResolver(cache).resolve(request,policy);
                 results.add(result);result.model().modules().stream().map(BuildModelResult.ModuleModel::pomPath).forEach(modeled::add);
             }

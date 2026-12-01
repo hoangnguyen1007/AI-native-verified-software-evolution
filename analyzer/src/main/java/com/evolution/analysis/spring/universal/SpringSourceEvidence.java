@@ -166,7 +166,20 @@ public final class SpringSourceEvidence {
             Map.entry("EnableTurbineStream", "org.springframework.cloud.netflix.turbine.stream.EnableTurbineStream"),
             Map.entry("EnableZipkinStreamServer",
                     "org.springframework.cloud.sleuth.zipkin.stream.EnableZipkinStreamServer"),
-            Map.entry("BeanRegistrar", "org.springframework.beans.factory.BeanRegistrar"));
+            Map.entry("BeanRegistrar", "org.springframework.beans.factory.BeanRegistrar"),
+            Map.entry("RequestParam", "org.springframework.web.bind.annotation.RequestParam"),
+            Map.entry("PathVariable", "org.springframework.web.bind.annotation.PathVariable"),
+            Map.entry("RequestBody", "org.springframework.web.bind.annotation.RequestBody"),
+            Map.entry("RequestHeader", "org.springframework.web.bind.annotation.RequestHeader"),
+            Map.entry("ResponseBody", "org.springframework.web.bind.annotation.ResponseBody"),
+            Map.entry("ResponseStatus", "org.springframework.web.bind.annotation.ResponseStatus"),
+            Map.entry("ExceptionHandler", "org.springframework.web.bind.annotation.ExceptionHandler"),
+            Map.entry("CrossOrigin", "org.springframework.web.bind.annotation.CrossOrigin"),
+            Map.entry("Validated", "org.springframework.validation.annotation.Validated"),
+            Map.entry("NullMarked", "org.jspecify.annotations.NullMarked"),
+            Map.entry("NullUnmarked", "org.jspecify.annotations.NullUnmarked"),
+            Map.entry("Nullable", "org.jspecify.annotations.Nullable"),
+            Map.entry("NonNull", "org.jspecify.annotations.NonNull"));
 
     /** JSpecify 1.0 null-safety annotations ({@code org.jspecify.annotations.*}, Spring Framework 7 / Boot 4). */
     public static final Map<String, String> JSPECIFY_ANNOTATIONS = Map.of(
@@ -179,6 +192,15 @@ public final class SpringSourceEvidence {
 
     private static Set<String> buildQualifiedSpringAnnotations() {
         var set = new HashSet<String>(SIMPLE_SPRING_ANNOTATIONS.values());
+        set.addAll(JSPECIFY_ANNOTATIONS.values());
+        set.add("org.springframework.lang.Nullable");
+        set.add("org.springframework.lang.NonNull");
+        set.add("org.springframework.lang.NonNullApi");
+        set.add("org.springframework.lang.NonNullFields");
+        set.add("jakarta.annotation.Nullable");
+        set.add("jakarta.annotation.Nonnull");
+        set.add("javax.annotation.Nullable");
+        set.add("javax.annotation.Nonnull");
         set.add("javax.inject.Inject");
         set.add("javax.inject.Named");
         set.add("javax.annotation.Resource");

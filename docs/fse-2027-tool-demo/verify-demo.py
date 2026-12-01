@@ -207,7 +207,7 @@ def verify_live_workbench(base_url: str, *, expect_online: bool = False, local_c
     }
 
 
-def submit_and_wait_job(base: str, setup_id: str, projection_profile: str, mode: str = "SYNTAX_FAST") -> dict:
+def submit_and_wait_job(base: str, setup_id: str, projection_profile: str, mode: str = "FULL") -> dict:
     post_code, post_doc = http_json(
         f"{base}/api/v1/analysis/jobs",
         method="POST",
@@ -239,7 +239,17 @@ def submit_and_wait_job(base: str, setup_id: str, projection_profile: str, mode:
     raise RuntimeError(f"Timed out waiting for job {job_id} ({projection_profile}, state={last_state}, stage={last_stage})")
 
 
-def verify_five_step_walkthrough(base_url: str) -> dict:
+def parse_mcp_json_text(rpc_doc: dict) -> dict:
+    content = rpc_doc.get("result", {}).get("content", [])
+    if content and isinstance(content[0], dict) and content[0].get("text"):
+        parsed = json.loads(content[0]["text"])
+        if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
+            return parsed["data"]
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def verify_five_step_walkthrough(base_url: str, *, expect_populated_cache: bool = False) -> dict:
     base = base_url.rstrip("/")
 
     # Step 1: Health, Capabilities (22 recipes), and MCP 2025-11-25 handshake + origin guard
@@ -249,15 +259,15 @@ def verify_five_step_walkthrough(base_url: str) -> dict:
     assert "pre_edit_config_gate" in tool_names
     assert "repair_options" in tool_names
 
-    # Step 2: Submit passive strict vs dfd-export jobs on bundled fixture & export SARIF 2.1.0
+    # Step 2: Submit passive strict vs dfd-export jobs (FULL mode) on bundled fixture & export SARIF 2.1.0
     setup_code, setup_doc = http_json(f"{base}/api/v1/analysis/setups")
     assert setup_code == 200, f"Expected 200 /api/v1/analysis/setups, got {setup_code}"
     setups = setup_doc["data"]["items"]
     assert setups, f"No analysis setups configured: {setup_doc}"
     setup_id = setups[0]["id"]
 
-    strict_job = submit_and_wait_job(base, setup_id, "strict")
-    dfd_job = submit_and_wait_job(base, setup_id, "dfd-export")
+    strict_job = submit_and_wait_job(base, setup_id, "strict", mode="FULL")
+    dfd_job = submit_and_wait_job(base, setup_id, "dfd-export", mode="FULL")
     strict_res = strict_job["result"]
     dfd_res = dfd_job["result"]
     assert strict_res["snapshot"] == dfd_res["snapshot"], (
@@ -270,6 +280,7 @@ def verify_five_step_walkthrough(base_url: str) -> dict:
     sarif_payload = sarif_doc.get("data", sarif_doc) if isinstance(sarif_doc, dict) else {}
     assert sarif_code == 200 and sarif_payload.get("version") == "2.1.0", f"Invalid SARIF response: {sarif_code} {sarif_doc}"
     assert isinstance(sarif_payload.get("runs"), list) and len(sarif_payload["runs"]) == 1
+    sarif_results = sarif_payload["runs"][0].get("results", [])
 
     # Step 3: Live MCP tool `spring_truth_regions`
     mcp_url = f"{base}/mcp"
@@ -281,13 +292,23 @@ def verify_five_step_walkthrough(base_url: str) -> dict:
             "method": "tools/call",
             "params": {
                 "name": "spring_truth_regions",
-                "arguments": {"graph": graph_id, "limit": 25},
+                "arguments": {"graph": graph_id, "limit": 50},
             },
         },
         origin=base,
         session_id=sid,
     )
     assert tr_code == 200 and not tr_doc.get("result", {}).get("isError", False), f"spring_truth_regions failed: {tr_doc}"
+    tr_payload = parse_mcp_json_text(tr_doc)
+    tr_summary = tr_payload.get("summary", {})
+    tr_regions = tr_payload.get("regions", [])
+    assert tr_summary.get("totalRegions", 0) > 0, f"Expected non-zero Spring truth regions in FULL mode: {tr_payload}"
+    has_witness = any(bool(r.get("minimalWitness")) for r in tr_regions)
+    assert tr_summary.get("mayCount", 0) >= 1, (
+        f"Expected at least one conditional MAY Spring truth region (not all UNKNOWN): {tr_summary}"
+    )
+    assert has_witness, f"Expected at least one minimalWitness in Spring truth regions: {tr_regions[:3]}"
+    assert len(sarif_results) >= 1, f"Expected >= 1 SARIF 2.1.0 finding on fixture-spring-demo: {sarif_payload}"
 
     # Step 4: Live MCP tool `pre_edit_config_gate`
     gate_code, gate_doc, _ = mcp_post(
@@ -308,6 +329,8 @@ def verify_five_step_walkthrough(base_url: str) -> dict:
         session_id=sid,
     )
     assert gate_code == 200 and not gate_doc.get("result", {}).get("isError", False), f"pre_edit_config_gate failed: {gate_doc}"
+    gate_payload = parse_mcp_json_text(gate_doc)
+    assert gate_payload.get("decision") == "CONFIG_ONLY_RESOLUTION", f"Unexpected pre_edit_config_gate payload: {gate_payload}"
 
     # Step 5: Verify Coverage & Repair Studio surface (22 built-in recipes + repair_options tool)
     cov_code, cov_doc = http_json(f"{base}/api/v1/analysis/jobs/{strict_job['id']}/coverage")
@@ -316,18 +339,37 @@ def verify_five_step_walkthrough(base_url: str) -> dict:
     return {
         **base_summary,
         "walkthroughStepsVerified": 5,
+        "analysisMode": "FULL",
         "snapshotDigest": strict_res["snapshot"],
         "strictGraphDigest": strict_res["graph"],
         "dfdExportGraphDigest": dfd_res["graph"],
         "sarifVersion": sarif_payload["version"],
-        "sarifResultCount": len(sarif_payload["runs"][0].get("results", [])),
+        "sarifResultCount": len(sarif_results),
         "springTruthRegionsCalled": True,
+        "springTruthSummary": tr_summary,
+        "hasMinimalWitness": has_witness,
         "preEditConfigGateCalled": True,
+        "preEditConfigGateDecision": gate_payload.get("decision"),
         "coverageCompletion": cov_doc["data"]["completion"],
+        "totalGaps": cov_doc["data"]["totalGaps"],
     }
 
 
-def run_jar_walkthrough(jar_path: Path, fixture_dir: Path, port: int) -> dict:
+def resolve_maven_cache(explicit_cache: Path | None, tmp_path: Path) -> tuple[Path, bool]:
+    if explicit_cache is not None:
+        if explicit_cache.is_dir():
+            return explicit_cache.resolve(), (explicit_cache / "org" / "springframework").is_dir()
+        explicit_cache.mkdir(parents=True, exist_ok=True)
+        return explicit_cache.resolve(), False
+    host_m2 = Path.home() / ".m2" / "repository"
+    if (host_m2 / "org" / "springframework" / "boot" / "spring-boot-autoconfigure").is_dir():
+        return host_m2.resolve(), True
+    fallback = tmp_path / "m2"
+    fallback.mkdir()
+    return fallback, False
+
+
+def run_jar_walkthrough(jar_path: Path, fixture_dir: Path, port: int, maven_cache: Path | None = None) -> dict:
     if not jar_path.is_file():
         raise FileNotFoundError(f"Workbench JAR not found: {jar_path}")
     if not fixture_dir.is_dir():
@@ -336,9 +378,8 @@ def run_jar_walkthrough(jar_path: Path, fixture_dir: Path, port: int) -> dict:
     java_exe = str(Path(java_home) / "bin" / ("java.exe" if os.name == "nt" else "java"))
     with tempfile.TemporaryDirectory(prefix="evo-fse-demo-") as tmp:
         tmp_path = Path(tmp)
-        m2_dir = tmp_path / "m2"
+        m2_dir, populated_cache = resolve_maven_cache(maven_cache, tmp_path)
         state_dir = tmp_path / "state"
-        m2_dir.mkdir()
         state_dir.mkdir()
         cmd = [
             java_exe,
@@ -362,7 +403,9 @@ def run_jar_walkthrough(jar_path: Path, fixture_dir: Path, port: int) -> dict:
             try:
                 base_url = f"http://127.0.0.1:{port}"
                 wait_until_healthy(base_url, proc=proc, timeout_sec=45.0)
-                return verify_five_step_walkthrough(base_url)
+                out = verify_five_step_walkthrough(base_url, expect_populated_cache=populated_cache)
+                out["mavenCachePopulated"] = populated_cache
+                return out
             except Exception as exc:
                 tail = ""
                 if log_path.is_file():
@@ -455,6 +498,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE, help="Path to Spring demo fixture directory")
     parser.add_argument("--image", default="evo-workbench-online:latest", help="Docker image tag for --mode docker")
     parser.add_argument("--port", type=int, default=0, help="Loopback port (0 selects a free ephemeral port)")
+    parser.add_argument("--maven-cache", type=Path, default=None, help="Read-only Maven repository cache (defaults to ~/.m2/repository if present)")
     parser.add_argument("--base-url", default="", help="Optional running server URL (skips container/JAR launch)")
     return parser.parse_args(argv)
 
@@ -468,7 +512,7 @@ def main(argv: list[str] | None = None) -> int:
 
     port = args.port if args.port > 0 else find_free_port()
     if args.mode == "jar":
-        summary = run_jar_walkthrough(args.jar.resolve(), args.fixture.resolve(), port)
+        summary = run_jar_walkthrough(args.jar.resolve(), args.fixture.resolve(), port, args.maven_cache)
     elif args.mode == "jar-online":
         summary = run_jar_online_guard(args.jar.resolve(), args.fixture.resolve(), port)
     else:

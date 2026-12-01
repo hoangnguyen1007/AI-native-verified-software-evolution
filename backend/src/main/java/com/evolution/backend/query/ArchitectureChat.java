@@ -549,15 +549,6 @@ final class ArchitectureChat {
                     Optional.ofNullable(convId), Optional.ofNullable(assistantTurnId));
         }
 
-        static Result local(Context context, boolean configured) {
-            var limitations = new ArrayList<>(context.limitations());
-            if (!configured)
-                limitations.add("Configure a chat provider to get a natural-language answer.");
-            return new Result(VERSION, "EVIDENCE_ONLY", context.pin(), context.identity(), Optional.empty(),
-                    Optional.empty(),
-                    List.of(), context.evidence(), List.copyOf(limitations), Optional.empty(), List.of());
-        }
-
         static Result overview(Context context, ArchitectureChatOverview.Answer answer) {
             return new Result(VERSION, "EVIDENCE_ONLY", context.pin(), context.identity(), Optional.of(answer.text()),
                     Optional.of(answer.title()), answer.citations(), context.evidence(), context.limitations(), Optional.empty(),
@@ -581,8 +572,8 @@ final class ArchitectureChat {
         static Result offTopic(Pin pin, String question, Optional<ArchitectureChatModel.Receipt> model) {
             var context = new Context(pin, List.of(), List.of(), List.of());
             String answer = VIETNAMESE.matcher(question).find()
-                    ? "Tôi hỗ trợ các câu hỏi về kiến trúc phần mềm. Bạn có thể hỏi về dependency, một finding hoặc cách kiểm chứng một thay đổi."
-                    : "I can help with software architecture. Ask about a dependency, a finding, or how to verify a proposed change.";
+                    ? "Mình chủ yếu hỗ trợ tìm hiểu code và kiến trúc phần mềm của repo này. Bạn cứ hỏi bất kỳ phần nào về luồng xử lý, file, thành phần hay thiết kế nhé!"
+                    : "I'm mainly here to help explore this codebase and its software architecture. Feel free to ask about any flow, file, component, or design trade-off!";
             return new Result(VERSION, "OUT_OF_SCOPE", pin, context.identity(), Optional.of(answer), Optional.empty(),
                     List.of(), List.of(), List.of(), model, List.of());
         }
@@ -598,6 +589,7 @@ final class ArchitectureChat {
 
     static Context retrieve(Input input, KnowledgeGraph.Context partition, ArchitectureQueryService queries,
             Optional<PolicyEvaluation.Finding> finding) {
+        String retrievalQuestion = ArchitectureChatTurn.retrievalQuestion(input);
         var pin = pin(input, partition, queries.graph().identity());
         var evidence = new ArrayList<Evidence>();
         var limitations = new ArrayList<String>();
@@ -656,12 +648,13 @@ final class ArchitectureChat {
             if (related.size() > 8)
                 limitations.add("Only eight analysis contexts from this snapshot are included.");
         }
-        if (input.mode() == Mode.REPAIR && finding.isEmpty())
-            limitations.add("Attach a published finding to use the captured-source repair workflow.");
         if (!ArchitectureChatOverview.matches(input.question())) {
-            enrichQuestionMentions(input.question(), pin, queries, evidence);
+            enrichQuestionMentions(retrievalQuestion, pin, queries, evidence);
+            boolean includeInsights = ArchitectureChatOverview.needsStructuralInsights(input.question(), input.mode());
             if (!partition.identity().equals(partition.snapshot().value())) {
-                enrichInsightsSummary(pin, queries, evidence);
+                if (includeInsights) {
+                    enrichInsightsSummary(pin, queries, evidence);
+                }
             } else {
                 var analysisContexts = queries.graph().contexts().stream()
                         .filter(candidate -> candidate.snapshot().equals(partition.snapshot())
@@ -670,12 +663,14 @@ final class ArchitectureChat {
                         .map(KnowledgeGraph.Context::identity)
                         .toList();
                 if (!analysisContexts.isEmpty()) {
-                    enrichQuestionMentionsAcross(input.question(), pin, analysisContexts, queries, evidence);
-                    enrichInsightsSummaryAcross(pin, analysisContexts, queries, evidence);
+                    enrichQuestionMentionsAcross(retrievalQuestion, pin, analysisContexts, queries, evidence);
+                    if (includeInsights) {
+                        enrichInsightsSummaryAcross(pin, analysisContexts, queries, evidence);
+                    }
                 }
             }
-            enrichRepoMapHubs(input.question(), input.focus(), pin, queries, evidence);
-            enrichAdvisoryLinks(input.question(), input.focus(), pin, queries, evidence);
+            enrichRepoMapHubs(retrievalQuestion, input.focus(), pin, queries, evidence);
+            enrichAdvisoryLinks(retrievalQuestion, input.focus(), pin, queries, evidence);
         }
         return new Context(pin, List.copyOf(evidence), List.copyOf(limitations), sources);
     }
@@ -776,6 +771,7 @@ final class ArchitectureChat {
 
     private static final Pattern BACKTICK_SYMBOL = Pattern.compile("`([A-Za-z0-9_./$-]{2,140})`");
     private static final Pattern CAMEL_SYMBOL = Pattern.compile("\\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9_]{1,80}|[a-z]+[A-Z][A-Za-z0-9_]{1,80})\\b");
+    private static final Pattern QUALIFIED_SYMBOL = Pattern.compile("\\b((?:[a-z_$][\\w$]*\\.)+[A-Z][\\w$]*)\\b");
     private static final Pattern SNAKE_SYMBOL = Pattern.compile("\\b([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\\b");
     private static final Pattern PATH_SYMBOL = Pattern.compile("\\b(?:[A-Za-z0-9_.-]+/)*([A-Za-z0-9_-]{2,80})\\.(?:java|kt|py|ts|tsx|js|jsx|go|rs|cs|php|rb|proto|ya?ml|json)\\b", Pattern.CASE_INSENSITIVE);
 
@@ -796,6 +792,10 @@ final class ArchitectureChat {
         var ps = PATH_SYMBOL.matcher(question);
         while (ps.find() && candidates.size() < 6) {
             candidates.add(ps.group(1));
+        }
+        var qualified = QUALIFIED_SYMBOL.matcher(question);
+        while (qualified.find() && candidates.size() < 6) {
+            candidates.add(qualified.group(1));
         }
         var cc = CAMEL_SYMBOL.matcher(question);
         while (cc.find() && candidates.size() < 6) {

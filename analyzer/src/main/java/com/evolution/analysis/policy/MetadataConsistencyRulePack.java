@@ -1383,11 +1383,34 @@ public final class MetadataConsistencyRulePack {
                 if (m.get("document") instanceof Map<?, ?> docRaw) {
                     var doc = asStringMap(docRaw);
                     String path = str(doc, "path").replace('\\', '/');
-                    if (path.endsWith(".java") && m.get("bytesBase64") instanceof String b64 && !b64.isEmpty()) {
-                        try {
-                            byte[] decoded = Base64.getDecoder().decode(b64);
-                            out.putIfAbsent(path, new String(decoded, StandardCharsets.UTF_8));
-                        } catch (IllegalArgumentException ignored) {}
+                    if (path.endsWith(".java")) {
+                        String b64 = m.get("bytesBase64") instanceof String s ? s : "";
+                        if (b64.isEmpty()) {
+                            String ceDigest = "";
+                            Object ceRaw = m.get("contentEvidence");
+                            if (ceRaw instanceof String cs) {
+                                ceDigest = cs.strip();
+                            } else if (ceRaw instanceof Map<?, ?> cm && cm.get("value") instanceof String cs) {
+                                ceDigest = cs.strip();
+                            }
+                            if (!ceDigest.isEmpty()) {
+                                try {
+                                    var ceEv = ctx.service().graph().evidence(new ContentDigest(ceDigest)).orElse(null);
+                                    if (ceEv != null) {
+                                        var ceParsed = ctx.service().parsedEvidence(ceEv);
+                                        if (ceParsed.get("bytesBase64") instanceof String cs) {
+                                            b64 = cs;
+                                        }
+                                    }
+                                } catch (IllegalArgumentException ignored) {}
+                            }
+                        }
+                        if (!b64.isEmpty()) {
+                            try {
+                                byte[] decoded = Base64.getDecoder().decode(b64);
+                                out.putIfAbsent(path, new String(decoded, StandardCharsets.UTF_8));
+                            } catch (IllegalArgumentException ignored) {}
+                        }
                     }
                 }
             }
@@ -2501,6 +2524,18 @@ public final class MetadataConsistencyRulePack {
                     String type = firstNonBlank(str(m, "beanType"), str(m, "className"));
                     if (!name.isBlank()) beanIdToName.putIfAbsent(node.identity(), name);
                     if (!type.isBlank()) beanIdToType.putIfAbsent(node.identity(), type);
+                }
+            }
+            for (var node : ctx.service().nodesByKind("", "BEAN_DEFINITION_CANDIDATE")) {
+                for (var ref : node.evidence()) {
+                    var ev = ctx.service().graph().evidence(ref).orElse(null);
+                    if (ev == null || !"spring.candidate".equals(ev.family())) continue;
+                    var m = ctx.service().parsedEvidence(ev);
+                    String name = "";
+                    if (m.get("declaredNameKey") instanceof Map<?, ?> nk && nk.get("primary") instanceof String p) {
+                        name = p;
+                    }
+                    if (!name.isBlank()) beanIdToName.putIfAbsent(node.identity(), name);
                 }
             }
 

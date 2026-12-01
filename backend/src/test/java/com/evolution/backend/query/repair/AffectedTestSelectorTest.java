@@ -73,6 +73,49 @@ class AffectedTestSelectorTest {
                 () -> "ADVISES_METHOD must be one-way (aspect -> target) and not leak OrderService edit to BillingServiceTest: " + orderTests);
     }
 
+    @Test
+    void calibrationFailsClosedOnMissingTraceAndDistinguishesEmptyGroundTruth() {
+        var selectedResult = new AffectedTestSelector.Result(
+                AffectedTestSelector.SelectionMode.SELECTED_TESTS,
+                List.of(new AffectedTestSelector.SelectedTest("OrderServiceTest", "src/test/java/OrderServiceTest.java", 1, "direct")),
+                3, 66.67, Optional.of("OrderServiceTest"), "SKG_RTS_SELECTED(1/3)");
+        var fullSuiteResult = new AffectedTestSelector.Result(
+                AffectedTestSelector.SelectionMode.FULL_SUITE,
+                List.of(), 3, 0.0, Optional.empty(), "SAFETY_FALLBACK");
+
+        // Missing trace -> NOT safe, NOT evaluable, recall 0.0 (never 100%)
+        var missing = AffectedTestSelector.calibrateAgainstRealTrace(
+                selectedResult, Map.of(), List.of("src/main/java/OrderService.java"));
+        assertEquals(AffectedTestSelector.CalibrationStatus.MISSING_TRACE, missing.status());
+        assertFalse(missing.evaluable());
+        assertFalse(missing.safe());
+        assertEquals(0.0, missing.recallPercent());
+
+        // Trace exists, 0 ground-truth tests touched modified file: SELECTED_TESTS is not unconditionally safe; FULL_SUITE is safe
+        var traceWithoutHit = Map.of("BillingTest", Set.of("src/main/java/BillingService.java"));
+        var noHitSelected = AffectedTestSelector.calibrateAgainstRealTrace(
+                selectedResult, traceWithoutHit, List.of("src/main/java/OrderService.java"));
+        assertEquals(AffectedTestSelector.CalibrationStatus.NO_AFFECTED_TESTS_IN_TRACE, noHitSelected.status());
+        assertFalse(noHitSelected.evaluable());
+        assertFalse(noHitSelected.safe());
+        assertEquals(0.0, noHitSelected.recallPercent());
+
+        var noHitFull = AffectedTestSelector.calibrateAgainstRealTrace(
+                fullSuiteResult, traceWithoutHit, List.of("src/main/java/OrderService.java"));
+        assertEquals(AffectedTestSelector.CalibrationStatus.NO_AFFECTED_TESTS_IN_TRACE, noHitFull.status());
+        assertFalse(noHitFull.evaluable());
+        assertTrue(noHitFull.safe());
+
+        // Evaluated case -> true, recall 100.0, safe true
+        var traceWithHit = Map.of("OrderServiceTest", Set.of("src/main/java/OrderService.java"));
+        var evaluated = AffectedTestSelector.calibrateAgainstRealTrace(
+                selectedResult, traceWithHit, List.of("src/main/java/OrderService.java"));
+        assertEquals(AffectedTestSelector.CalibrationStatus.EVALUATED, evaluated.status());
+        assertTrue(evaluated.evaluable());
+        assertTrue(evaluated.safe());
+        assertEquals(100.0, evaluated.recallPercent());
+    }
+
     private static KnowledgeGraph buildGraphWithSharedAspectAdvisingTwoServices() {
         var base = buildGraph();
         String ctxId = base.contexts().stream()

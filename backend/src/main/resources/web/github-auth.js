@@ -174,11 +174,11 @@
   function isAuthUiEnabled() {
     const caps = window.EvoApp?.state?.capabilities || {};
     return Boolean(
+      caps.githubIntegrationEnabled ||
       caps.multiUserAuthEnabled ||
       caps.oauthWebEnabled ||
       caps.deviceFlowEnabled ||
       authConfig?.multiUserMode ||
-      authConfig?.localAccountsEnabled ||
       authConfig?.oauthWebEnabled ||
       authConfig?.deviceFlowEnabled ||
       authConfig?.patEnabled
@@ -187,7 +187,7 @@
 
   async function refreshAuth({ notifyOnChange = true } = {}) {
     const caps = window.EvoApp?.state?.capabilities || {};
-    if (!caps.multiUserAuthEnabled && !caps.oauthWebEnabled && !caps.deviceFlowEnabled) {
+    if (!caps.githubIntegrationEnabled && !caps.multiUserAuthEnabled && !caps.oauthWebEnabled && !caps.deviceFlowEnabled) {
       authConfig = null;
       authMe = null;
       csrfToken = '';
@@ -195,18 +195,35 @@
       return { me: null, config: null, changedUser: false };
     }
 
-    const [cfg, me] = await Promise.all([
+    const [cfg, me, ghStatus] = await Promise.all([
       rawApi('/auth/config', undefined, undefined, 'GET').catch(() => null),
-      rawApi('/auth/me', undefined, undefined, 'GET').catch(() => null)
+      rawApi('/auth/me', undefined, undefined, 'GET').catch(() => null),
+      rawApi('/github/auth/status', undefined, undefined, 'GET').catch(() => null)
     ]);
 
     if (cfg) authConfig = cfg;
-    if (me) {
+    if (me && me.authenticated) {
       authMe = me;
       csrfToken = typeof me.csrfToken === 'string' ? me.csrfToken : '';
+    } else if (ghStatus && ghStatus.authenticated && ghStatus.login) {
+      authMe = {
+        authenticated: true,
+        multiUserMode: Boolean(cfg?.multiUserMode),
+        user: {
+          userId: ghStatus.login,
+          login: ghStatus.login,
+          name: ghStatus.name || ghStatus.login,
+          displayName: ghStatus.name || ghStatus.login,
+          authMethod: ghStatus.source || 'SESSION_PAT',
+          host: ghStatus.host || 'github.com',
+          githubLinked: true,
+          githubLogin: ghStatus.login
+        }
+      };
+      csrfToken = typeof ghStatus.csrfToken === 'string' ? ghStatus.csrfToken : (typeof me?.csrfToken === 'string' ? me.csrfToken : '');
     } else {
-      authMe = null;
-      csrfToken = '';
+      authMe = me || null;
+      csrfToken = typeof me?.csrfToken === 'string' ? me.csrfToken : '';
     }
 
     const nextKey = computeUserKey(authMe);
@@ -276,120 +293,34 @@
     if (wasOpenForSameUser) menu.open = true;
 
     const summary = el('summary', 'gh-user-trigger');
-    summary.setAttribute('aria-label', `Workspace account @${user.login}`);
+    summary.setAttribute('aria-label', `GitHub account @${user.login}`);
     append(summary,
       buildAvatarNode(user, true),
-      el('span', 'gh-user-login', '@' + (user.login || 'user')),
-      meta.isAdmin ? el('span', 'gh-role-pill is-admin', 'Admin') : null,
-      el('span', 'gh-auth-method-pill', authMethodBadge(user.authMethod))
+      el('span', 'gh-user-login', '@' + (user.login || 'user'))
     );
 
     const drop = el('div', 'workbench-menu-items gh-user-dropdown');
 
     const head = el('div', 'gh-user-drop-head');
-    const isLocalMethod = user.authMethod === 'LOCAL_PASSWORD' || user.authMethod === 'LOCAL_ACCOUNT';
-    const pills = append(el('div', 'gh-drop-chips'),
-      el('span', 'gh-auth-method-pill', authMethodBadge(user.authMethod) + (user.host && user.host !== 'github.com' ? ' · ' + user.host : '')),
-      meta.isAdmin ? el('span', 'gh-role-pill is-admin', 'Admin') : el('span', 'gh-role-pill', 'Member'),
-      meta.isGithubLinked && isLocalMethod && meta.githubLogin
-        ? el('span', 'gh-role-pill is-gh', 'GitHub @' + meta.githubLogin)
-        : null
-    );
     head.append(
       buildAvatarNode(user, false),
       append(el('div', 'gh-user-drop-id'),
         el('strong', '', meta.displayName),
-        el('span', 'small muted', '@' + user.login + (user.email ? ' · ' + user.email : '')),
-        pills
+        el('span', 'small muted', '@' + user.login)
       )
     );
     drop.append(head);
 
-    // Rate Limit Meter
-    const rl = M?.formatRateLimit ? M.formatRateLimit(authMe.rateLimit) : { available: false };
-    if (rl.available) {
-      const meterWrap = el('div', 'gh-rate-meter');
-      const bar = el('div', 'gh-rate-track');
-      const fill = el('i', 'gh-rate-fill is-' + rl.tone);
-      fill.style.width = rl.percent + '%';
-      bar.append(fill);
-      append(meterWrap,
-        append(el('div', 'gh-rate-head'),
-          el('span', 'small muted', 'GitHub API Rate Limit'),
-          el('strong', 'small', rl.text)),
-        bar,
-        rl.resetText ? el('span', 'small muted', rl.resetText) : null
-      );
-      drop.append(meterWrap);
-    }
-
-    // Orgs
-    if (Array.isArray(user.orgs) && user.orgs.length) {
-      const orgSec = el('div', 'gh-drop-section');
-      orgSec.append(el('span', 'gh-drop-label', `Organizations (${user.orgs.length})`));
-      const chips = el('div', 'gh-drop-chips');
-      for (const org of user.orgs.slice(0, 8)) {
-        const orgLogin = typeof org === 'string' ? org : (org.login || '');
-        if (!orgLogin) continue;
-        chips.append(btn(orgLogin, () => {
-          menu.open = false;
-          window.EvoGitHubHub?.openConnectRepoBrowser?.(orgLogin);
-        }, 'chip gh-org-chip'));
-      }
-      orgSec.append(chips);
-      drop.append(orgSec);
-    }
-
-    // Scopes
-    if (Array.isArray(user.scopes) && user.scopes.length) {
-      const scopeSec = el('div', 'gh-drop-section');
-      scopeSec.append(el('span', 'gh-drop-label', 'Active scopes'));
-      const chips = el('div', 'gh-drop-chips');
-      for (const sc of user.scopes.slice(0, 8)) {
-        chips.append(el('span', 'gh-scope-chip', sc));
-      }
-      scopeSec.append(chips);
-      drop.append(scopeSec);
-    }
-
     const actions = el('div', 'gh-drop-actions');
     append(actions,
-      menuActionItem(['M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2', 'M12 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8z'], 'Profile & Security…', () => {
-        menu.open = false;
-        openWorkspaceAccountModal('profile');
-      }),
-      meta.isAdmin
-        ? menuActionItem(['M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2', 'M9 3a4 4 0 1 0 0 8 4 4 0 0 0 0-8z', 'M23 21v-2a4 4 0 0 0-3-3.87', 'M16 3.13a4 4 0 0 1 0 7.75'], 'Team Members…', () => {
-          menu.open = false;
-          openWorkspaceAccountModal('team');
-        })
-        : null,
-      canConfigureGitHub()
-        ? (() => {
-          const item = btn('', () => {
-            menu.open = false;
-            openWorkspaceAccountModal('github-setup');
-          }, 'u408-it');
-          item.append(octocatSvg(16), el('span', '', 'GitHub Setup…'));
-          return item;
-        })()
-        : null,
       menuActionItem(['M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4', 'M7 10l5 5 5-5', 'M12 15V3'], 'Import GitHub Repository…', () => {
         menu.open = false;
         window.EvoGitHubHub?.openConnectRepoBrowser?.('');
-      }),
-      menuActionItem(['M16 3h5v5', 'M4 20L21 3', 'M21 16v5h-5', 'M15 15l6 6', 'M4 4l5 5'], 'Switch Account / Auth Method…', () => {
-        menu.open = false;
-        openSignInModal();
       }),
       el('div', 'u408-hr'),
       menuActionItem(['M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4', 'M16 17l5-5-5-5', 'M21 12H9'], 'Sign Out', async () => {
         menu.open = false;
         await signOut(false);
-      }, true),
-      menuActionItem(['M18 6L6 18', 'M6 6l12 12'], 'Sign Out All Sessions', async () => {
-        menu.open = false;
-        await signOut(true);
       }, true)
     );
     drop.append(actions);
@@ -795,116 +726,212 @@
     };
   }
 
-  /* ── Unified Single-Focus Auth Card (Auth Gate & #github-auth-dialog) ── */
-  function buildSingleFocusAuthCard({ idPrefix, cfg, inDialog = false, preferredMode = null, onSuccess }) {
-    const localOn = cfg.localAccountsEnabled !== false;
-    const isAltPreferred = preferredMode === 'device' || preferredMode === 'pat';
-    let mode = (preferredMode === 'signin' || preferredMode === 'signup')
-      ? preferredMode
-      : (localOn && cfg.hasRegisteredUsers === false ? 'signup' : 'signin');
-
+  /* ── Unified Single-Focus GitHub Auth Card (Auth Gate & #github-auth-dialog) ── */
+  function buildSingleFocusAuthCard({ idPrefix, cfg, inDialog = false, onSuccess }) {
     const card = el('div', 'gh-auth-card-shell ux' + (inDialog ? ' is-dialog-embedded' : ''));
     const headSlot = el('div', 'gh-card-head');
-    const formSlot = el('div', 'gh-card-form-slot');
-    const footerSlot = el('div', 'gh-auth-footer-switch');
 
-    const otherDisc = buildOtherSignInDisclosure({
-      idPrefix,
-      cfg,
-      cardEl: card,
-      initialOpen: isAltPreferred || !localOn,
-      initialAltTab: isAltPreferred ? preferredMode : null,
-      onSuccess
-    });
+    if (!inDialog) {
+      const emblem = el('div', 'gh-card-emblem');
+      const logoImg = el('img', '');
+      logoImg.src = '/logo.svg';
+      logoImg.alt = '';
+      emblem.append(logoImg);
+      headSlot.append(
+        emblem,
+        el('h1', 'gh-card-title', 'Connect GitHub'),
+        el('p', 'gh-card-sub', 'Sign in with your GitHub account to access private repositories.')
+      );
+    } else {
+      const titleEl = $('github-auth-title');
+      if (titleEl) titleEl.textContent = 'Connect GitHub';
+    }
 
-    // Primary high-contrast GitHub CTA with crisp 20x20 official Invertocat logo
-    let ghCta;
+    const buildPatForm = () => {
+      const patForm = el('form', 'gh-pat-form');
+      patForm.autocomplete = 'off';
+      const patField = L().createFloatingField({
+        label: 'GitHub Personal Access Token',
+        type: 'password',
+        id: idPrefix === 'modal' ? 'github-auth-pat-input' : `${idPrefix}-pat-input`,
+        autocomplete: 'off',
+        placeholder: 'ghp_… or github_pat_…',
+        withPasswordEye: true
+      });
+      const patErr = el('p', 'u403-msg');
+      patErr.setAttribute('role', 'alert');
+      const submitBtn = L().createMorphButton({
+        label: 'Connect',
+        type: 'submit'
+      });
+
+      patForm.addEventListener('submit', async ev => {
+        ev.preventDefault();
+        const token = patField.getValue().trim();
+        patErr.classList.remove('is-on');
+        if (!token) {
+          patField.setError(true);
+          patErr.textContent = 'Paste a GitHub personal access token first.';
+          patErr.classList.add('is-on');
+          L().shakeCard(card);
+          return;
+        }
+        submitBtn.setBusy(true);
+        try {
+          const res = await rawApi('/github/auth/session', { token }, undefined, 'POST');
+          patField.setValue('');
+          patField.resetPasswordMask();
+          if (res?.csrfToken) csrfToken = res.csrfToken;
+          submitBtn.setOk(true);
+          await refreshAuth({ notifyOnChange: true });
+          onSuccess?.('Connected to GitHub');
+        } catch (err) {
+          submitBtn.reset();
+          patField.setError(true);
+          patErr.textContent = err.message || 'Could not authenticate token.';
+          patErr.classList.add('is-on');
+          L().shakeCard(card);
+        }
+      });
+
+      patForm.append(
+        el('p', 'gh-alt-note', 'Optional — public repositories work without signing in. Your token stays in your session only.'),
+        patField.el, patErr, submitBtn.el
+      );
+      return patForm;
+    };
+
     if (cfg.oauthWebEnabled) {
       const returnTo = encodeURIComponent(window.location.pathname + window.location.hash);
-      ghCta = el('a', 'gh-btn-github', '');
+      const ghCta = el('a', 'gh-btn-github', '');
       ghCta.href = `/api/v1/auth/github/login?returnTo=${returnTo}`;
       ghCta.append(octocatSvg(20), el('span', '', 'Continue with GitHub'));
-    } else {
-      ghCta = btn('', () => {
-        if (cfg.deviceFlowEnabled) {
-          otherDisc.openTo('device');
-          setTimeout(() => $('github-device-start-btn')?.focus(), 40);
-        } else if (canConfigureGitHub()) {
-          $('github-auth-dialog')?.close();
-          openWorkspaceAccountModal('github-setup');
-        } else {
-          otherDisc.openTo('pat');
+      if (!inDialog) ghCta.id = 'welcome-github-signin';
+
+      const patDisc = L().createDisclosure({
+        id: `${idPrefix}-pat-option`,
+        summary: 'Use a Personal Access Token instead',
+        open: false,
+        cls: 'gh-other-options'
+      });
+      patDisc.body.append(buildPatForm());
+
+      append(card,
+        !inDialog ? headSlot : null,
+        inDialog ? el('p', 'gh-alt-note', 'Sign in with your GitHub account to access private repositories.') : null,
+        ghCta,
+        patDisc.el
+      );
+      return card;
+    }
+
+    if (cfg.deviceFlowEnabled) {
+      const flowArea = el('div', 'gh-device-area');
+      const statusEl = el('p', 'small muted');
+      statusEl.setAttribute('role', 'status');
+      const deviceBtn = btn('', async () => {
+        stopDevicePolling();
+        const controller = new AbortController();
+        deviceAbort = controller;
+        deviceBtn.disabled = true;
+        statusEl.textContent = 'Requesting code from GitHub…';
+        flowArea.replaceChildren();
+        try {
+          const started = await rawApi('/auth/github/device/start', { host: cfg.host || 'github.com' }, controller.signal, 'POST');
+          if (controller.signal.aborted) return;
+          const userCode = String(started.userCode || '');
+          const verifyUri = M?.isSafeHttpUrl?.(started.verificationUri) ? started.verificationUri : 'https://github.com/login/device';
+          let remainingSec = Math.max(30, Number(started.expiresIn || 900));
+          let intervalSec = Math.max(1, Number(started.interval || 5));
+
+          const codeBox = el('div', 'gh-device-code-box');
+          const codeEl = el('code', 'gh-device-code', userCode);
+          codeEl.id = 'github-device-user-code';
+          const countdownEl = el('span', 'small muted gh-device-countdown', `Expires in ${M.formatEtaDuration(remainingSec)}`);
+          const copyOpenBtn = btn('Copy Code & Open GitHub ↗', async () => {
+            try {
+              await navigator.clipboard?.writeText(userCode);
+              window.EvoCopyFx?.flash?.(copyOpenBtn, 'Code Copied · Opening…', 'Copy Code & Open GitHub ↗');
+            } catch (_) {}
+            window.open(verifyUri, '_blank', 'noopener,noreferrer');
+          }, 'button primary');
+          codeBox.append(
+            el('span', 'small muted', 'Enter this one-time code on GitHub:'),
+            codeEl,
+            copyOpenBtn,
+            countdownEl
+          );
+          flowArea.replaceChildren(codeBox);
+          statusEl.textContent = `Open ${verifyUri} and enter ${userCode}.`;
+
+          deviceCountdownTimer = setInterval(() => {
+            remainingSec = Math.max(0, remainingSec - 1);
+            countdownEl.textContent = remainingSec > 0
+              ? `Expires in ${M.formatEtaDuration(remainingSec)}`
+              : 'Code expired — try again.';
+            if (remainingSec <= 0) stopDevicePolling();
+          }, 1000);
+
+          while (!controller.signal.aborted && remainingSec > 0) {
+            await new Promise(resolve => {
+              const t = setTimeout(resolve, Math.min(intervalSec * 1000, 15000));
+              controller.signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
+            });
+            if (controller.signal.aborted) return;
+            const poll = await rawApi('/auth/github/device/poll', { deviceFlowId: started.deviceFlowId }, controller.signal, 'POST');
+            if (controller.signal.aborted) return;
+            const st = String(poll?.status || 'PENDING').toUpperCase();
+            if (st === 'AUTHORIZED') {
+              stopDevicePolling();
+              if (poll.csrfToken) csrfToken = poll.csrfToken;
+              await refreshAuth({ notifyOnChange: true });
+              onSuccess?.('Signed in with GitHub');
+              return;
+            }
+            if (st === 'SLOW_DOWN') {
+              intervalSec = Number(poll.interval || intervalSec + 5);
+              continue;
+            }
+            if (st === 'EXPIRED' || st === 'DENIED' || st === 'ERROR') {
+              stopDevicePolling();
+              statusEl.textContent = poll.error || 'Device sign-in could not be completed.';
+              deviceBtn.disabled = false;
+              return;
+            }
+          }
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            stopDevicePolling();
+            statusEl.textContent = err.message || 'Could not start GitHub sign-in.';
+            deviceBtn.disabled = false;
+          }
         }
       }, 'gh-btn-github');
-      ghCta.append(octocatSvg(20), el('span', '', 'Continue with GitHub'));
-    }
-    if (!inDialog) ghCta.id = 'welcome-github-signin';
+      deviceBtn.id = 'github-device-start-btn';
+      deviceBtn.append(octocatSvg(20), el('span', '', 'Continue with GitHub'));
+      if (!inDialog) deviceBtn.id = 'welcome-github-signin';
 
-    function renderMode() {
-      // Header (compact in dialog, branded emblem in full-bleed Auth Gate)
-      if (!inDialog) {
-        const emblem = el('div', 'gh-card-emblem');
-        const logoImg = el('img', '');
-        logoImg.src = '/logo.svg';
-        logoImg.alt = '';
-        emblem.append(logoImg);
+      const patDisc = L().createDisclosure({
+        id: `${idPrefix}-pat-option`,
+        summary: 'Use a Personal Access Token instead',
+        open: false,
+        cls: 'gh-other-options'
+      });
+      patDisc.body.append(buildPatForm());
 
-        const titleText = !localOn
-          ? 'Sign in to Evo'
-          : mode === 'signup'
-            ? 'Create your workspace account'
-            : 'Sign in to Evo';
-        headSlot.replaceChildren(
-          emblem,
-          el('h1', 'gh-card-title', titleText),
-          mode === 'signup' && cfg.hasRegisteredUsers === false
-            ? el('span', 'gh-admin-bootstrap-pill', 'First account becomes workspace Admin')
-            : el('p', 'gh-card-sub', 'Architecture intelligence & verified evolution')
-        );
-      } else {
-        const titleEl = $('github-auth-title');
-        if (titleEl) {
-          titleEl.textContent = mode === 'signup' ? 'Create your workspace account' : 'Sign in to Evo';
-        }
-      }
-
-      // Minimal Email + Password form (ZERO 4-tab bar!)
-      formSlot.replaceChildren();
-      footerSlot.replaceChildren();
-      if (localOn) {
-        if (mode === 'signup') {
-          formSlot.append(buildLocalSignUpForm({
-            idPrefix,
-            cardEl: card,
-            cfg,
-            onSuccess: () => onSuccess?.('Workspace account created')
-          }));
-          const toggle = btn('Sign in', () => { mode = 'signin'; renderMode(); }, 'gh-link-btn');
-          toggle.dataset.authTab = 'signin';
-          footerSlot.append(el('span', '', 'Already have an account?'), toggle);
-        } else {
-          formSlot.append(buildLocalSignInForm({
-            idPrefix,
-            cardEl: card,
-            onSuccess: () => onSuccess?.('Signed in')
-          }));
-          const toggle = btn('Create an account', () => { mode = 'signup'; renderMode(); }, 'gh-link-btn');
-          toggle.dataset.authTab = 'signup';
-          footerSlot.append(el('span', '', 'New to Evo?'), toggle);
-        }
-      }
+      append(card,
+        !inDialog ? headSlot : null,
+        deviceBtn,
+        flowArea,
+        statusEl,
+        patDisc.el
+      );
+      return card;
     }
 
-    renderMode();
-
-    const divider = localOn ? append(el('div', 'gh-auth-divider'), el('span', '', 'or')) : null;
     append(card,
       !inDialog ? headSlot : null,
-      ghCta,
-      divider,
-      localOn ? formSlot : null,
-      localOn ? footerSlot : null,
-      otherDisc.el
+      buildPatForm()
     );
     return card;
   }

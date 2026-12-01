@@ -21,6 +21,19 @@ final class BeanMethodIngestion {
             "org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate");
     private static final Set<String> METADATA=Set.of(BEAN,"org.springframework.context.annotation.Primary",
             "org.springframework.context.annotation.Fallback","org.springframework.beans.factory.annotation.Qualifier");
+    private static final Set<String> COMPAT_NULLNESS_METADATA=Set.of(
+            "org.jspecify.annotations.Nullable",
+            "org.jspecify.annotations.NonNull",
+            "org.jspecify.annotations.NullMarked",
+            "org.jspecify.annotations.NullUnmarked",
+            "org.springframework.lang.Nullable",
+            "org.springframework.lang.NonNull",
+            "jakarta.annotation.Nullable",
+            "jakarta.annotation.Nonnull",
+            "javax.annotation.Nullable",
+            "javax.annotation.Nonnull");
+    private static final Pattern COMPAT_TYPE_USE_NULLNESS=Pattern.compile(
+            "@(?:org\\.jspecify\\.annotations\\.|org\\.springframework\\.lang\\.|jakarta\\.annotation\\.|javax\\.annotation\\.)?(?:Nullable|NonNull|Nonnull)\\b");
     // Only a declaration prefix is inspected, after removing captured annotation spans and
     // comments. Resolved return types come exclusively from the neutral frontend, never this grammar.
     private static final Pattern HEADER=Pattern.compile("^\\s*((?:(?:public|protected|private|static|final|synchronized|strictfp)\\s+)*)"
@@ -51,9 +64,11 @@ final class BeanMethodIngestion {
                     &&source.annotations(id).stream().allMatch(a -> a.name().filter(n -> METADATA.contains(n)||CONDITIONS.contains(n)
                             || (compat && (n.equals("org.springframework.core.annotation.Order")
                             || n.equals("org.springframework.context.annotation.Lazy")
-                            || n.equals("org.springframework.boot.autoconfigure.condition.ConditionalOnExpression")))).isPresent());
+                            || n.equals("org.springframework.boot.autoconfigure.condition.ConditionalOnExpression")
+                            || COMPAT_NULLNESS_METADATA.contains(n)))).isPresent());
             String header=declaration.spelling();
             for(var annotation:source.annotations(id))header=header.replace(annotation.use().spelling()," ");
+            if (compat) header=COMPAT_TYPE_USE_NULLNESS.matcher(header).replaceAll(" ");
             header=header.replaceAll("(?s)/\\*.*?\\*/|//[^\\r\\n]*"," ").stripLeading();
             var matcher=HEADER.matcher(header);boolean syntax=!declaration.spelling().contains("\\u")&&matcher.find();
             boolean staticMethod=syntax&&Arrays.asList(matcher.group(1).strip().split("\\s+")).contains("static");

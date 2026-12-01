@@ -77,6 +77,16 @@ class GitHubRestClientTest {
         var branchUrl = GitHubCoordinates.parse("https://github.com/acme/service/tree/feature/arch-v2");
         assertEquals(Optional.of("feature/arch-v2"), branchUrl.ref());
 
+        var hostPrefixed = GitHubCoordinates.parse("github.com/acme/service/");
+        assertEquals("https://github.com/acme/service", hostPrefixed.canonicalCloneUrl());
+
+        var trailingSlash = GitHubCoordinates.parse("acme/service/");
+        assertEquals("acme/service", trailingSlash.fullName());
+
+        var blobUrl = GitHubCoordinates.parse("https://github.com/acme/service/blob/main/README.md");
+        assertEquals("acme/service", blobUrl.fullName());
+        assertEquals(Optional.of("main"), blobUrl.ref());
+
         // Host allowlist & SSRF rejection
         assertThrows(IllegalArgumentException.class, () -> GitHubCoordinates.parse("https://127.0.0.1/acme/demo"));
         assertThrows(IllegalArgumentException.class, () -> GitHubCoordinates.parse("https://evil.example.com/acme/demo"));
@@ -221,6 +231,22 @@ class GitHubRestClientTest {
             assertEquals(1, patchHits.get());
         } finally {
             server.stop(0);
+        }
+    }
+
+    @Test
+    void disablingAmbientHostTokensBlocksEnvAndGhCliFallback() {
+        var env = Map.of(
+                "EVO_GITHUB_TOKEN", "ghp_evo_env_token_1234567890",
+                "GITHUB_TOKEN", "ghp_gh_env_token_1234567890");
+        try (var broker = new GitHubTokenBroker(env::get, host -> Optional.of("gho_cli_token_1234567890"))) {
+            assertTrue(broker.isAmbientHostTokensEnabled());
+            assertTrue(broker.resolve("github.com").isPresent());
+
+            broker.setAmbientHostTokensEnabled(false);
+            assertFalse(broker.isAmbientHostTokensEnabled());
+            assertTrue(broker.resolve("github.com").isEmpty(),
+                    "Ambient env and gh CLI tokens must not resolve when disabled");
         }
     }
 }

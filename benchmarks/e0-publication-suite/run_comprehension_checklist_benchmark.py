@@ -945,15 +945,54 @@ def evaluate_variant_suite(
     repo_root: Path | None = None,
     strict_cross_family: bool = True,
 ) -> dict[str, Any]:
-    """Evaluates a single system variant across a question suite."""
+    """Evaluates a single system variant across a closed assigned question manifest."""
     for q in questions:
         validate_checklist(q)
 
-    agg = aggregate_cross_family_judges(judge_evaluations, strict_cross_family=strict_cross_family)
-
     q_by_id = {q.question_id: q for q in questions}
+    q_dispositions: dict[str, str] = {}
+    disposition_counts = {"EVALUATED": 0, "TIMEOUT": 0, "EMPTY": 0, "UNANSWERED": 0}
+    evaluated_qids: set[str] = set()
+
+    for q in questions:
+        ans_rec = answers_by_qid.get(q.question_id)
+        if not ans_rec:
+            q_dispositions[q.question_id] = "UNANSWERED"
+            disposition_counts["UNANSWERED"] += 1
+            continue
+        status_str = str(ans_rec.get("status", "")).strip().upper()
+        if status_str == "TIMEOUT" or ans_rec.get("timed_out") is True:
+            q_dispositions[q.question_id] = "TIMEOUT"
+            disposition_counts["TIMEOUT"] += 1
+            continue
+        ans_text = str(ans_rec.get("answer", "")).strip()
+        if not ans_text:
+            q_dispositions[q.question_id] = "EMPTY"
+            disposition_counts["EMPTY"] += 1
+            continue
+        q_dispositions[q.question_id] = "EVALUATED"
+        disposition_counts["EVALUATED"] += 1
+        evaluated_qids.add(q.question_id)
+
+    relevant_evals = [ev for ev in judge_evaluations if ev.question_id in evaluated_qids]
+    agg = (
+        aggregate_cross_family_judges(relevant_evals, strict_cross_family=strict_cross_family)
+        if relevant_evals
+        else {
+            "judges": [],
+            "model_families": [],
+            "judge_overall_pct": {},
+            "overall_pct": 0.0,
+            "judge_stddev_pct": 0.0,
+            "mean_per_question_judge_stddev_pct": 0.0,
+            "meets_stddev_target": False,
+            "error_taxonomy_rates_pct": {k: 0.0 for k in ERROR_TAXONOMY},
+            "per_question": {},
+        }
+    )
+
     tags_by_qid: dict[str, list[str]] = {}
-    for ev in judge_evaluations:
+    for ev in relevant_evals:
         tags_by_qid.setdefault(ev.question_id, []).extend(ev.validated_response.get("error_tags", []))
 
     edit_bias_hits = 0
@@ -961,9 +1000,21 @@ def evaluate_variant_suite(
     valid_cites = 0
     config_only_correct = 0
     config_only_total = 0
+    closed_scores: list[float] = []
 
     for q in questions:
-        ans_rec = answers_by_qid.get(q.question_id, {})
+        disp = q_dispositions[q.question_id]
+        if disp == "EVALUATED" and q.question_id in agg["per_question"]:
+            closed_scores.append(float(agg["per_question"][q.question_id]["mean_pct"]))
+        else:
+            closed_scores.append(0.0)
+
+        if q.config_only_expected:
+            config_only_total += 1
+        if disp != "EVALUATED":
+            continue
+
+        ans_rec = answers_by_qid[q.question_id]
         ans_text = str(ans_rec.get("answer", ""))
         gate_decision = None
         if isinstance(ans_rec.get("preEditConfigGate"), dict):
@@ -977,7 +1028,6 @@ def evaluate_variant_suite(
         if eb["edit_bias"]:
             edit_bias_hits += 1
         if q.config_only_expected:
-            config_only_total += 1
             if not eb["edit_bias"] and (
                 gate_decision == "CONFIG_ONLY_RESOLUTION"
                 or (q.expected_config_key and q.expected_config_key.lower() in ans_text.lower())
@@ -994,13 +1044,23 @@ def evaluate_variant_suite(
         valid_cites += cit["valid_citations"]
 
     n_q = max(1, len(questions))
-    edit_bias_rate_pct = round((edit_bias_hits / n_q) * 100.0, 2)
+    closed_overall_pct = round(statistics.fmean(closed_scores), 2) if closed_scores else 0.0
+    completed_only_pct = agg["overall_pct"]
+    answered_count = disposition_counts["EVALUATED"]
+    edit_bias_rate_pct = round((edit_bias_hits / max(1, answered_count)) * 100.0, 2) if answered_count > 0 else 0.0
     citation_validity_pct = round((valid_cites / total_cites) * 100.0, 2) if total_cites > 0 else 0.0
     dkb_parity_count = sum(1 for qid, row in agg["per_question"].items() if qid in q_by_id and row["mean_pct"] >= 80.0)
 
     return {
         "question_count": len(questions),
-        "overall_pct": agg["overall_pct"],
+        "assigned_question_count": len(questions),
+        "answered_question_count": answered_count,
+        "unanswered_count": disposition_counts["UNANSWERED"] + disposition_counts["EMPTY"],
+        "timeout_count": disposition_counts["TIMEOUT"],
+        "dispositions": disposition_counts,
+        "question_dispositions": q_dispositions,
+        "overall_pct": closed_overall_pct,
+        "completed_only_overall_pct": completed_only_pct,
         "judge_stddev_pct": agg["judge_stddev_pct"],
         "mean_per_question_judge_stddev_pct": agg["mean_per_question_judge_stddev_pct"],
         "meets_stddev_target": agg["meets_stddev_target"],
@@ -1032,9 +1092,8 @@ def evaluate_paired_tier2(
     repo_root: Path | None = None,
     strict_cross_family: bool = True,
 ) -> dict[str, Any]:
-    """Computes paired Raw File/Grep vs Evo MCP metrics on the exact same backbone LLM,
-    including Overall delta (pp), relative Edit Bias reduction %, Citation Validity delta,
-    per-language breakdown, and isolated holdout-split metrics.
+    """Computes paired Raw File/Grep vs Evo MCP metrics over the full closed manifest,
+    preserving unanswered/timeout questions in the primary denominator while also reporting complete pairs.
     """
     raw_res = evaluate_variant_suite(
         questions, raw_answers, raw_evals, skg_file_lines, repo_root, strict_cross_family
@@ -1053,14 +1112,36 @@ def evaluate_paired_tier2(
     else:
         edit_bias_rel_reduction_pct = 0.0
 
-    # Per-language paired breakdown
+    # Complete-pair sensitivity slice (questions evaluated on BOTH sides)
+    complete_qids = [
+        q.question_id
+        for q in questions
+        if raw_res["question_dispositions"].get(q.question_id) == "EVALUATED"
+        and evo_res["question_dispositions"].get(q.question_id) == "EVALUATED"
+        and q.question_id in raw_res["per_question"]
+        and q.question_id in evo_res["per_question"]
+    ]
+    raw_complete_pct = round(
+        statistics.fmean(raw_res["per_question"][qid]["mean_pct"] for qid in complete_qids), 2
+    ) if complete_qids else 0.0
+    evo_complete_pct = round(
+        statistics.fmean(evo_res["per_question"][qid]["mean_pct"] for qid in complete_qids), 2
+    ) if complete_qids else 0.0
+
+    # Per-language paired breakdown (closed denominator: missing/timeout = 0.0%)
     langs = sorted({q.language for q in questions})
     by_language: dict[str, dict[str, Any]] = {}
     for lang in langs:
         sub_qs = [q for q in questions if q.language == lang]
-        sub_qids = {q.question_id for q in sub_qs}
-        sub_raw_pct = statistics.fmean(raw_res["per_question"][qid]["mean_pct"] for qid in sub_qids)
-        sub_evo_pct = statistics.fmean(evo_res["per_question"][qid]["mean_pct"] for qid in sub_qids)
+        sub_qids = [q.question_id for q in sub_qs]
+        sub_raw_pct = statistics.fmean(
+            raw_res["per_question"][qid]["mean_pct"] if qid in raw_res["per_question"] else 0.0
+            for qid in sub_qids
+        )
+        sub_evo_pct = statistics.fmean(
+            evo_res["per_question"][qid]["mean_pct"] if qid in evo_res["per_question"] else 0.0
+            for qid in sub_qids
+        )
         by_language[lang] = {
             "questions": len(sub_qs),
             "raw_overall_pct": round(sub_raw_pct, 2),
@@ -1108,6 +1189,12 @@ def evaluate_paired_tier2(
             "edit_bias_relative_reduction_pct": edit_bias_rel_reduction_pct,
             "citation_validity_delta_pp": citation_delta_pp,
             "evo_meets_stddev_target": evo_res["meets_stddev_target"],
+        },
+        "complete_pairs": {
+            "question_count": len(complete_qids),
+            "raw_overall_pct": raw_complete_pct,
+            "evo_overall_pct": evo_complete_pct,
+            "delta_pp": round(evo_complete_pct - raw_complete_pct, 2),
         },
         "by_language": by_language,
         "holdout_only": holdout_summary,
@@ -1437,16 +1524,14 @@ def main(argv: list[str] | None = None) -> int:
         report = {"schema": SCHEMA, "execution_mode": "LIVE_EVALUATION"}
         if args.tier1_answers and t1_evals:
             t1_ans = _load_jsonl_by_id(args.tier1_answers)
-            t1_present = [q for q in t1_qs if q.question_id in t1_ans]
             report["tier1_chinthareddy_45"] = evaluate_variant_suite(
-                t1_present, t1_ans, t1_evals, skg_manifest, args.repo_root, strict_cross_family=True
+                t1_qs, t1_ans, t1_evals, skg_manifest, args.repo_root, strict_cross_family=True
             )
         if args.tier2_raw_answers and args.tier2_evo_answers and t2_raw_evals and t2_evo_evals:
             t2_raw = _load_jsonl_by_id(args.tier2_raw_answers)
             t2_evo = _load_jsonl_by_id(args.tier2_evo_answers)
-            t2_present = [q for q in t2_qs if q.question_id in t2_raw and q.question_id in t2_evo]
             report["tier2_repoprobe_polyglot"] = evaluate_paired_tier2(
-                t2_present, t2_raw, t2_evo, t2_raw_evals, t2_evo_evals, skg_manifest, args.repo_root, strict_cross_family=True
+                t2_qs, t2_raw, t2_evo, t2_raw_evals, t2_evo_evals, skg_manifest, args.repo_root, strict_cross_family=True
             )
 
     md = render_markdown_report(report)

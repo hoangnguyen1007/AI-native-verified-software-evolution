@@ -147,9 +147,43 @@ class TreeSitterSourceFrontendTest {
     }
 
     @Test
+    void protobufCustomOptionsPreserveRpcAndExtensionSourceEvidence() throws Exception {
+        String source = """
+                syntax = "proto3";
+                package optionsdemo;
+                import "google/protobuf/descriptor.proto";
+                extend .google.protobuf.MethodOptions {
+                  optional string audit_label = 51001 [deprecated = true];
+                }
+                message Input {}
+                message Output {}
+                service Reader {
+                  rpc Read(Input) returns (Output) { option (audit_label) = "read"; }
+                }
+                """;
+        var facts = new ArrayList<TreeSitterSourceFrontend.Fact>();
+        var result = new TreeSitterSourceFrontend().parse("protobuf", source.getBytes(StandardCharsets.UTF_8),
+                facts::add, () -> false);
+        assertEquals(0, result.errors());
+        assertTrue(facts.stream().noneMatch(TreeSitterSourceFrontend.Fact::recovered));
+        var extension = facts.stream().filter(f -> f.nodeKind().equals("extension_field")).findFirst().orElseThrow();
+        assertEquals(".google.protobuf.MethodOptions", extension.attributes().get("extensionTargetSyntax"));
+        assertEquals("optionsdemo.audit_label", extension.attributes().get("qualifiedName"));
+        assertEquals("51001", extension.attributes().get("numberSyntax"));
+        assertEquals("optional string audit_label = 51001 [deprecated = true];",
+                source.substring(extension.span().start(), extension.span().end()));
+        var rpc = facts.stream().filter(f -> f.category().equals("RPC_METHOD")).findFirst().orElseThrow();
+        assertEquals("Input", rpc.attributes().get("requestType"));
+        assertEquals("Output", rpc.attributes().get("responseType"));
+    }
+
+    @Test
     void incompleteAndUnknownProtobufSyntaxRetainsRecoveredFactsAndCancellation() throws Exception {
         for (String source : List.of("message Open { string id=1;",
-                "message Healthy {} extend Unknown { optional string field=1; }", "message Healthy {} /* unclosed",
+                "message Healthy {} extend Unknown { optional string field=; }",
+                "message Healthy {} extend Unknown { optional group Legacy = 16 { optional string field = 1; } }",
+                "message Healthy {} extend Unknown { optional string field = 19000; }",
+                "message Healthy {} /* unclosed",
                 "message Invalid {string field=;}")) {
             var facts = new ArrayList<TreeSitterSourceFrontend.Fact>();
             var summary = new TreeSitterSourceFrontend().parse("protobuf", source.getBytes(StandardCharsets.UTF_8),

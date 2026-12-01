@@ -29,6 +29,10 @@ inputs:
     description: Fail the job if MUST-severity ERROR policy findings exist.
     required: false
     default: "true"
+  fail-on-partial:
+    description: Fail the job if analysis state ends as PARTIAL instead of SUCCEEDED.
+    required: false
+    default: "false"
   upload-sarif:
     description: Upload SARIF 2.1.0 results to GitHub Code Scanning.
     required: false
@@ -65,6 +69,7 @@ runs:
         INPUT_PROFILE: ${{ inputs.projection-profile }}
         INPUT_MIN_SCORE: ${{ inputs.min-score }}
         INPUT_FAIL_MUST: ${{ inputs.fail-on-must-errors }}
+        INPUT_FAIL_PARTIAL: ${{ inputs.fail-on-partial }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
       run: |
         set -euo pipefail
@@ -137,35 +142,58 @@ runs:
         done
 
         GRAPH_ID=$(echo "$JOB_JSON" | jq -r '.data.result.graph')
-        CONTEXT_ID=$(echo "$JOB_JSON" | jq -r '.data.result.contexts[] | select(startswith("analysis:"))' | head -n1)
+        CONTEXT_ID=$(echo "$JOB_JSON" | jq -r '.data.result.contexts[]? | select(startswith("analysis:"))' | head -n1)
         CONTEXT_ID="${CONTEXT_ID:-$(echo "$JOB_JSON" | jq -r '.data.result.snapshot')}"
-        REPORT_ID=$(echo "$JOB_JSON" | jq -r '.data.result.reports[0] // empty')
         echo "graph_digest=${GRAPH_ID}" >> "$GITHUB_OUTPUT"
 
         SCORE_JSON=$(curl -fsS -X POST "${EVO_URL}/api/v1/graphs/${GRAPH_ID}/architecture-score" \
           -H 'Content-Type: application/json' -H 'Accept: application/json' \
           "${AUTH_HEADER[@]}" -d "$(jq -n --arg ctx "$CONTEXT_ID" '{context: $ctx}')")
-        SCORE=$(echo "$SCORE_JSON" | jq -r '.data.score // 0')
+        SCORE_RAW=$(echo "$SCORE_JSON" | jq -r '.data.score // empty')
+        SCORE_STATUS=$(echo "$SCORE_JSON" | jq -r '.data.status // "UNKNOWN"')
+        SCORE="${SCORE_RAW:-0}"
         echo "score=${SCORE}" >> "$GITHUB_OUTPUT"
-        echo "Evo Score v2=${SCORE}, Graph=${GRAPH_ID}"
+        echo "Evo Score v2=${SCORE_RAW:-WITHHELD} (${SCORE_STATUS}), Graph=${GRAPH_ID}"
 
         curl -fsS "${EVO_URL}/api/v1/analysis/jobs/${JOB_ID}/sarif?download=1" \
           "${AUTH_HEADER[@]}" -o "$INPUT_SARIF_FILE"
 
         MUST_ERRORS=0
-        if [ -n "$REPORT_ID" ]; then
-          FINDINGS_JSON=$(curl -fsS -X POST "${EVO_URL}/api/v1/graphs/${GRAPH_ID}/reports/${REPORT_ID}/findings" \
-            -H 'Content-Type: application/json' -H 'Accept: application/json' \
-            "${AUTH_HEADER[@]}" -d '{"arguments":{},"page":{"size":100}}')
-          MUST_ERRORS=$(echo "$FINDINGS_JSON" | jq '[.data.items[]? | select(.result.classification=="MUST" and .result.rule.header.severity=="ERROR")] | length')
-        fi
+        for REPORT_ID in $(echo "$JOB_JSON" | jq -r '.data.result.reports[]? // empty'); do
+          CURSOR=""
+          while true; do
+            if [ -n "$CURSOR" ]; then
+              PAGE_PAYLOAD=$(jq -n --arg cur "$CURSOR" '{arguments:{},page:{size:100,cursor:$cur}}')
+            else
+              PAGE_PAYLOAD='{"arguments":{},"page":{"size":100}}'
+            fi
+            FINDINGS_JSON=$(curl -fsS -X POST "${EVO_URL}/api/v1/graphs/${GRAPH_ID}/reports/${REPORT_ID}/findings" \
+              -H 'Content-Type: application/json' -H 'Accept: application/json' \
+              "${AUTH_HEADER[@]}" -d "$PAGE_PAYLOAD")
+            PAGE_MUST=$(echo "$FINDINGS_JSON" | jq '[.data.items[]? | select(.result.classification=="MUST" and ((.result.rule.severity // .result.rule.header.severity)=="ERROR"))] | length')
+            MUST_ERRORS=$((MUST_ERRORS + PAGE_MUST))
+            CURSOR=$(echo "$FINDINGS_JSON" | jq -r '.data.continuation // empty')
+            if [ -z "$CURSOR" ]; then
+              break
+            fi
+          done
+        done
 
+        if [ "$INPUT_FAIL_PARTIAL" = "true" ] && [ "$STATE" = "PARTIAL" ]; then
+          echo "::error::Evo quality gate failed: analysis completed with PARTIAL coverage and fail-on-partial=true."
+          exit 1
+        fi
         if [ "$INPUT_FAIL_MUST" = "true" ] && [ "$MUST_ERRORS" -gt 0 ]; then
           echo "::error::Evo quality gate failed: ${MUST_ERRORS} MUST ERROR findings."
           exit 1
         fi
-        awk -v s="$SCORE" -v m="$INPUT_MIN_SCORE" 'BEGIN { exit (s + 0 >= m + 0) ? 0 : 1 }' \
-          || { echo "::error::Evo quality gate failed: Score v2 (${SCORE}) < ${INPUT_MIN_SCORE}."; exit 1; }
+        if [ -z "$SCORE_RAW" ]; then
+          awk -v m="$INPUT_MIN_SCORE" 'BEGIN { exit (m + 0 > 0) ? 1 : 0 }' \
+            || { echo "::error::Evo quality gate failed: Score v2 is ${SCORE_STATUS} (withheld) < ${INPUT_MIN_SCORE}."; exit 1; }
+        else
+          awk -v s="$SCORE_RAW" -v m="$INPUT_MIN_SCORE" 'BEGIN { exit (s + 0 >= m + 0) ? 0 : 1 }' \
+            || { echo "::error::Evo quality gate failed: Score v2 (${SCORE_RAW}) < ${INPUT_MIN_SCORE}."; exit 1; }
+        fi
 
     - name: Upload SARIF to GitHub Code Scanning
       if: always() && inputs.upload-sarif == 'true' && hashFiles(inputs.sarif-file) != ''

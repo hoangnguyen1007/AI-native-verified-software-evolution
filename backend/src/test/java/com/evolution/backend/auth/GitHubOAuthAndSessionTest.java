@@ -644,6 +644,19 @@ class GitHubOAuthAndSessionTest {
         return null;
     }
 
+    @Test
+    void configFromEnvironmentSupportsDockerComposeEnvNames() {
+        var env = Map.of(
+                "EVO_MULTI_USER", "true",
+                "GITHUB_CLIENT_ID", "client_id_demo_123",
+                "GITHUB_CLIENT_SECRET", "client_secret_demo_456");
+        var cfg = GitHubOAuthService.Config.fromEnvironment(env::get, k -> null);
+        assertTrue(cfg.multiUserMode());
+        assertEquals("client_id_demo_123", cfg.clientId());
+        assertEquals("client_secret_demo_456", cfg.clientSecret());
+        assertTrue(cfg.oauthWebEnabled());
+    }
+
     private static String extractDataString(String json, String field) {
         var root = GraphJson.object(GraphJson.read(json, GraphJson.Limits.defaults()));
         var data = GraphJson.object(root.get("data"));

@@ -934,10 +934,26 @@ public final class ArchitectureQueryApi {
             if (cancelled.getAsBoolean())
                 throw new Failure(409, "REQUEST_CANCELLED");
             var input = QueryJson.object(decode(body, contentType),
-                    "setup", "idempotencyKey", "force", "mode", "ref", "projectionProfile");
+                    "setup", "idempotencyKey", "force", "mode", "analysisProfile", "ref", "projectionProfile");
             if (input.containsKey("force") && !(input.get("force") instanceof Boolean))
                 throw new IllegalArgumentException("Expected boolean force");
-            var mode = input.containsKey("mode") ? AnalysisMode.parse(QueryJson.text(input, "mode")) : AnalysisMode.FULL;
+            AnalysisMode mode = AnalysisMode.FULL;
+            boolean hasMode = input.containsKey("mode") && input.get("mode") != null
+                    && !QueryJson.text(input, "mode").isBlank();
+            boolean hasProfile = input.containsKey("analysisProfile") && input.get("analysisProfile") != null
+                    && !QueryJson.text(input, "analysisProfile").isBlank();
+            if (hasMode && hasProfile) {
+                var parsedMode = AnalysisMode.parse(QueryJson.text(input, "mode"));
+                var parsedProfile = AnalysisMode.parse(QueryJson.text(input, "analysisProfile"));
+                if (parsedMode != parsedProfile) {
+                    throw new IllegalArgumentException("Conflicting mode and analysisProfile");
+                }
+                mode = parsedMode;
+            } else if (hasProfile) {
+                mode = AnalysisMode.parse(QueryJson.text(input, "analysisProfile"));
+            } else if (hasMode) {
+                mode = AnalysisMode.parse(QueryJson.text(input, "mode"));
+            }
             var ref = QueryJson.optionalText(input, "ref");
             var projectionProfile = AnalysisJobApi.parseProjectionProfile(input);
             String setupId = QueryJson.text(input, "setup");
@@ -1798,10 +1814,11 @@ public final class ArchitectureQueryApi {
         var res = view.result().orElseThrow(() -> new Failure(409, "JOB_NOT_FINISHED"));
         var graphId = res.graph().orElseThrow(() -> new Failure(409, "JOB_NOT_FINISHED"));
         var graph = load(graphId);
-        Optional<PublishedReports.Report> reportOpt = res.reports().isEmpty()
-                ? Optional.empty()
-                : reports.get(res.reports().getFirst());
-        var exported = com.evolution.backend.github.SarifExporter.exportComprehensive(graph, reportOpt);
+        var jobReports = res.reports().stream()
+                .map(reports::get)
+                .flatMap(Optional::stream)
+                .toList();
+        var exported = com.evolution.backend.github.SarifExporter.exportComprehensive(graph, jobReports);
         var headers = new LinkedHashMap<String, List<String>>();
         headers.put("Content-Type", List.of("application/sarif+json; charset=utf-8"));
         headers.put("X-Evo-Sarif-Digest", List.of(exported.sarifDigest().value()));
@@ -2074,6 +2091,8 @@ public final class ArchitectureQueryApi {
                 "The requested project or setup has no published graph snapshot.";
             case "CONVERSATION_GRAPH_MISMATCH" ->
                 "The requested conversation belongs to a different graph snapshot.";
+            case "CONVERSATION_SCOPE_MISMATCH" ->
+                "The requested conversation belongs to a different analysis context or finding.";
             case "LOCAL_CHECKOUT_DISABLED_IN_MULTI_USER" ->
                 "Host local filesystem checkouts are disabled for OAuth users in multi-user mode.";
             case "SCIP_SHA256_MISMATCH" ->
@@ -3160,7 +3179,11 @@ public final class ArchitectureQueryApi {
                 throw new Failure(503, "CONVERSATION_STORE_UNAVAILABLE");
             }
             try {
-                chatStore.verifyAccess(ownerUserId, input.conversationId().orElseThrow(), graphId.value());
+                var conversation = chatStore.verifyAccess(ownerUserId, input.conversationId().orElseThrow(), graphId.value());
+                if (!conversation.contextId().equals(input.context())
+                        || !conversation.findingId().equals(input.finding().map(ref -> ref.identity().value()))) {
+                    throw new Failure(409, "CONVERSATION_SCOPE_MISMATCH");
+                }
             } catch (ChatConversationStore.NotFoundException missing) {
                 throw new Failure(404, "CONVERSATION_NOT_FOUND");
             } catch (ChatConversationStore.AccessDeniedException denied) {
@@ -3199,7 +3222,8 @@ public final class ArchitectureQueryApi {
                         assistantContent,
                         result.evidence(),
                         result.agentTrace(),
-                        result.resolvedCitations(),
+                        result.resolvedCitations().stream()
+                                .filter(citation -> result.citations().contains(citation.id())).toList(),
                         promptCacheMetrics,
                         Optional.of(result.evidenceIdentity().value()),
                         modelId,
@@ -3225,9 +3249,13 @@ public final class ArchitectureQueryApi {
         var model = architectureChat;
         boolean offTopic = ArchitectureChat.directlyOutOfScope(input);
         boolean hasConsentedModel = model != null && (!model.provider().remote() || input.allowRemote());
+        var conversationalReply = (input.reviewer() || (hasConsentedModel && !input.evidenceOnly()))
+                ? Optional.<ArchitectureChatOverview.Answer>empty()
+                : ArchitectureChatTurn.conversation(input);
         boolean shortCircuitOverview = ArchitectureChatOverview.shouldShortCircuitLocal(
                 input.question(), hasConsentedModel, input.evidenceOnly());
-        if (!offTopic && !shortCircuitOverview && !input.evidenceOnly() && model != null && model.provider().remote()
+        if (!offTopic && conversationalReply.isEmpty() && !shortCircuitOverview && !input.evidenceOnly()
+                && model != null && model.provider().remote()
                 && !input.allowRemote())
             throw new Failure(403, "CHAT_CONSENT_REQUIRED");
         var guard = ArchitectureQueryService.operationalGuard(cancelled,
@@ -3248,6 +3276,11 @@ public final class ArchitectureQueryApi {
         if (offTopic) {
             return ArchitectureChat.Result.offTopic(ArchitectureChat.pin(input, partition, graphId),
                     input.question(), Optional.empty());
+        }
+        if (conversationalReply.isPresent()) {
+            var empty = new ArchitectureChat.Context(ArchitectureChat.pin(input, partition, graphId),
+                    List.of(), List.of(), List.of());
+            return ArchitectureChat.Result.overview(empty, conversationalReply.orElseThrow());
         }
         if (listener != null)
             listener.onStage("Retrieving snapshot evidence…");
@@ -3279,7 +3312,7 @@ public final class ArchitectureQueryApi {
             return ArchitectureChat.Result.overview(context,
                     ArchitectureChatOverview.render(input.question(), context));
         if (model == null || input.evidenceOnly())
-            return ArchitectureChat.Result.local(context, model != null);
+            return localArchitectureChat(input, context, queries, partition);
         try {
             if (input.agentic() && !model.settings().jsonMode()) {
                 var agentResult = ArchitectureAgent.run(model, input, context, queries, reports,
@@ -3296,12 +3329,35 @@ public final class ArchitectureQueryApi {
                         Optional.of(completion.receipt()));
             return ArchitectureChat.Result.advice(context, completion);
         } catch (ArchitectureChatModel.Rejected rejected) {
+            if (!input.reviewer() && rejected.reason == ArchitectureChatModel.Failure.CHAT_PROVIDER_UNAVAILABLE
+                    && guard.get() == StopReason.NONE) {
+                var limitations = new ArrayList<>(context.limitations());
+                limitations.add(ArchitectureChatTurn.isVietnamese(input.question())
+                        ? "Model đang không kết nối được. Đây là kết quả tra cứu cục bộ."
+                        : "The model is unreachable. This reply uses local snapshot evidence.");
+                return localArchitectureChat(input, new ArchitectureChat.Context(context.pin(), context.evidence(),
+                        List.copyOf(limitations), context.sources()), queries, partition);
+            }
             int status = switch (rejected.reason) {
                 case CHAT_INVALID_MODEL_OUTPUT, CHAT_PROVIDER_UNAVAILABLE -> 502;
                 case CHAT_BUSY, CHAT_RESOURCE_LIMIT -> 503;
             };
             throw new Failure(status, rejected.reason.name());
         }
+    }
+
+    private static ArchitectureChat.Result localArchitectureChat(ArchitectureChat.Input input,
+            ArchitectureChat.Context context, ArchitectureQueryService queries, KnowledgeGraph.Context partition) {
+        String retrievalQuestion = ArchitectureChatTurn.retrievalQuestion(input);
+        if (ArchitectureChatOverview.matches(input.question()))
+            return ArchitectureChat.Result.overview(context, ArchitectureChatOverview.render(input.question(), context));
+        if (!ArchitectureChatOverview.requestsChange(input.question())
+                && (ArchitectureChatTurn.sourceTarget(retrievalQuestion).isPresent()
+                        || ArchitectureChatTurn.requestsFiles(input.question()))) {
+            return ArchitectureChatTurn.files(input, retrievalQuestion, context, queries.graph());
+        }
+        return ArchitectureChat.Result.overview(context, ArchitectureChatOverview.synthesize(
+                input.question(), retrievalQuestion, input.mode(), context, queries, partition));
     }
 
     private KnowledgeGraph load(ContentDigest identity) {

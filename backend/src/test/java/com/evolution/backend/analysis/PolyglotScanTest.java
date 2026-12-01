@@ -555,8 +555,10 @@ class PolyglotScanTest {
                 "syntax=\"proto3\"; package shared; message SharedReq { string id = 1; } message SharedReply {}\n");
         Files.writeString(source.resolve("proto/orders.proto"),
                 "syntax=\"proto3\"; package svc; import \"common.proto\";\n"
+                        + "import \"google/protobuf/descriptor.proto\";\n"
+                        + "extend google.protobuf.MethodOptions { optional string audit_label = 51001; }\n"
                         + "service OrderSvc {\n"
-                        + "  rpc Place(shared.SharedReq) returns (shared.SharedReply);\n"
+                        + "  rpc Place(shared.SharedReq) returns (shared.SharedReply) { option (audit_label) = \"place\"; }\n"
                         + "  rpc External(.absent.UnknownMsg) returns (shared.SharedReply);\n"
                         + "}\n");
 
@@ -569,6 +571,8 @@ class PolyglotScanTest {
             var scan = new PolyglotScan();
             var result = scan.run("dual", intake, readiness, EvidenceContext.forSnapshot(snapshot.identity()),
                     Optional.empty(), directory.resolve("dual-work"), () -> false);
+            assertFalse(result.syntax().failures().containsKey("protobuf:SYNTAX_ERROR"));
+            assertTrue(result.gaps().stream().anyMatch(g -> g.reasonCode().equals("PROTOBUF_GENERATOR_REQUIRED")));
             var input = new CanonicalGraphInput(new RepositoryInputs(snapshot, Map.of()), Optional.empty(),
                     Optional.empty(), List.of(), List.of(), result.gaps());
             var snapshots = directory.resolve("dual-snapshots");
