@@ -258,6 +258,49 @@ public final class StarterAutoConfigSatReasoner {
     }
 
     /**
+     * Passively indexes non-class classpath resources (normalized without leading {@code /}) from
+     * JAR archives and class output directories without invoking {@code ClassLoader}.
+     */
+    public static Set<String> indexClasspathResourcesPassively(List<Path> classpathEntries) throws IOException {
+        Objects.requireNonNull(classpathEntries, "classpathEntries");
+        var resources = new HashSet<String>(4096);
+        for (Path entry : classpathEntries) {
+            if (entry == null || !Files.exists(entry)) {
+                continue;
+            }
+            if (Files.isDirectory(entry)) {
+                try (var walk = Files.walk(entry)) {
+                    walk.filter(Files::isRegularFile).forEach(file -> {
+                        String rel = entry.relativize(file).toString().replace('\\', '/');
+                        while (rel.startsWith("/")) rel = rel.substring(1);
+                        if (!rel.isEmpty() && !rel.endsWith(".class")) {
+                            resources.add(rel);
+                        }
+                    });
+                }
+            } else if (Files.isRegularFile(entry) && entry.getFileName().toString().endsWith(".jar")) {
+                try (var zip = new ZipFile(entry.toFile(), StandardCharsets.UTF_8)) {
+                    var entries = zip.entries();
+                    while (entries.hasMoreElements()) {
+                        ZipEntry ze = entries.nextElement();
+                        if (ze.isDirectory()) {
+                            continue;
+                        }
+                        String name = ze.getName().replace('\\', '/');
+                        while (name.startsWith("/")) name = name.substring(1);
+                        if (!name.isEmpty() && !name.endsWith(".class")) {
+                            resources.add(name);
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // Best-effort archive resource scan
+                }
+            }
+        }
+        return Collections.unmodifiableSet(resources);
+    }
+
+    /**
      * Passively extracts user {@code @Bean} method declarations and standard framework registrar
      * markers (such as {@code @EnableScheduling}) directly from compiled {@code .class} bytes via ASM.
      */
@@ -357,6 +400,21 @@ public final class StarterAutoConfigSatReasoner {
             UserBeanInventory userBeans,
             Map<String, Set<String>> supertypesByType,
             List<String> beanNamesToClassify) {
+        return evaluateAutoConfigCohort(
+                scan, rootAutoConfigFqns, dimensions, passiveClasspathFqns, null,
+                Runtime.version().feature(), userBeans, supertypesByType, beanNamesToClassify);
+    }
+
+    public static CohortEvaluationResult evaluateAutoConfigCohort(
+            BytecodeAutoConfigScanner.ScanResult scan,
+            List<String> rootAutoConfigFqns,
+            List<Dimension> dimensions,
+            Set<String> passiveClasspathFqns,
+            Set<String> passiveClasspathResources,
+            int targetJavaFeatureVersion,
+            UserBeanInventory userBeans,
+            Map<String, Set<String>> supertypesByType,
+            List<String> beanNamesToClassify) {
         Objects.requireNonNull(scan, "scan");
         Objects.requireNonNull(rootAutoConfigFqns, "rootAutoConfigFqns");
         Objects.requireNonNull(dimensions, "dimensions");
@@ -439,8 +497,8 @@ public final class StarterAutoConfigSatReasoner {
             }
             for (var cond : cfg.conditions()) {
                 guard = guard.andWith(evalCondition3Valued(
-                        cond, null, passiveClasspathFqns, propDimMap, profileDims,
-                        userBeans, supertypesByType, priorBeans, beanTruth));
+                        cond, null, passiveClasspathFqns, passiveClasspathResources, targetJavaFeatureVersion,
+                        propDimMap, profileDims, userBeans, supertypesByType, priorBeans, beanTruth));
             }
             cfgTruth.put(cfg.classFqn(), guard);
 
@@ -448,8 +506,9 @@ public final class StarterAutoConfigSatReasoner {
                 Truth bTruth = guard;
                 for (var cond : bean.conditions()) {
                     bTruth = bTruth.andWith(evalCondition3Valued(
-                            cond, bean.returnTypeFqn(), passiveClasspathFqns, propDimMap, profileDims,
-                            userBeans, supertypesByType, priorBeans, beanTruth));
+                            cond, bean.returnTypeFqn(), passiveClasspathFqns, passiveClasspathResources,
+                            targetJavaFeatureVersion, propDimMap, profileDims, userBeans, supertypesByType,
+                            priorBeans, beanTruth));
                 }
                 String bId = ConeOfInfluenceSlicer.beanNodeId(bean);
                 beanTruth.put(bId, bTruth);
@@ -944,6 +1003,8 @@ public final class StarterAutoConfigSatReasoner {
             BytecodeAutoConfigScanner.ConditionAnnotation cond,
             String beanReturnType,
             Set<String> passiveClasspathFqns,
+            Set<String> passiveClasspathResources,
+            int targetJavaFeatureVersion,
             Map<String, Dimension> propDimMap,
             Set<String> profileDims,
             UserBeanInventory userBeans,
@@ -1032,8 +1093,89 @@ public final class StarterAutoConfigSatReasoner {
             return "ConditionalOnMissingBean".equals(simple) ? anyPresent.negate() : anyPresent;
         }
 
-        // Opaque custom @Conditional(...) / @ConditionalOnResource / @ConditionalOnWebApplication -> fail-closed UNKNOWN
+        if ("ConditionalOnJava".equals(simple)) {
+            if (targetJavaFeatureVersion <= 0) {
+                return Truth.U;
+            }
+            var values = cond.attributes().getOrDefault("value", List.of());
+            if (values.size() != 1) {
+                return Truth.U;
+            }
+            Integer requiredVersion = parseSpringJavaVersion(values.getFirst());
+            if (requiredVersion == null) {
+                return Truth.U;
+            }
+            var rangeVals = cond.attributes().getOrDefault("range", List.of("EQUAL_OR_NEWER"));
+            String rangeRaw = rangeVals.isEmpty() ? "EQUAL_OR_NEWER" : rangeVals.getFirst();
+            int dot = rangeRaw.lastIndexOf('.');
+            String range = dot >= 0 ? rangeRaw.substring(dot + 1) : rangeRaw;
+            return switch (range) {
+                case "EQUAL_OR_NEWER" -> targetJavaFeatureVersion >= requiredVersion ? Truth.T : Truth.F;
+                case "OLDER_THAN" -> targetJavaFeatureVersion < requiredVersion ? Truth.T : Truth.F;
+                default -> Truth.U;
+            };
+        }
+
+        if ("ConditionalOnResource".equals(simple)) {
+            if (passiveClasspathResources == null) {
+                return Truth.U;
+            }
+            var resources = cond.attributes().getOrDefault("resources", List.of());
+            if (resources.isEmpty()) {
+                return Truth.U;
+            }
+            for (String res : resources) {
+                if (res == null || !res.startsWith("classpath:") || res.contains("${")
+                        || res.contains("*") || res.contains("?")) {
+                    return Truth.U;
+                }
+                String rel = res.substring("classpath:".length()).replace('\\', '/');
+                while (rel.startsWith("/")) {
+                    rel = rel.substring(1);
+                }
+                if (rel.isEmpty()) {
+                    return Truth.U;
+                }
+                if (!passiveClasspathResources.contains(rel)) {
+                    return Truth.F;
+                }
+            }
+            return Truth.T;
+        }
+
+        // Opaque custom @Conditional(...) / @ConditionalOnWebApplication -> fail-closed UNKNOWN
         return Truth.U;
+    }
+
+    private static Integer parseSpringJavaVersion(String rawEnum) {
+        if (rawEnum == null || rawEnum.isBlank()) {
+            return null;
+        }
+        int dot = rawEnum.lastIndexOf('.');
+        String tok = (dot >= 0 ? rawEnum.substring(dot + 1) : rawEnum).trim().toUpperCase(Locale.ROOT);
+        return switch (tok) {
+            case "EIGHT", "ONE_EIGHT" -> 8;
+            case "NINE" -> 9;
+            case "TEN" -> 10;
+            case "ELEVEN" -> 11;
+            case "TWELVE" -> 12;
+            case "THIRTEEN" -> 13;
+            case "FOURTEEN" -> 14;
+            case "FIFTEEN" -> 15;
+            case "SIXTEEN" -> 16;
+            case "SEVENTEEN" -> 17;
+            case "EIGHTEEN" -> 18;
+            case "NINETEEN" -> 19;
+            case "TWENTY" -> 20;
+            case "TWENTY_ONE" -> 21;
+            case "TWENTY_TWO" -> 22;
+            case "TWENTY_THREE" -> 23;
+            case "TWENTY_FOUR" -> 24;
+            case "TWENTY_FIVE" -> 25;
+            case "TWENTY_SIX" -> 26;
+            case "TWENTY_SEVEN" -> 27;
+            default -> null;
+        };
     }
 
     private static List<CandidateTruth> collectMatchingCandidates(

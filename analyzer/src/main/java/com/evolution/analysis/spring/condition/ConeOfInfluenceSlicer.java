@@ -32,6 +32,34 @@ public final class ConeOfInfluenceSlicer {
             "java.util.Optional",
             "java.util.stream.Stream");
 
+    private static final Set<String> NON_COMPETING_MARKER_INTERFACES = Set.of(
+            "java.lang.Object",
+            "java.io.Serializable",
+            "java.lang.Cloneable",
+            "java.lang.Comparable",
+            "java.lang.AutoCloseable",
+            "java.io.Closeable",
+            "java.lang.Iterable",
+            "java.util.EventListener",
+            "org.springframework.core.Ordered",
+            "org.springframework.core.PriorityOrdered",
+            "org.springframework.beans.factory.Aware",
+            "org.springframework.beans.factory.BeanNameAware",
+            "org.springframework.beans.factory.BeanFactoryAware",
+            "org.springframework.beans.factory.BeanClassLoaderAware",
+            "org.springframework.context.ApplicationContextAware",
+            "org.springframework.context.EnvironmentAware",
+            "org.springframework.context.ResourceLoaderAware",
+            "org.springframework.context.ApplicationEventPublisherAware",
+            "org.springframework.context.MessageSourceAware",
+            "org.springframework.context.EmbeddedValueResolverAware",
+            "org.springframework.beans.factory.InitializingBean",
+            "org.springframework.beans.factory.DisposableBean",
+            "org.springframework.beans.factory.SmartInitializingSingleton",
+            "org.springframework.context.SmartLifecycle",
+            "org.springframework.context.Lifecycle",
+            "org.springframework.context.Phased");
+
     private static final Set<String> CONTAINER_INFRASTRUCTURE_TYPES = Set.of(
             "org.springframework.context.ApplicationContext",
             "org.springframework.context.ConfigurableApplicationContext",
@@ -87,8 +115,12 @@ public final class ConeOfInfluenceSlicer {
             Set<String> beanNodeIds,
             List<String> variableIds) {
         public DetailedSlice {
-            configFqns = Collections.unmodifiableSet(new TreeSet<>(configFqns));
-            beanNodeIds = Collections.unmodifiableSet(new TreeSet<>(beanNodeIds));
+            configFqns = configFqns instanceof PreSortedSet
+                    ? configFqns
+                    : Collections.unmodifiableSet(new TreeSet<>(configFqns));
+            beanNodeIds = beanNodeIds instanceof PreSortedSet
+                    ? beanNodeIds
+                    : Collections.unmodifiableSet(new TreeSet<>(beanNodeIds));
             variableIds = List.copyOf(variableIds);
         }
 
@@ -102,6 +134,46 @@ public final class ConeOfInfluenceSlicer {
                     variableIds);
         }
     }
+
+    private static final class PreSortedSet extends AbstractSet<String> {
+        private final List<String> sortedElements;
+
+        PreSortedSet(List<String> sortedElements) {
+            this.sortedElements = Collections.unmodifiableList(sortedElements);
+        }
+
+        @Override
+        public Iterator<String> iterator() {
+            return sortedElements.iterator();
+        }
+
+        @Override
+        public int size() {
+            return sortedElements.size();
+        }
+
+        @Override
+        public boolean contains(Object o) {
+            return o instanceof String s && Collections.binarySearch(sortedElements, s) >= 0;
+        }
+    }
+
+    private record StarterCoiGraph(
+            List<BytecodeAutoConfigScanner.StarterBean> targetBeans,
+            String[] idByIdx,
+            Map<String, Integer> idxById,
+            String[] varByIdx,
+            boolean[] isBeanNode,
+            boolean[] isCfgNode,
+            int[] sccOf,
+            BitSet[] sccNodeReach,
+            BitSet[] sccVarReach) {}
+
+    private record SliceCandidate(
+            BytecodeAutoConfigScanner.StarterBean target,
+            String startId,
+            Integer startIdxObj,
+            int varCount) {}
 
     public record StarterSlicingResult(
             int totalTargets,
@@ -279,41 +351,80 @@ public final class ConeOfInfluenceSlicer {
         int budget = Math.max(1, maxSliceVars);
 
         var baselineUndirected = BytecodeAutoConfigScanner.analyzeInteractions(scan, user);
-        var detailed = computeDetailedSlices(scan, user, supertypesByType);
+        var graph = computeStarterCoiGraph(scan, user, supertypesByType);
 
-        var slices = new ArrayList<DirectedSlice>(detailed.size());
-        var sliceSizes = new ArrayList<Integer>(detailed.size());
+        int targetCount = graph.targetBeans().size();
+        var candidates = new ArrayList<SliceCandidate>(targetCount);
+        int[] sliceSizes = new int[targetCount];
         int exceeding = 0;
-        for (var d : detailed) {
-            var directed = d.toDirectedSlice();
-            slices.add(directed);
-            int vCount = directed.sliceVars();
-            sliceSizes.add(vCount);
+        for (int i = 0; i < targetCount; i++) {
+            var target = graph.targetBeans().get(i);
+            String startId = beanNodeId(target);
+            Integer startIdxObj = graph.idxById().get(startId);
+            int vCount = startIdxObj == null
+                    ? 0
+                    : graph.sccVarReach()[graph.sccOf()[startIdxObj]].cardinality();
+            sliceSizes[i] = vCount;
             if (vCount > budget) {
                 exceeding++;
             }
+            candidates.add(new SliceCandidate(target, startId, startIdxObj, vCount));
         }
 
-        slices.sort(Comparator.comparingInt(DirectedSlice::sliceVars).reversed()
-                .thenComparing(DirectedSlice::targetId));
-        sliceSizes.sort(Comparator.naturalOrder());
-        int maxDirected = sliceSizes.isEmpty() ? 0 : sliceSizes.getLast();
+        candidates.sort(Comparator.comparingInt(SliceCandidate::varCount).reversed()
+                .thenComparing(SliceCandidate::startId));
+        int topLimit = Math.min(10, candidates.size());
+        var topSlices = new ArrayList<DirectedSlice>(topLimit);
+        for (int i = 0; i < topLimit; i++) {
+            var cand = candidates.get(i);
+            if (cand.startIdxObj() == null) {
+                topSlices.add(new DirectedSlice(
+                        cand.startId(), cand.target().returnTypeFqn(), 0, 0, 0, List.of()));
+                continue;
+            }
+            int sccId = graph.sccOf()[cand.startIdxObj()];
+            BitSet reachNodes = graph.sccNodeReach()[sccId];
+            BitSet reachVars = graph.sccVarReach()[sccId];
+            int cfgCount = 0;
+            int beanCount = 0;
+            for (int bit = reachNodes.nextSetBit(0); bit >= 0; bit = reachNodes.nextSetBit(bit + 1)) {
+                if (graph.isBeanNode()[bit]) {
+                    beanCount++;
+                } else if (graph.isCfgNode()[bit]) {
+                    cfgCount++;
+                }
+            }
+            var collectedVars = new ArrayList<String>(reachVars.cardinality());
+            for (int bit = reachVars.nextSetBit(0); bit >= 0; bit = reachVars.nextSetBit(bit + 1)) {
+                collectedVars.add(graph.varByIdx()[bit]);
+            }
+            topSlices.add(new DirectedSlice(
+                    cand.startId(),
+                    cand.target().returnTypeFqn(),
+                    collectedVars.size(),
+                    cfgCount,
+                    beanCount,
+                    List.copyOf(collectedVars)));
+        }
+
+        Arrays.sort(sliceSizes);
+        int maxDirected = sliceSizes.length == 0 ? 0 : sliceSizes[sliceSizes.length - 1];
         double medianDirected = 0.0;
-        if (!sliceSizes.isEmpty()) {
-            int n = sliceSizes.size();
+        if (sliceSizes.length > 0) {
+            int n = sliceSizes.length;
             medianDirected = (n % 2 == 1)
-                    ? sliceSizes.get(n / 2)
-                    : (sliceSizes.get((n / 2) - 1) + sliceSizes.get(n / 2)) / 2.0;
+                    ? sliceSizes[n / 2]
+                    : (sliceSizes[(n / 2) - 1] + sliceSizes[n / 2]) / 2.0;
         }
         long elapsedMs = Math.max(0L, (System.nanoTime() - tStart) / 1_000_000L);
         return new StarterSlicingResult(
-                slices.size(),
+                targetCount,
                 baselineUndirected.g3CoiMetrics().totalStarterVars(),
                 baselineUndirected.g3CoiMetrics().maxComponentVars(),
                 maxDirected,
                 medianDirected,
                 exceeding,
-                slices.subList(0, Math.min(10, slices.size())),
+                topSlices,
                 elapsedMs);
     }
 
@@ -329,14 +440,60 @@ public final class ConeOfInfluenceSlicer {
         Objects.requireNonNull(user, "user");
         Objects.requireNonNull(supertypesByType, "supertypesByType");
 
-        var mergedSupertypes = new HashMap<String, Set<String>>();
-        scan.supertypesByType().forEach((k, v) ->
-                mergedSupertypes.computeIfAbsent(k, ignored -> new LinkedHashSet<>()).addAll(v));
-        supertypesByType.forEach((k, v) -> {
-            if (k != null && v != null) {
-                mergedSupertypes.computeIfAbsent(k, ignored -> new LinkedHashSet<>()).addAll(v);
+        var graph = computeStarterCoiGraph(scan, user, supertypesByType);
+        var detailedSlices = new ArrayList<DetailedSlice>(graph.targetBeans().size());
+        for (var target : graph.targetBeans()) {
+            String startId = beanNodeId(target);
+            Integer startIdxObj = graph.idxById().get(startId);
+            if (startIdxObj == null) {
+                detailedSlices.add(new DetailedSlice(startId, target.returnTypeFqn(), Set.of(), Set.of(), List.of()));
+                continue;
             }
-        });
+            int sccId = graph.sccOf()[startIdxObj];
+            BitSet reachNodes = graph.sccNodeReach()[sccId];
+            BitSet reachVars = graph.sccVarReach()[sccId];
+            // idByIdx and varByIdx are sorted lexicographically; all "bean:*" entries precede "cfg:*".
+            var visitedConfigs = new ArrayList<String>();
+            var visitedBeans = new ArrayList<String>();
+            for (int bit = reachNodes.nextSetBit(0); bit >= 0; bit = reachNodes.nextSetBit(bit + 1)) {
+                if (graph.isBeanNode()[bit]) {
+                    visitedBeans.add(graph.idByIdx()[bit]);
+                } else if (graph.isCfgNode()[bit]) {
+                    visitedConfigs.add(graph.idByIdx()[bit].substring(4));
+                }
+            }
+            var collectedVars = new ArrayList<String>(reachVars.cardinality());
+            for (int bit = reachVars.nextSetBit(0); bit >= 0; bit = reachVars.nextSetBit(bit + 1)) {
+                collectedVars.add(graph.varByIdx()[bit]);
+            }
+            detailedSlices.add(new DetailedSlice(
+                    startId,
+                    target.returnTypeFqn(),
+                    new PreSortedSet(visitedConfigs),
+                    new PreSortedSet(visitedBeans),
+                    collectedVars));
+        }
+
+        return Collections.unmodifiableList(detailedSlices);
+    }
+
+    private static StarterCoiGraph computeStarterCoiGraph(
+            BytecodeAutoConfigScanner.ScanResult scan,
+            BytecodeAutoConfigScanner.UserSpringSummary user,
+            Map<String, Set<String>> supertypesByType) {
+        final Map<String, Set<String>> mergedSupertypes;
+        if (supertypesByType.isEmpty() || supertypesByType == scan.supertypesByType()) {
+            mergedSupertypes = scan.supertypesByType();
+        } else {
+            mergedSupertypes = new HashMap<>(Math.max(16, scan.supertypesByType().size() * 2));
+            scan.supertypesByType().forEach((k, v) ->
+                    mergedSupertypes.computeIfAbsent(k, ignored -> new LinkedHashSet<>()).addAll(v));
+            supertypesByType.forEach((k, v) -> {
+                if (k != null && v != null) {
+                    mergedSupertypes.computeIfAbsent(k, ignored -> new LinkedHashSet<>()).addAll(v);
+                }
+            });
+        }
 
         var knownClasses = new HashSet<String>(
                 scan.indexedClassFqns().size() + user.extraClasspathFqns().size() + user.userBeanTypeFqns().size() + 16);
@@ -360,6 +517,28 @@ public final class ConeOfInfluenceSlicer {
         var producersByAnnotation = new HashMap<String, Set<String>>();
         var beanDeclaringClass = new HashMap<String, String>();
         var allBeans = new ArrayList<BytecodeAutoConfigScanner.StarterBean>();
+
+        // Precompute exact queried types so non-competing marker/lifecycle interfaces are pruned
+        // safely ONLY when no condition in the universe queries them (100% sound).
+        var queriedConditionTypes = new HashSet<String>(user.userInjectedTypeFqns());
+        for (var cfg : scan.configurations()) {
+            collectQueriedBeanTypes(cfg.conditions(), null, queriedConditionTypes);
+            for (var bean : cfg.beans()) {
+                collectQueriedBeanTypes(bean.conditions(), bean.returnTypeFqn(), queriedConditionTypes);
+                for (String rawParam : bean.parameterTypeFqns()) {
+                    String base = stripArraySuffix(rawParam);
+                    if (!PRIMITIVE_OR_OBJECT.contains(base) && !CONTAINER_INFRASTRUCTURE_TYPES.contains(base)) {
+                        queriedConditionTypes.add(base);
+                    }
+                }
+                for (String gp : bean.genericParameterTypeFqns()) {
+                    if (gp != null && !gp.isBlank() && !PRIMITIVE_OR_OBJECT.contains(gp)
+                            && !CONTAINER_INFRASTRUCTURE_TYPES.contains(gp)) {
+                        queriedConditionTypes.add(gp);
+                    }
+                }
+            }
+        }
 
         for (var cfg : scan.configurations()) {
             String cfgFqn = cfg.classFqn();
@@ -430,7 +609,7 @@ public final class ConeOfInfluenceSlicer {
                 String beanId = beanNodeId(bean);
                 beanDeclaringClass.put(beanId, cfgFqn);
                 if (!PRIMITIVE_OR_OBJECT.contains(bean.returnTypeFqn())) {
-                    indexTypeAndSupertypes(bean.returnTypeFqn(), beanId, mergedSupertypes, producersByType);
+                    indexTypeAndSupertypes(bean.returnTypeFqn(), beanId, mergedSupertypes, producersByType, queriedConditionTypes);
                     indexTypeAnnotations(bean.returnTypeFqn(), beanId, mergedSupertypes,
                             scan.annotationsByType(), producersByAnnotation);
                 }
@@ -439,10 +618,10 @@ public final class ConeOfInfluenceSlicer {
                 }
                 // Method-level and class-level @ConditionalOnMissingBean explicit targets signal polymorphic supertype
                 for (String missingTarget : extractExplicitMissingBeanTypes(bean.conditions())) {
-                    indexTypeAndSupertypes(missingTarget, beanId, mergedSupertypes, producersByType);
+                    indexTypeAndSupertypes(missingTarget, beanId, mergedSupertypes, producersByType, queriedConditionTypes);
                 }
                 for (String missingTarget : cfgMissingBeanTypes) {
-                    indexTypeAndSupertypes(missingTarget, beanId, mergedSupertypes, producersByType);
+                    indexTypeAndSupertypes(missingTarget, beanId, mergedSupertypes, producersByType, queriedConditionTypes);
                 }
                 for (String bName : bean.beanNames()) {
                     producersByName.computeIfAbsent(bName, ignored -> new LinkedHashSet<>()).add(beanId);
@@ -451,6 +630,7 @@ public final class ConeOfInfluenceSlicer {
         }
 
         // Precompute directed edges per config node
+        var orderingPredNodesByCfg = new HashMap<String, List<String>>();
         var cfgVars = new HashMap<String, Set<String>>(scan.configurations().size() * 2);
         var cfgDeps = new HashMap<String, Set<String>>(scan.configurations().size() * 2);
         for (var cfg : scan.configurations()) {
@@ -473,7 +653,7 @@ public final class ConeOfInfluenceSlicer {
             }
             if (hasBeanStateCond) {
                 addDirectedOrderingPredecessors(
-                        cfgFqn, null, orderedBefore, importedByConfig, childConfigsByParent, configByFqn, deps);
+                        cfgFqn, null, orderedBefore, importedByConfig, childConfigsByParent, configByFqn, orderingPredNodesByCfg, deps);
             }
             String cNode = "cfg:" + cfgFqn;
             cfgVars.put(cNode, vars);
@@ -543,7 +723,7 @@ public final class ConeOfInfluenceSlicer {
 
             if (hasBeanStateOrParamDep) {
                 addDirectedOrderingPredecessors(
-                        bean.declaringClassFqn(), bId, orderedBefore, importedByConfig, childConfigsByParent, configByFqn, deps);
+                        bean.declaringClassFqn(), bId, orderedBefore, importedByConfig, childConfigsByParent, configByFqn, orderingPredNodesByCfg, deps);
             }
 
             beanVars.put(bId, vars);
@@ -567,47 +747,193 @@ public final class ConeOfInfluenceSlicer {
             targetBeans.addAll(allBeans);
         }
 
-        var detailedSlices = new ArrayList<DetailedSlice>(targetBeans.size());
-        for (var target : targetBeans) {
-            String startId = beanNodeId(target);
-            var visited = new HashSet<String>();
-            var bfs = new ArrayDeque<String>();
-            var collectedVars = new TreeSet<String>();
-            var visitedConfigs = new TreeSet<String>();
-            var visitedBeans = new TreeSet<String>();
-            bfs.add(startId);
-            visited.add(startId);
+        // Condensed SCC DAG + reverse-topological BitSet reachability closure (exact Reach^{-1} for all targets in 1 pass)
+        var allNodeSet = new TreeSet<String>();
+        allNodeSet.addAll(cfgVars.keySet());
+        allNodeSet.addAll(beanVars.keySet());
+        for (var deps : cfgDeps.values()) allNodeSet.addAll(deps);
+        for (var deps : beanDeps.values()) allNodeSet.addAll(deps);
+        int nodeCount = allNodeSet.size();
+        String[] idByIdx = allNodeSet.toArray(new String[0]);
+        var idxById = new HashMap<String, Integer>(Math.max(16, nodeCount * 2));
+        for (int i = 0; i < nodeCount; i++) {
+            idxById.put(idByIdx[i], i);
+        }
 
-            while (!bfs.isEmpty()) {
-                String cur = bfs.poll();
-                if (cur.startsWith("bean:")) {
-                    visitedBeans.add(cur);
-                    collectedVars.addAll(beanVars.getOrDefault(cur, Set.of()));
-                    for (String nxt : beanDeps.getOrDefault(cur, Set.of())) {
-                        if (visited.add(nxt)) {
-                            bfs.add(nxt);
+        var allVarSet = new TreeSet<String>();
+        for (var vs : cfgVars.values()) allVarSet.addAll(vs);
+        for (var vs : beanVars.values()) allVarSet.addAll(vs);
+        int varCount = allVarSet.size();
+        String[] varByIdx = allVarSet.toArray(new String[0]);
+        var varIdxById = new HashMap<String, Integer>(Math.max(16, varCount * 2));
+        for (int i = 0; i < varCount; i++) {
+            varIdxById.put(varByIdx[i], i);
+        }
+
+        boolean[] isBeanNode = new boolean[nodeCount];
+        boolean[] isCfgNode = new boolean[nodeCount];
+        BitSet[] localVarBits = new BitSet[nodeCount];
+        int[][] adj = new int[nodeCount][];
+        for (int i = 0; i < nodeCount; i++) {
+            String nodeId = idByIdx[i];
+            Set<String> vars;
+            Set<String> deps;
+            if (nodeId.startsWith("bean:")) {
+                isBeanNode[i] = true;
+                vars = beanVars.getOrDefault(nodeId, Set.of());
+                deps = beanDeps.getOrDefault(nodeId, Set.of());
+            } else if (nodeId.startsWith("cfg:")) {
+                isCfgNode[i] = true;
+                vars = cfgVars.getOrDefault(nodeId, Set.of());
+                deps = cfgDeps.getOrDefault(nodeId, Set.of());
+            } else {
+                vars = Set.of();
+                deps = Set.of();
+            }
+            BitSet vb = new BitSet(varCount);
+            for (String v : vars) {
+                Integer vIdx = varIdxById.get(v);
+                if (vIdx != null) vb.set(vIdx);
+            }
+            localVarBits[i] = vb;
+            int[] edges = new int[deps.size()];
+            int ePos = 0;
+            for (String dep : deps) {
+                edges[ePos++] = idxById.get(dep);
+            }
+            adj[i] = edges;
+        }
+
+        int[] dfsIndex = new int[nodeCount];
+        Arrays.fill(dfsIndex, -1);
+        int[] lowlink = new int[nodeCount];
+        boolean[] onStack = new boolean[nodeCount];
+        int[] tarjanStack = new int[nodeCount];
+        int tarjanTop = 0;
+        int[] callNode = new int[nodeCount];
+        int[] callEdgePos = new int[nodeCount];
+        int callTop = 0;
+        int nextIndex = 0;
+        int[] sccOf = new int[nodeCount];
+        Arrays.fill(sccOf, -1);
+        var sccMembers = new ArrayList<int[]>(Math.max(16, nodeCount));
+
+        for (int rootNode = 0; rootNode < nodeCount; rootNode++) {
+            if (dfsIndex[rootNode] != -1) continue;
+            dfsIndex[rootNode] = lowlink[rootNode] = nextIndex++;
+            onStack[rootNode] = true;
+            tarjanStack[tarjanTop++] = rootNode;
+            callNode[callTop] = rootNode;
+            callEdgePos[callTop] = 0;
+            callTop++;
+
+            while (callTop > 0) {
+                int frame = callTop - 1;
+                int u = callNode[frame];
+                int pos = callEdgePos[frame];
+                int[] edges = adj[u];
+                if (pos < edges.length) {
+                    int v = edges[pos];
+                    callEdgePos[frame] = pos + 1;
+                    if (dfsIndex[v] == -1) {
+                        dfsIndex[v] = lowlink[v] = nextIndex++;
+                        onStack[v] = true;
+                        tarjanStack[tarjanTop++] = v;
+                        callNode[callTop] = v;
+                        callEdgePos[callTop] = 0;
+                        callTop++;
+                    } else if (onStack[v] && dfsIndex[v] < lowlink[u]) {
+                        lowlink[u] = dfsIndex[v];
+                    }
+                } else {
+                    callTop--;
+                    if (callTop > 0) {
+                        int parent = callNode[callTop - 1];
+                        if (lowlink[u] < lowlink[parent]) {
+                            lowlink[parent] = lowlink[u];
                         }
                     }
-                } else if (cur.startsWith("cfg:")) {
-                    visitedConfigs.add(cur.substring(4));
-                    collectedVars.addAll(cfgVars.getOrDefault(cur, Set.of()));
-                    for (String nxt : cfgDeps.getOrDefault(cur, Set.of())) {
-                        if (visited.add(nxt)) {
-                            bfs.add(nxt);
+                    if (lowlink[u] == dfsIndex[u]) {
+                        int sccId = sccMembers.size();
+                        int count = 0;
+                        for (int k = tarjanTop - 1; k >= 0; k--) {
+                            count++;
+                            if (tarjanStack[k] == u) break;
                         }
+                        int[] members = new int[count];
+                        for (int m = 0; m < count; m++) {
+                            int w = tarjanStack[--tarjanTop];
+                            onStack[w] = false;
+                            sccOf[w] = sccId;
+                            members[m] = w;
+                        }
+                        sccMembers.add(members);
                     }
                 }
             }
-
-            detailedSlices.add(new DetailedSlice(
-                    startId,
-                    target.returnTypeFqn(),
-                    visitedConfigs,
-                    visitedBeans,
-                    List.copyOf(collectedVars)));
         }
 
-        return List.copyOf(detailedSlices);
+        int sccCount = sccMembers.size();
+        BitSet[] sccNodeReach = new BitSet[sccCount];
+        BitSet[] sccVarReach = new BitSet[sccCount];
+        for (int s = 0; s < sccCount; s++) {
+            BitSet reachNodes = new BitSet(nodeCount);
+            BitSet reachVars = new BitSet(varCount);
+            for (int u : sccMembers.get(s)) {
+                reachNodes.set(u);
+                reachVars.or(localVarBits[u]);
+            }
+            for (int u : sccMembers.get(s)) {
+                for (int v : adj[u]) {
+                    int dstScc = sccOf[v];
+                    if (dstScc != s) {
+                        reachNodes.or(sccNodeReach[dstScc]);
+                        reachVars.or(sccVarReach[dstScc]);
+                    }
+                }
+            }
+            sccNodeReach[s] = reachNodes;
+            sccVarReach[s] = reachVars;
+        }
+
+        return new StarterCoiGraph(
+                List.copyOf(targetBeans),
+                idByIdx,
+                idxById,
+                varByIdx,
+                isBeanNode,
+                isCfgNode,
+                sccOf,
+                sccNodeReach,
+                sccVarReach);
+    }
+
+    private static void collectQueriedBeanTypes(
+            List<BytecodeAutoConfigScanner.ConditionAnnotation> conditions,
+            String beanReturnType,
+            Set<String> out) {
+        for (var cond : conditions) {
+            String simple = simpleName(cond.annotationFqn());
+            if ("ConditionalOnBean".equals(simple)
+                    || "ConditionalOnMissingBean".equals(simple)
+                    || "ConditionalOnSingleCandidate".equals(simple)) {
+                var explicitTypes = new ArrayList<String>();
+                explicitTypes.addAll(cond.attributes().getOrDefault("value", List.of()));
+                explicitTypes.addAll(cond.attributes().getOrDefault("type", List.of()));
+                explicitTypes.addAll(cond.attributes().getOrDefault("parameterizedContainer", List.of()));
+                for (String t : explicitTypes) {
+                    if (t != null && !t.isBlank()) {
+                        out.add(t);
+                    }
+                }
+                if (explicitTypes.isEmpty()
+                        && cond.attributes().getOrDefault("name", List.of()).isEmpty()
+                        && cond.attributes().getOrDefault("annotation", List.of()).isEmpty()
+                        && beanReturnType != null && !PRIMITIVE_OR_OBJECT.contains(beanReturnType)) {
+                    out.add(beanReturnType);
+                }
+            }
+        }
     }
 
     public static String beanNodeId(BytecodeAutoConfigScanner.StarterBean bean) {
@@ -618,7 +944,8 @@ public final class ConeOfInfluenceSlicer {
             String typeFqn,
             String producerId,
             Map<String, Set<String>> supertypesByType,
-            Map<String, Set<String>> producersByType) {
+            Map<String, Set<String>> producersByType,
+            Set<String> queriedConditionTypes) {
         if (typeFqn == null || typeFqn.isBlank() || PRIMITIVE_OR_OBJECT.contains(typeFqn)) {
             return;
         }
@@ -631,7 +958,9 @@ public final class ConeOfInfluenceSlicer {
             if (PRIMITIVE_OR_OBJECT.contains(cur)) {
                 continue;
             }
-            producersByType.computeIfAbsent(cur, ignored -> new LinkedHashSet<>()).add(producerId);
+            if (!NON_COMPETING_MARKER_INTERFACES.contains(cur) || queriedConditionTypes.contains(cur)) {
+                producersByType.computeIfAbsent(cur, ignored -> new LinkedHashSet<>()).add(producerId);
+            }
             for (String sup : supertypesByType.getOrDefault(cur, Set.of())) {
                 if (sup != null && !sup.isBlank() && !PRIMITIVE_OR_OBJECT.contains(sup) && seen.add(sup)) {
                     queue.add(sup);
@@ -686,54 +1015,63 @@ public final class ConeOfInfluenceSlicer {
             Map<String, Set<String>> importedByConfig,
             Map<String, Set<String>> childConfigsByParent,
             Map<String, BytecodeAutoConfigScanner.StarterConfiguration> configByFqn,
+            Map<String, List<String>> orderingPredNodesByCfg,
             Set<String> depsOut) {
-        // Collect this config and its enclosing/importing ancestor configs (since @AutoConfiguration(after=...) lives on the outer config)
-        var ancestorQueue = new ArrayDeque<String>();
-        var ancestors = new LinkedHashSet<String>();
-        ancestorQueue.add(cfgFqn);
-        ancestors.add(cfgFqn);
-        while (!ancestorQueue.isEmpty()) {
-            String cur = ancestorQueue.poll();
-            for (String parent : importedByConfig.getOrDefault(cur, Set.of())) {
-                if (ancestors.add(parent)) {
-                    ancestorQueue.add(parent);
+        List<String> cached = orderingPredNodesByCfg.get(cfgFqn);
+        if (cached == null) {
+            // Collect this config and its enclosing/importing ancestor configs (since @AutoConfiguration(after=...) lives on the outer config)
+            var ancestorQueue = new ArrayDeque<String>();
+            var ancestors = new LinkedHashSet<String>();
+            ancestorQueue.add(cfgFqn);
+            ancestors.add(cfgFqn);
+            while (!ancestorQueue.isEmpty()) {
+                String cur = ancestorQueue.poll();
+                for (String parent : importedByConfig.getOrDefault(cur, Set.of())) {
+                    if (ancestors.add(parent)) {
+                        ancestorQueue.add(parent);
+                    }
                 }
             }
-        }
 
-        // Collect all strictly upstream configurations (orderedBefore) and their nested/imported sub-configurations + beans
-        var predQueue = new ArrayDeque<String>();
-        var visitedPred = new HashSet<String>();
-        for (String anc : ancestors) {
-            for (String prev : orderedBefore.getOrDefault(anc, Set.of())) {
-                if (!ancestors.contains(prev) && visitedPred.add(prev)) {
-                    predQueue.add(prev);
+            // Collect all strictly upstream configurations (orderedBefore) and their nested/imported sub-configurations + beans
+            var predQueue = new ArrayDeque<String>();
+            var visitedPred = new HashSet<String>();
+            for (String anc : ancestors) {
+                for (String prev : orderedBefore.getOrDefault(anc, Set.of())) {
+                    if (!ancestors.contains(prev) && visitedPred.add(prev)) {
+                        predQueue.add(prev);
+                    }
                 }
             }
+            var predNodes = new ArrayList<String>();
+            while (!predQueue.isEmpty()) {
+                String prevCfg = predQueue.poll();
+                var cfgObj = configByFqn.get(prevCfg);
+                if (cfgObj == null) {
+                    continue;
+                }
+                predNodes.add("cfg:" + prevCfg);
+                for (var b : cfgObj.beans()) {
+                    predNodes.add(beanNodeId(b));
+                }
+                for (String child : childConfigsByParent.getOrDefault(prevCfg, Set.of())) {
+                    if (!ancestors.contains(child) && visitedPred.add(child)) {
+                        predQueue.add(child);
+                    }
+                }
+                // Transitive upstream ordering closure (strictly backward: never follows downstream siblings!)
+                for (String upstream : orderedBefore.getOrDefault(prevCfg, Set.of())) {
+                    if (!ancestors.contains(upstream) && visitedPred.add(upstream)) {
+                        predQueue.add(upstream);
+                    }
+                }
+            }
+            cached = List.copyOf(predNodes);
+            orderingPredNodesByCfg.put(cfgFqn, cached);
         }
-        while (!predQueue.isEmpty()) {
-            String prevCfg = predQueue.poll();
-            var cfgObj = configByFqn.get(prevCfg);
-            if (cfgObj == null) {
-                continue;
-            }
-            depsOut.add("cfg:" + prevCfg);
-            for (var b : cfgObj.beans()) {
-                String pBeanId = beanNodeId(b);
-                if (!pBeanId.equals(selfBeanId)) {
-                    depsOut.add(pBeanId);
-                }
-            }
-            for (String child : childConfigsByParent.getOrDefault(prevCfg, Set.of())) {
-                if (!ancestors.contains(child) && visitedPred.add(child)) {
-                    predQueue.add(child);
-                }
-            }
-            // Transitive upstream ordering closure (strictly backward: never follows downstream siblings!)
-            for (String upstream : orderedBefore.getOrDefault(prevCfg, Set.of())) {
-                if (!ancestors.contains(upstream) && visitedPred.add(upstream)) {
-                    predQueue.add(upstream);
-                }
+        for (String nodeId : cached) {
+            if (!nodeId.equals(selfBeanId)) {
+                depsOut.add(nodeId);
             }
         }
     }

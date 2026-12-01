@@ -1514,4 +1514,162 @@ class ServiceArchitectureProjectionTest {
         }
         return null;
     }
+
+    @Test
+    void polyglotLayoutFoldingPythonDockerfileK8sSelectorMergeAndKustomizeOverlayIsolation() throws Exception {
+        var s = newMemoryStore();
+        // 1. Standalone <svc>/src layout without parent .sln + test module under <svc>/tests
+        putNode(s, root, id("bc-basket-src"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "DOTNET:src/basket/src", "directory", "src/basket/src", "languages", List.of("csharp"))));
+        putNode(s, root, id("bc-basket-tests"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "DOTNET:src/basket/tests", "directory", "src/basket/tests", "languages", List.of("csharp"))));
+        // 2. Python service with Dockerfile + requirements.txt (no K8s deployment needed to remain deployable, plus one with K8s)
+        putNode(s, root, id("bc-mailer"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "PYTHON:src/mailer", "directory", "src/mailer", "languages", List.of("python"))));
+        putNode(s, root, id("df-mailer"), "SOURCE_INFRA_BASE_IMAGE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("src/mailer/Dockerfile"),
+                        "fact", Map.of("name", "base", "attributes", Map.of("spec", "dockerfile", "image", "python:3.12-slim"))))));
+        // 3. Go storefront service + K8s Deployment with templateAppLabel + K8s LoadBalancer Service alias
+        putNode(s, root, id("bc-storefront"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "GO:src/storefront", "directory", "src/storefront", "languages", List.of("go"))));
+        putNode(s, root, id("k8s-sf-deploy"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "k8s-core", "path", b64("release/k8s.yaml"),
+                        "fact", Map.of("nodeKind", "k8s_deployment", "name", "storefront-web",
+                                "span", Map.of("start", 1, "end", 10),
+                                "attributes", Map.of("spec", "kubernetes", "templateAppLabel", "storefront-app", "image", "acme/storefront:1.0"))))));
+        putNode(s, root, id("k8s-sf-svc"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "k8s-core", "path", b64("release/k8s.yaml"),
+                        "fact", Map.of("nodeKind", "k8s_service", "name", "storefront-external",
+                                "span", Map.of("start", 11, "end", 20),
+                                "attributes", Map.of("spec", "kubernetes", "selectorTarget", "storefront-app", "serviceType", "LoadBalancer"))))));
+        putNode(s, root, id("env-sf-basket"), "SOURCE_INFRA_ENV_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "k8s-core", "path", b64("release/k8s.yaml"),
+                        "fact", Map.of("nodeKind", "k8s_env", "owner", "1:10", "name", "basket",
+                                "attributes", Map.of("target", "basket", "port", "7070", "envKey", "BASKET_SERVICE_ADDR"))))));
+        // 4. K8s datastore Deployment -> INFRA_COMPONENT
+        putNode(s, root, id("k8s-redis"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "k8s-core", "path", b64("release/k8s.yaml"),
+                        "fact", Map.of("nodeKind", "k8s_deployment", "name", "kv-cache",
+                                "span", Map.of("start", 21, "end", 30),
+                                "attributes", Map.of("spec", "kubernetes", "templateAppLabel", "kv-cache"))))));
+        putNode(s, root, id("k8s-redis-img"), "SOURCE_INFRA_BASE_IMAGE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "k8s-core", "path", b64("release/k8s.yaml"),
+                        "fact", Map.of("owner", "21:30", "name", "redis:7-alpine", "attributes", Map.of("image", "redis:7-alpine"))))));
+        // 5. Kustomize optional overlay -> must NOT promote core nodes
+        putNode(s, root, id("k8s-opt"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "k8s-opt", "path", b64("kustomize/components/obs/otel.yaml"),
+                        "fact", Map.of("nodeKind", "k8s_deployment", "name", "optional-collector",
+                                "span", Map.of("start", 1, "end", 10),
+                                "attributes", Map.of("spec", "kubernetes", "kustomizeScope", "OPTIONAL_OVERLAY"))))));
+
+        // Run under DFD_EXPORT to also verify Spring Cloud heuristics do NOT fire on non-Spring polyglot repos
+        DeclarativeTopologyProjection.project(s, root, ServiceArchitectureProjection.ProjectionProfile.DFD_EXPORT, () -> false);
+
+        var nodes = s.records("nodes", GraphSnapshotCodec::node);
+        var evs = s.records("evidence", GraphSnapshotCodec::evidence);
+        var infraNames = new TreeSet<String>();
+        for (var n : nodes.values()) {
+            if (!"INFRA_COMPONENT".equals(n.kind())) continue;
+            for (var ref : n.evidence()) {
+                var ev = evs.get(ref.value());
+                if (ev != null && "architecture.infra-component".equals(ev.family())) {
+                    infraNames.add(GraphJson.string(GraphJson.object(GraphJson.read(ev.canonicalJson(), GraphJson.Limits.defaults())).get("name")));
+                }
+            }
+        }
+        assertEquals(Set.of("kv-cache"), infraNames, "External LB Service and optional Kustomize overlay must not emit extra INFRA_COMPONENTs");
+
+        // Verify basket was folded from src/basket/src -> "basket" and mailer was elevated to SERVICE_COMPONENT
+        var serviceNames = new TreeSet<String>();
+        for (var n : nodes.values()) {
+            if (!"SERVICE_COMPONENT".equals(n.kind()) && !"BUILD_COMPONENT".equals(n.kind())) continue;
+            for (var ref : n.evidence()) {
+                var ev = evs.get(ref.value());
+                if (ev != null && "architecture.service-identity".equals(ev.family())) {
+                    serviceNames.add(GraphJson.string(GraphJson.object(GraphJson.read(ev.canonicalJson(), GraphJson.Limits.defaults())).get("serviceName")));
+                }
+            }
+        }
+        assertTrue(serviceNames.contains("basket"), "Standalone */src layout must fold to parent name 'basket': " + serviceNames);
+        assertEquals("SERVICE_COMPONENT", nodes.get(root + "|" + id("bc-mailer")).kind());
+        assertTrue(declarativePairs(s).contains("storefront-web->basket") || declarativePairs(s).contains("storefront->basket"),
+                "Expected *_SERVICE_ADDR edge to folded basket service: " + declarativePairs(s));
+    }
+
+    @Test
+    void strictRejectsSelfLoopsSharedLibAndResolvesFeignServicePropertyAndJavaMessagingBroker() throws Exception {
+        var s = newMemoryStore();
+        putNode(s, root, id("bc-orders"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "orders-service", "directory", "orders-service",
+                        "packaging", "jar", "executablePackaging", true)));
+        putNode(s, root, id("bc-inventory"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "inventory-service", "directory", "inventory-service",
+                        "packaging", "jar", "executablePackaging", true)));
+        putNode(s, root, id("bc-common"), "SHARED_LIBRARY_MODULE", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "common-lib", "directory", "common-lib",
+                        "packaging", "jar", "executablePackaging", false)));
+        putNode(s, root, id("bc-tests"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "orders-tests", "directory", "orders-tests")));
+        putNode(s, root, id("dc-rabbit"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "rabbitmq",
+                                "span", Map.of("start", 1, "end", 5), "attributes", Map.of())))));
+
+        // Self-loop HTTP call from orders-service -> orders-service (must be suppressed in STRICT)
+        putNode(s, root, id("call-self"), "SOURCE_HTTP_CALL_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("orders-service/src/main/java/demo/SelfClient.java"),
+                        "fact", Map.of("nodeKind", "feign_method", "name", "\"http://orders-service/api\"",
+                                "attributes", Map.of("targetService", "orders-service"))))));
+
+        // Feign client with servicePropertyKey resolved from application.yml + inline ${...}
+        putNode(s, root, id("prop-inv"), "SOURCE_CONFIG_PROPERTY", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("orders-service/src/main/resources/application.yml"),
+                        "fact", Map.of("nodeKind", "spring_config_property", "name", "clients.stock.name",
+                                "attributes", Map.of("key", "clients.stock.name", "value", "${target.inv:inventory-service}", "target", "inventory-service"))))));
+        putNode(s, root, id("call-feign-prop"), "SOURCE_HTTP_CALL_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("orders-service/src/main/java/demo/InventoryClient.java"),
+                        "fact", Map.of("nodeKind", "feign_method", "name", "\"\"",
+                                "attributes", Map.of("servicePropertyKey", "clients.stock.name"))))));
+
+        // Shared library & test-only module HTTP calls to inventory-service (must NOT emit edges)
+        putNode(s, root, id("call-common"), "SOURCE_HTTP_CALL_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("common-lib/src/main/java/demo/LibHelper.java"),
+                        "fact", Map.of("nodeKind", "method_call", "name", "\"http://inventory-service/ping\"",
+                                "attributes", Map.of("targetService", "inventory-service"))))));
+        putNode(s, root, id("call-tests"), "SOURCE_HTTP_CALL_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("orders-tests/src/main/java/demo/IntegrationRunner.java"),
+                        "fact", Map.of("nodeKind", "method_call", "name", "\"http://inventory-service/check\"",
+                                "attributes", Map.of("targetService", "inventory-service"))))));
+
+        // Java messaging producer in orders-service -> declared rabbitmq broker (STRICT direct SOURCE_SYNTAX edge)
+        putNode(s, root, id("evt-rabbit"), "SOURCE_EVENT_PRODUCER_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("orders-service/src/main/java/demo/EventPub.java"),
+                        "fact", Map.of("nodeKind", "method_call", "name", "\"orders.placed\"",
+                                "attributes", Map.of("protocol", "RABBITMQ", "role", "PRODUCER"))))));
+
+        DeclarativeTopologyProjection.project(s, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
+
+        var pairs = declarativePairs(s);
+        assertFalse(pairs.contains("orders-service->orders-service"), "Self-loop must be rejected: " + pairs);
+        assertTrue(pairs.contains("orders-service->inventory-service"), "Feign servicePropertyKey must resolve target: " + pairs);
+        assertFalse(pairs.contains("common-lib->inventory-service"), "Shared library modules must not emit outgoing topology edges: " + pairs);
+        assertFalse(pairs.contains("orders-tests->inventory-service"), "Test-only modules must not emit outgoing topology edges: " + pairs);
+        assertTrue(pairs.contains("orders-service->rabbitmq"), "STRICT mode must emit direct JAVA_MESSAGING_BROKER edge to declared rabbitmq: " + pairs);
+
+        var rabbitPayload = declarativeEdgePayload(s, "orders-service", "rabbitmq");
+        assertNotNull(rabbitPayload);
+        assertEquals("JAVA_MESSAGING_BROKER", rabbitPayload.get("mechanism"));
+        assertEquals("SOURCE_SYNTAX", rabbitPayload.get("trust"));
+
+        // Negative control: Kafka event without a declared Kafka broker must NOT fabricate a kafka infra node or edge
+        var s2 = newMemoryStore();
+        putNode(s2, root, id("bc-orders-2"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "orders-service", "directory", "orders-service")));
+        putNode(s2, root, id("evt-kafka"), "SOURCE_EVENT_PRODUCER_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("orders-service/src/main/java/demo/KafkaPub.java"),
+                        "fact", Map.of("nodeKind", "method_call", "name", "\"orders.events\"",
+                                "attributes", Map.of("protocol", "KAFKA", "role", "PRODUCER"))))));
+        DeclarativeTopologyProjection.project(s2, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
+        assertTrue(declarativePairs(s2).isEmpty(), "Undeclared Kafka broker must not synthesize edges in STRICT: " + declarativePairs(s2));
+    }
 }

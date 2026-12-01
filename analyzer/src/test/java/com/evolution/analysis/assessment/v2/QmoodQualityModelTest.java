@@ -119,4 +119,92 @@ class QmoodQualityModelTest {
         assertEquals(qmoodCyclic.sccCycleCount(), briefCyclic.sccCycleCount());
         assertTrue(briefCyclic.meanCoupling() > 0.0, "Mean coupling must be positive on cyclic graph");
     }
+
+    @Test
+    void fromGraphContextComputesRealDamCamCisMfaAndNopFromDeclarationEvidence() {
+        var snap = new com.evolution.analysis.contract.identity.SnapshotIdentity("snapshot:sha256:" + "2".repeat(64));
+        String ctxId = com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("ctx", List.of("qmood-real-ast"));
+        String baseId = com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("type", List.of("com.acme.Base"));
+        String subId = com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("type", List.of("com.acme.Sub"));
+        String baseM1 = com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("method", List.of("com.acme.Base#compute"));
+        String baseM2 = com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("method", List.of("com.acme.Base#inheritedOnly"));
+        String subF1 = com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("field", List.of("com.acme.Sub#secret"));
+        String subF2 = com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("field", List.of("com.acme.Sub#exposed"));
+        String subM1 = com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("method", List.of("com.acme.Sub#compute"));
+        String subM2 = com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("method", List.of("com.acme.Sub#helper"));
+
+        var ctxEv = com.evolution.analysis.graph.GraphEvidence.capture("analysis.manifest", java.util.Map.of("context", ctxId));
+        var baseEv = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
+                "entity", java.util.Map.of("qualifiedName", "com.acme.Base"), "spelling", "public class Base {}"));
+        var subEv = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
+                "entity", java.util.Map.of("qualifiedName", "com.acme.Sub"), "spelling", "public class Sub extends Base {}"));
+        var bm1Ev = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
+                "entity", java.util.Map.of("qualifiedName", "com.acme.Base#compute",
+                        "canonicalName", "java:v1:[\"method\",[\"type\",\"com.acme\",\"Base\"],\"compute\",[\"String\"]]"),
+                "spelling", "public abstract String compute(String x);"));
+        var bm2Ev = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
+                "entity", java.util.Map.of("qualifiedName", "com.acme.Base#inheritedOnly",
+                        "canonicalName", "java:v1:[\"method\",[\"type\",\"com.acme\",\"Base\"],\"inheritedOnly\",[\"int\"]]"),
+                "spelling", "private void inheritedOnly(int count) {}"));
+        var sf1Ev = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
+                "entity", java.util.Map.of("qualifiedName", "com.acme.Sub#secret"), "spelling", "private final int secret = 1;"));
+        var sf2Ev = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
+                "entity", java.util.Map.of("qualifiedName", "com.acme.Sub#exposed"), "spelling", "public int exposed = 2;"));
+        var sm1Ev = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
+                "entity", java.util.Map.of("qualifiedName", "com.acme.Sub#compute",
+                        "canonicalName", "java:v1:[\"method\",[\"type\",\"com.acme\",\"Sub\"],\"compute\",[\"String\"]]"),
+                "spelling", "@Override public String compute(String x) { return x; }"));
+        var sm2Ev = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
+                "entity", java.util.Map.of("qualifiedName", "com.acme.Sub#helper",
+                        "canonicalName", "java:v1:[\"method\",[\"type\",\"com.acme\",\"Sub\"],\"helper\",[\"Long\"]]"),
+                "spelling", "private int helper(Long id) { return 0; }"));
+
+        var ctx = new com.evolution.analysis.graph.KnowledgeGraph.Context(ctxId, snap, java.util.Optional.empty(), ctxEv.identity());
+        var nodes = List.of(
+                new com.evolution.analysis.graph.KnowledgeGraph.Node(baseId, ctxId, "CLASS", List.of(baseEv.identity())),
+                new com.evolution.analysis.graph.KnowledgeGraph.Node(subId, ctxId, "CLASS", List.of(subEv.identity())),
+                new com.evolution.analysis.graph.KnowledgeGraph.Node(baseM1, ctxId, "METHOD", List.of(bm1Ev.identity())),
+                new com.evolution.analysis.graph.KnowledgeGraph.Node(baseM2, ctxId, "METHOD", List.of(bm2Ev.identity())),
+                new com.evolution.analysis.graph.KnowledgeGraph.Node(subF1, ctxId, "FIELD", List.of(sf1Ev.identity())),
+                new com.evolution.analysis.graph.KnowledgeGraph.Node(subF2, ctxId, "FIELD", List.of(sf2Ev.identity())),
+                new com.evolution.analysis.graph.KnowledgeGraph.Node(subM1, ctxId, "METHOD", List.of(sm1Ev.identity())),
+                new com.evolution.analysis.graph.KnowledgeGraph.Node(subM2, ctxId, "METHOD", List.of(sm2Ev.identity())));
+        var edges = List.of(
+                declEdge(ctxId, baseId, baseM1, baseEv),
+                declEdge(ctxId, baseId, baseM2, baseEv),
+                declEdge(ctxId, subId, subF1, subEv),
+                declEdge(ctxId, subId, subF2, subEv),
+                declEdge(ctxId, subId, subM1, subEv),
+                declEdge(ctxId, subId, subM2, subEv),
+                new com.evolution.analysis.graph.KnowledgeGraph.Edge(
+                        com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("edge", List.of("ext", subId, baseId)),
+                        ctxId, "java.extends", subId,
+                        new com.evolution.analysis.graph.KnowledgeGraph.Target(
+                                com.evolution.analysis.graph.KnowledgeGraph.TargetState.RESOLVED, List.of(baseId), java.util.Optional.empty()),
+                        List.of(subEv.identity()), java.util.Optional.empty()));
+        var g = new com.evolution.analysis.graph.KnowledgeGraph(
+                snap, List.of(ctx), nodes, edges, List.of(ctxEv, baseEv, subEv, bm1Ev, bm2Ev, sf1Ev, sf2Ev, sm1Ev, sm2Ev));
+
+        var q = QmoodQualityModel.fromGraphContext(g, ctxId, 0, 90.0);
+        // DAM: Base has 0 fields (-> 1.0), Sub has 1 private & 1 public (-> 0.5) => mean DAM = 0.75
+        assertEquals(0.75, q.properties().dam(), 1e-4);
+        // CIS: Base has 1 public (compute), Sub has 1 public (compute) => mean CIS = 1.0
+        assertEquals(1.0, q.properties().cis(), 1e-4);
+        // CAM: Base has 2 disjoint params in 2 methods -> 2 / (2*2) = 0.5; Sub has 2 disjoint params -> 0.5 => mean CAM = 0.5
+        assertEquals(0.5, q.properties().cam(), 1e-4);
+        // NOP: Base has 1 abstract, Sub has 1 @Override => mean NOP = 1.0
+        assertEquals(1.0, q.properties().nop(), 1e-4);
+        // MFA: Base has 0 inherited (0), Sub has 1 inherited out of (2 + 1) = 0.3333 => mean MFA = 0.1667
+        assertEquals(0.1667, q.properties().mfa(), 1e-3);
+    }
+
+    private static com.evolution.analysis.graph.KnowledgeGraph.Edge declEdge(
+            String ctxId, String owner, String member, com.evolution.analysis.graph.GraphEvidence ev) {
+        return new com.evolution.analysis.graph.KnowledgeGraph.Edge(
+                com.evolution.analysis.graph.KnowledgeGraph.derivedIdentity("edge", List.of("decl", owner, member)),
+                ctxId, "graph.declares", owner,
+                new com.evolution.analysis.graph.KnowledgeGraph.Target(
+                        com.evolution.analysis.graph.KnowledgeGraph.TargetState.RESOLVED, List.of(member), java.util.Optional.empty()),
+                List.of(ev.identity()), java.util.Optional.empty());
+    }
 }

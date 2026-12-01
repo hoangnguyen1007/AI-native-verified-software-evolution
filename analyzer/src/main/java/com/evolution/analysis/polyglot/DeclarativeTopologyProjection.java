@@ -123,6 +123,9 @@ public final class DeclarativeTopologyProjection {
     private static final Set<String> LAYOUT_CODE_SUBDIRS = Set.of(
             "src", "app", "main", "source");
 
+    private static final Set<String> TOP_SERVICE_CONTAINER_DIRS = Set.of(
+            "src", "services", "apps", "packages", "modules", "microservices");
+
     private static final Set<String> ZUUL_EXCLUDED_TARGET_ROLES = Set.of(
             "EUREKA_SERVER", "CONFIG_SERVER", "ADMIN_SERVER", "HYSTRIX_DASHBOARD",
             "TURBINE", "TURBINE_STREAM", "ZIPKIN_SERVER", "ZIPKIN_STREAM", "ZIPKIN_STREAM_SERVER",
@@ -600,6 +603,7 @@ public final class DeclarativeTopologyProjection {
         var starterSites = new ArrayList<StarterSite>();
         var eventProducerProtosByDir = new HashMap<String, Set<String>>();
         var eventConsumerProtosByDir = new HashMap<String, Set<String>>();
+        var eventProofByDirAndProto = new HashMap<String, ContentDigest>();
         var amqpFactDirs = new HashSet<String>();
         var packagingByDir = new HashMap<String, String>();
         var executableDirs = new HashSet<String>();
@@ -723,7 +727,8 @@ public final class DeclarativeTopologyProjection {
                     String uri = unquoteLiteral(name);
                     String targetSvc = str(attrs.get("targetService"));
                     String propKey = str(attrs.get("propertyKey"));
-                    if (!targetSvc.isEmpty() || !propKey.isEmpty() || !uri.isEmpty()) {
+                    String svcPropKey = str(attrs.get("servicePropertyKey"));
+                    if (!targetSvc.isEmpty() || !propKey.isEmpty() || !svcPropKey.isEmpty() || !uri.isEmpty()) {
                         httpCalls.add(new HttpCallSite(node, doc, dir, uri, targetSvc, propKey, attrs, proof));
                         if (!dir.isEmpty()) dirsWithServiceCallsOrRpc.add(dir);
                     }
@@ -738,15 +743,17 @@ public final class DeclarativeTopologyProjection {
                 case "SOURCE_EVENT_PRODUCER_CANDIDATE" -> {
                     if (!Boolean.TRUE.equals(fact.get("recovered")) && !dir.isEmpty()) {
                         String proto = str(attrs.get("protocol")).toUpperCase(Locale.ROOT);
-                        eventProducerProtosByDir.computeIfAbsent(dir, k -> new TreeSet<>())
-                                .add(proto.isEmpty() ? "EVENT_BUS" : proto);
+                        String p = proto.isEmpty() ? "EVENT_BUS" : proto;
+                        eventProducerProtosByDir.computeIfAbsent(dir, k -> new TreeSet<>()).add(p);
+                        eventProofByDirAndProto.putIfAbsent(dir + "|" + p, proof);
                     }
                 }
                 case "SOURCE_EVENT_CONSUMER_CANDIDATE" -> {
                     if (!Boolean.TRUE.equals(fact.get("recovered")) && !dir.isEmpty()) {
                         String proto = str(attrs.get("protocol")).toUpperCase(Locale.ROOT);
-                        eventConsumerProtosByDir.computeIfAbsent(dir, k -> new TreeSet<>())
-                                .add(proto.isEmpty() ? "EVENT_BUS" : proto);
+                        String p = proto.isEmpty() ? "EVENT_BUS" : proto;
+                        eventConsumerProtosByDir.computeIfAbsent(dir, k -> new TreeSet<>()).add(p);
+                        eventProofByDirAndProto.putIfAbsent(dir + "|" + p, proof);
                     }
                 }
                 case "SOURCE_AMQP_QUEUE", "SOURCE_AMQP_EXCHANGE", "SOURCE_AMQP_BINDING" -> {
@@ -832,6 +839,30 @@ public final class DeclarativeTopologyProjection {
             aggregatorDirs.add("");
         }
 
+        // Fold standalone <service>/{src,app,main,source} code subdirs up to their parent service dir
+        // when no explicit aggregator/solution descriptor exists at <service> itself (e.g. .csproj in <svc>/src).
+        var foldedStandaloneChildToParent = new HashMap<String, String>();
+        for (String d : buildDirsByLength) {
+            if (testModuleDirs.contains(d) || aggregatorDirs.contains(d) || foldedLayoutChildToParent.containsKey(d)) {
+                continue;
+            }
+            int lastSlash = d.lastIndexOf('/');
+            if (lastSlash <= 0) continue;
+            String leafSeg = d.substring(lastSlash + 1).toLowerCase(Locale.ROOT);
+            String parentDir = d.substring(0, lastSlash);
+            if (!LAYOUT_CODE_SUBDIRS.contains(leafSeg)
+                    || buildCompsByDir.containsKey(parentDir)
+                    || TOP_SERVICE_CONTAINER_DIRS.contains(parentDir.toLowerCase(Locale.ROOT))) {
+                continue;
+            }
+            boolean hasSiblingNonTest = buildDirsByLength.stream()
+                    .anyMatch(other -> !other.equals(d) && !testModuleDirs.contains(other)
+                            && other.startsWith(parentDir + "/"));
+            if (!hasSiblingNonTest) {
+                foldedStandaloneChildToParent.put(d, parentDir);
+            }
+        }
+
         var servicesByName = new TreeMap<String, ServiceEntry>();
         var servicesByDir = new TreeMap<String, ServiceEntry>();
         var servicesByNodeId = new LinkedHashMap<String, ServiceEntry>();
@@ -843,24 +874,35 @@ public final class DeclarativeTopologyProjection {
                     || foldedLayoutChildToParent.containsKey(bc.normDir())) {
                 continue;
             }
-            var se = new ServiceEntry(bc.node().identity(), bc.fallbackName(), bc.normDir(), true, bc.isFrontendTool());
-            servicesByName.putIfAbsent(bc.fallbackName(), se);
+            String effectiveDir = foldedStandaloneChildToParent.getOrDefault(bc.normDir(), bc.normDir());
+            String effectiveFallback = foldedStandaloneChildToParent.containsKey(bc.normDir())
+                    ? normalizeName(baseOrDirName(effectiveDir, bc.compId()))
+                    : bc.fallbackName();
+            if (effectiveFallback.isEmpty()) continue;
+            var se = new ServiceEntry(bc.node().identity(), effectiveFallback, effectiveDir, true, bc.isFrontendTool());
+            servicesByName.putIfAbsent(effectiveFallback, se);
             servicesByNodeId.put(bc.node().identity(), se);
-            if (!bc.normDir().isEmpty()) {
-                servicesByDir.putIfAbsent(bc.normDir(), se);
-                codeDirs.add(bc.normDir());
+            if (!effectiveDir.isEmpty()) {
+                servicesByDir.putIfAbsent(effectiveDir, se);
+                codeDirs.add(effectiveDir);
             } else if (buildComps.size() == 1) {
                 servicesByDir.putIfAbsent("", se);
             }
-            String dfPath = dockerfilePathByDir.getOrDefault(bc.normDir(), "");
+            if (!bc.normDir().isEmpty() && !bc.normDir().equals(effectiveDir)) {
+                servicesByDir.putIfAbsent(bc.normDir(), se);
+                codeDirs.add(bc.normDir());
+            }
+            String dfPath = dockerfilePathByDir.getOrDefault(effectiveDir,
+                    dockerfilePathByDir.getOrDefault(bc.normDir(), ""));
             resolver.registerBuildComponent(new CanonicalServiceIdentityResolver.BuildModuleDescriptor(
-                    bc.node().identity(), bc.rawDir(), bc.normDir(), bc.compId(),
-                    bc.fallbackName(), bc.fallbackName(), bc.tool(), bc.languages(),
+                    bc.node().identity(), effectiveDir.isEmpty() ? bc.rawDir() : effectiveDir, effectiveDir, bc.compId(),
+                    effectiveFallback, effectiveFallback, bc.tool(), bc.languages(),
                     packagingByDir.getOrDefault(bc.normDir(), ""),
-                    executableDirs.contains(bc.normDir()),
+                    executableDirs.contains(bc.normDir()) || executableDirs.contains(effectiveDir),
                     descriptorTestProjectDirs.contains(bc.normDir()),
                     !dfPath.isEmpty(), dfPath,
-                    Set.of(), routePrefixesByDir.getOrDefault(bc.normDir(), Set.of())));
+                    Set.of(), routePrefixesByDir.getOrDefault(bc.normDir(),
+                            routePrefixesByDir.getOrDefault(effectiveDir, Set.of()))));
         }
         for (var fold : foldedLayoutChildToParent.entrySet()) {
             ServiceEntry parentEntry = servicesByDir.get(fold.getValue());
@@ -955,10 +997,13 @@ public final class DeclarativeTopologyProjection {
                 roles.eventConsumerProtosByNodeId.computeIfAbsent(se.nodeId(), k -> new TreeSet<>()).addAll(entry.getValue());
             }
         }
-        refreshRoleOwners(roles, leafBuildServices.values(), servicesByName);
+        boolean hasSpringSignals = !springRoles.isEmpty() || !startersByService.isEmpty()
+                || !configIdentities.isEmpty() || !configRefs.isEmpty() || !gatewayRoutes.isEmpty();
+        refreshRoleOwners(roles, leafBuildServices.values(), servicesByName, hasSpringSignals);
 
         // Step 2.6: Reconcile Compose/K8s/Proxy declarations via CanonicalServiceIdentityResolver or promote INFRA_COMPONENTs.
         var docSlotToService = new HashMap<String, ServiceEntry>();
+        var k8sWorkloadByLabel = new HashMap<String, ServiceEntry>();
         var dockerSocketMonitors = new ArrayList<MonitorSite>();
         var explicitIngress = new TreeMap<String, ServiceEntry>();
         var composeContainerServices = new TreeMap<String, ServiceEntry>();
@@ -1007,6 +1052,7 @@ public final class DeclarativeTopologyProjection {
             check(cancelled);
             String norm = normalizeName(decl.rawName());
             if (norm.isEmpty()) continue;
+            boolean optionalOverlay = "OPTIONAL_OVERLAY".equalsIgnoreCase(str(decl.attrs().get("kustomizeScope")));
             String buildDir = normDir(str(decl.attrs().get("buildDir")));
             String declParent = parentDirOf(decl.path());
             String resolvedBuildDir = (!buildDir.isEmpty() && !declParent.isEmpty()
@@ -1017,6 +1063,9 @@ public final class DeclarativeTopologyProjection {
             boolean proxyDecl = isProxyDecl(decl.nodeKind(), decl.attrs());
             boolean standaloneProxyDecl = proxyDecl && !"compose_service".equals(decl.nodeKind()) && !decl.nodeKind().startsWith("k8s_");
             String img = !decl.slot().isEmpty() ? docSlotToImage.getOrDefault(decl.doc() + "|" + decl.slot(), "") : "";
+            if (img.isEmpty()) {
+                img = str(decl.attrs().get("image"));
+            }
             if (img.isEmpty() && !resolvedBuildDir.isEmpty()) {
                 img = dockerfileDirToImage.getOrDefault(resolvedBuildDir, "");
             }
@@ -1032,6 +1081,8 @@ public final class DeclarativeTopologyProjection {
             boolean dockerSocket = "true".equalsIgnoreCase(str(decl.attrs().get("dockerSocket")));
             String selectorTarget = "k8s_service".equals(decl.nodeKind())
                     ? normalizeName(str(decl.attrs().get("selectorTarget"))) : "";
+            String templateAppLabel = isK8sWorkload(decl.nodeKind())
+                    ? normalizeName(str(decl.attrs().get("templateAppLabel"))) : "";
             boolean singleDeclDoc = !decl.doc().isEmpty() && docDeclCounts.getOrDefault(decl.doc(), 0) == 1;
             var declLayer = "compose_service".equals(decl.nodeKind())
                     ? CanonicalServiceIdentityResolver.EvidenceLayer.COMPOSE
@@ -1049,6 +1100,9 @@ public final class DeclarativeTopologyProjection {
             ServiceEntry matched = standaloneProxyDecl
                     ? resolveOwnerService(decl.dir(), decl.path(), servicesByDir)
                     : null;
+            if (matched == null && "k8s_service".equals(decl.nodeKind()) && !selectorTarget.isEmpty()) {
+                matched = k8sWorkloadByLabel.get(selectorTarget);
+            }
             if (matched == null) {
                 boolean strictInfra = isDatastoreOrBrokerOrLogInfra(norm, img);
                 var signal = new CanonicalServiceIdentityResolver.DeclarationSignal(
@@ -1076,8 +1130,16 @@ public final class DeclarativeTopologyProjection {
             boolean isKnownInfra = isInfraNameOrImage(norm, img);
             boolean noCodeDir = decl.dir().isEmpty() || (!codeDirs.contains(decl.dir()) && servicesByDir.get(decl.dir()) == null);
             boolean k8sWorkload = isK8sWorkload(decl.nodeKind());
+            if (optionalOverlay && matched == null) {
+                continue;
+            }
 
             if (matched != null) {
+                if (optionalOverlay) {
+                    if (!decl.slot().isEmpty()) docSlotToService.put(decl.doc() + "|" + decl.slot(), matched);
+                    docSlotToService.put(decl.doc() + "|" + decl.node().identity(), matched);
+                    continue;
+                }
                 if (declLayer != null) {
                     resolver.recordLayer(matched.nodeId(), declLayer);
                 }
@@ -1144,6 +1206,12 @@ public final class DeclarativeTopologyProjection {
                 if (proxyDecl || isReverseProxyNameOrImage(norm, img)) {
                     roles.reverseProxyNodeIds.add(matched.nodeId());
                     explicitIngress.put(matched.nodeId(), matched);
+                }
+                if (k8sWorkload) {
+                    k8sWorkloadByLabel.putIfAbsent(norm, matched);
+                    if (!templateAppLabel.isEmpty()) {
+                        k8sWorkloadByLabel.putIfAbsent(templateAppLabel, matched);
+                    }
                 }
             } else if (proxyDecl || isKnownInfra
                     || ("compose_service".equals(decl.nodeKind()) && noCodeDir)
@@ -1229,6 +1297,13 @@ public final class DeclarativeTopologyProjection {
                     roles.reverseProxyNodeIds.add(entry.nodeId());
                     explicitIngress.put(entry.nodeId(), entry);
                 }
+                if (k8sWorkload) {
+                    k8sWorkloadByLabel.putIfAbsent(norm, entry);
+                    k8sWorkloadByLabel.putIfAbsent(canonicalInfra, entry);
+                    if (!templateAppLabel.isEmpty()) {
+                        k8sWorkloadByLabel.putIfAbsent(templateAppLabel, entry);
+                    }
+                }
             }
         }
 
@@ -1247,7 +1322,7 @@ public final class DeclarativeTopologyProjection {
         }
 
         // Refresh role owners now that Compose/K8s infra components, Docker images, and ports are registered.
-        refreshRoleOwners(roles, leafBuildServices.values(), servicesByName);
+        refreshRoleOwners(roles, leafBuildServices.values(), servicesByName, hasSpringSignals);
 
         // Helper to resolve or promote referenced infrastructure components (reusing existing infra first via O(1) index).
         java.util.function.Function<String, ServiceEntry> resolveOrPromoteTarget = rawTarget -> {
@@ -1401,6 +1476,9 @@ public final class DeclarativeTopologyProjection {
         // 1. Compose depends_on / links / external_links / env and K8s env refs
         for (var ref : envOrDepRefs) {
             check(cancelled);
+            if ("OPTIONAL_OVERLAY".equalsIgnoreCase(str(ref.attrs().get("kustomizeScope")))) {
+                continue;
+            }
             ServiceEntry src = !ref.owner().isEmpty() ? docSlotToService.get(ref.doc() + "|" + ref.owner()) : null;
             if (src == null) src = docSlotToService.get(ref.doc());
             if (src == null) src = resolveOwnerService(ref.dir(), ref.path(), servicesByDir);
@@ -1563,12 +1641,27 @@ public final class DeclarativeTopologyProjection {
         for (var call : httpCalls) {
             check(cancelled);
             ServiceEntry src = servicesByDir.get(call.dir());
+            if (src == null) src = resolveOwnerService(call.dir(), "", servicesByDir);
             if (src == null) continue;
             String resolvedUri = call.uri();
             ServiceEntry dst = null;
 
             if (!call.targetService().isEmpty() && !isLoopback(call.targetService())) {
                 dst = resolveServiceByNameOrAlias(call.targetService(), servicesByName, leafBuildServices.values());
+            }
+            String svcPropKey = str(call.attrs().get("servicePropertyKey"));
+            if (dst == null && !svcPropKey.isEmpty()) {
+                PropSite svcProp = lookupConfigProperty(svcPropKey, src, propsByServiceId, propsByRepoFile, globalProps);
+                if (svcProp != null && !svcProp.value().isEmpty()) {
+                    String resolvedSvcVal = resolveInlinePlaceholders(svcProp.value(), src, propsByServiceId, propsByRepoFile, globalProps);
+                    String propTarget = !svcProp.target().isEmpty() ? svcProp.target() : extractUriHostRaw(resolvedSvcVal);
+                    if (propTarget.isEmpty() && !resolvedSvcVal.contains("://") && !resolvedSvcVal.contains("${")) {
+                        propTarget = resolvedSvcVal.trim();
+                    }
+                    if (!propTarget.isEmpty() && !isLoopback(propTarget)) {
+                        dst = resolveServiceByNameOrAlias(propTarget, servicesByName, leafBuildServices.values());
+                    }
+                }
             }
             if (dst == null && !call.propertyKey().isEmpty()) {
                 PropSite prop = lookupConfigProperty(call.propertyKey(), src, propsByServiceId, propsByRepoFile, globalProps);
@@ -1584,6 +1677,9 @@ public final class DeclarativeTopologyProjection {
                         dst = resolveServiceByNameOrAlias(propTarget, servicesByName, leafBuildServices.values());
                     }
                 }
+            }
+            if (resolvedUri.contains("${")) {
+                resolvedUri = resolveInlinePlaceholders(resolvedUri, src, propsByServiceId, propsByRepoFile, globalProps);
             }
             if (dst == null && !resolvedUri.isEmpty()) {
                 String rawHost = extractUriHostRaw(resolvedUri);
@@ -1655,9 +1751,48 @@ public final class DeclarativeTopologyProjection {
             }
         }
 
+        // 5c. Direct evidenced Java messaging (@RabbitListener/@KafkaListener/@StreamListener/RabbitTemplate/KafkaTemplate)
+        //     -> declared broker (STRICT & DFD_EXPORT)
+        ServiceEntry declaredRabbit = findExistingInfraIndexed(servicesByName, infraEntries, infraByBaseToken, roles, true, "rabbitmq", "rabbit");
+        ServiceEntry declaredKafka = findExistingInfraIndexed(servicesByName, infraEntries, infraByBaseToken, roles, true, "kafka");
+        if (declaredRabbit != null || declaredKafka != null) {
+            for (var src : leafBuildServices.values()) {
+                check(cancelled);
+                var protos = new TreeSet<String>();
+                protos.addAll(roles.eventProducerProtosByNodeId.getOrDefault(src.nodeId(), Set.of()));
+                protos.addAll(roles.eventConsumerProtosByNodeId.getOrDefault(src.nodeId(), Set.of()));
+                for (String proto : protos) {
+                    ServiceEntry broker = switch (proto) {
+                        case "RABBITMQ" -> declaredRabbit;
+                        case "KAFKA" -> declaredKafka;
+                        case "SPRING_CLOUD_STREAM" -> (declaredRabbit != null && declaredKafka == null)
+                                ? declaredRabbit
+                                : ((declaredKafka != null && declaredRabbit == null) ? declaredKafka : null);
+                        default -> null;
+                    };
+                    if (broker == null || src.nodeId().equals(broker.nodeId())) continue;
+                    ContentDigest msgProof = eventProofByDirAndProto.get(src.dirPrefix() + "|" + proto);
+                    if (msgProof == null) {
+                        for (var e : eventProofByDirAndProto.entrySet()) {
+                            if (e.getKey().endsWith("|" + proto)
+                                    && (e.getKey().startsWith(src.dirPrefix() + "/"))) {
+                                msgProof = e.getValue();
+                                break;
+                            }
+                        }
+                    }
+                    if (msgProof != null) {
+                        recordOrientedEdge(profile, pendingEdges, existingCalls, infraAppLayersByNodeId, src, broker,
+                                msgProof, "JAVA_MESSAGING_BROKER", "SOURCE_SYNTAX", "SOURCE_SYNTAX", false, null, roles);
+                    }
+                }
+            }
+        }
+
         // 6. Opt-In DFD_EXPORT Compatibility Rules (all derived actors/edges tagged trust="DERIVED_DFD_POLICY"
         //    and concordance="DERIVED_DFD_ORIENTATION", strictly driven by generic ProtocolOrientationRole)
         if (profile == ServiceArchitectureProjection.ProjectionProfile.DFD_EXPORT) {
+            if (hasSpringSignals) {
             // Rule 6a: Starter-evidenced & Spring-role control-plane / infra wiring
             ServiceEntry existingRabbit = findExistingInfraIndexed(servicesByName, infraEntries, infraByBaseToken, roles, true, "rabbitmq", "rabbit");
             ServiceEntry existingKafka = findExistingInfraIndexed(servicesByName, infraEntries, infraByBaseToken, roles, true, "kafka");
@@ -1876,6 +2011,7 @@ public final class DeclarativeTopologyProjection {
                     }
                 }
             }
+            }
 
             // Rule 6c: Evidenced container observability/telemetry agents mounting /var/run/docker.sock -> DFD telemetry flow (target -> collector)
             // Require explicit observability/telemetry agent signals (image or role token) and exclude non-observability containers.
@@ -1953,6 +2089,7 @@ public final class DeclarativeTopologyProjection {
                 || !executableDirs.isEmpty()
                 || !springRoles.isEmpty();
         int totalLeafBuildCount = leafBuildServices.size();
+        var nonDeployableNodeIds = new HashSet<String>();
 
         for (var bc : buildComps) {
             if (aggregatorDirs.contains(bc.normDir()) || foldedLayoutChildToParent.containsKey(bc.normDir())) {
@@ -1960,8 +2097,13 @@ public final class DeclarativeTopologyProjection {
             }
             String nodeId = bc.node().identity();
             String nodeKey = bc.node().context() + "|" + nodeId;
+            if ("SHARED_LIBRARY_MODULE".equals(bc.node().kind())) {
+                nonDeployableNodeIds.add(nodeId);
+                continue;
+            }
             boolean isTestOnly = testModuleDirs.contains(bc.normDir());
             if (isTestOnly) {
+                nonDeployableNodeIds.add(nodeId);
                 var classProof = GraphEvidence.capture("architecture.component-classification", Map.of(
                         "provider", PROVIDER,
                         "role", CanonicalServiceIdentityResolver.ComponentRole.TEST_ONLY_MODULE.name(),
@@ -1982,19 +2124,22 @@ public final class DeclarativeTopologyProjection {
             }
 
             ServiceEntry se = servicesByNodeId.get(nodeId);
+            String effectiveDir = foldedStandaloneChildToParent.getOrDefault(bc.normDir(), bc.normDir());
             String svcName = se != null ? se.canonicalName() : bc.fallbackName();
-            boolean hasDf = dockerfilePathByDir.containsKey(bc.normDir()) || resolver.hasDockerfile(nodeId);
+            boolean hasDf = dockerfilePathByDir.containsKey(effectiveDir)
+                    || dockerfilePathByDir.containsKey(bc.normDir())
+                    || resolver.hasDockerfile(nodeId);
             boolean hasCompose = composeWorkloadNodeIds.contains(nodeId);
             boolean hasK8s = k8sWorkloadNodeIds.contains(nodeId);
             boolean hasSpringRole = !roles.rolesByNodeId.getOrDefault(nodeId, Set.of()).isEmpty();
-            boolean hasSpringApp = bestIdentityByDir.containsKey(bc.normDir());
+            boolean hasSpringApp = bestIdentityByDir.containsKey(bc.normDir()) || bestIdentityByDir.containsKey(effectiveDir);
             boolean hasPort = !roles.portsByNodeId.getOrDefault(nodeId, Set.of()).isEmpty();
-            boolean hasEp = dirsWithEndpointsOrRoutes.contains(bc.normDir());
-            boolean hasCallOrRpc = dirsWithServiceCallsOrRpc.contains(bc.normDir());
+            boolean hasEp = dirsWithEndpointsOrRoutes.contains(effectiveDir) || dirsWithEndpointsOrRoutes.contains(bc.normDir());
+            boolean hasCallOrRpc = dirsWithServiceCallsOrRpc.contains(effectiveDir) || dirsWithServiceCallsOrRpc.contains(bc.normDir());
             boolean hasEv = !roles.eventProducerProtosByNodeId.getOrDefault(nodeId, Set.of()).isEmpty()
                     || !roles.eventConsumerProtosByNodeId.getOrDefault(nodeId, Set.of()).isEmpty();
             String pkg = packagingByDir.getOrDefault(bc.normDir(), "");
-            boolean execPkg = executableDirs.contains(bc.normDir());
+            boolean execPkg = executableDirs.contains(bc.normDir()) || executableDirs.contains(effectiveDir);
 
             var role = CanonicalServiceIdentityResolver.classifyBuildComponent(
                     new CanonicalServiceIdentityResolver.ClassificationSignals(
@@ -2008,6 +2153,7 @@ public final class DeclarativeTopologyProjection {
 
             var baseNode = additions.getOrDefault(nodeKey, bc.node());
             if (role == CanonicalServiceIdentityResolver.ComponentRole.SHARED_LIBRARY_MODULE) {
+                nonDeployableNodeIds.add(nodeId);
                 var classProof = GraphEvidence.capture("architecture.component-classification", Map.of(
                         "provider", PROVIDER,
                         "role", role.name(),
@@ -2031,7 +2177,7 @@ public final class DeclarativeTopologyProjection {
                 idFields.put("provider", PROVIDER);
                 idFields.put("serviceName", displayServiceName);
                 idFields.put("name", svcName);
-                idFields.put("directory", bc.rawDir());
+                idFields.put("directory", foldedStandaloneChildToParent.containsKey(bc.normDir()) ? effectiveDir : bc.rawDir());
                 if (origin != null && origin.sourceEvidence() != null) {
                     idFields.put("sourceEvidence", origin.sourceEvidence());
                 }
@@ -2083,7 +2229,7 @@ public final class DeclarativeTopologyProjection {
                     List.of(updatedProof.identity())));
         }
 
-        materializePendingEdges(pendingEdges, addedEdges, evidence, root);
+        materializePendingEdges(pendingEdges, addedEdges, evidence, nonDeployableNodeIds, root);
 
         nodes.putAll(additions);
         edges.putAll(addedEdges);
@@ -2234,6 +2380,10 @@ public final class DeclarativeTopologyProjection {
             String sourceLayer, boolean dfdDerived,
             ProtocolOrientationRole orientationRole,
             boolean directEvidence) {
+        if (src == null || dst == null || src.nodeId().equals(dst.nodeId())
+                || (!src.canonicalName().isEmpty() && src.canonicalName().equals(dst.canonicalName()))) {
+            return;
+        }
         String key = src.nodeId() + "->" + dst.nodeId();
         if (existingCalls.contains(key)) {
             return;
@@ -2255,8 +2405,13 @@ public final class DeclarativeTopologyProjection {
             Map<String, PendingEdge> pendingEdges,
             Map<String, KnowledgeGraph.Edge> edges,
             Map<String, GraphEvidence> evidence,
+            Set<String> nonDeployableNodeIds,
             String root) {
         for (var pending : pendingEdges.values()) {
+            if (nonDeployableNodeIds.contains(pending.src.nodeId())
+                    || nonDeployableNodeIds.contains(pending.dst.nodeId())) {
+                continue;
+            }
             var concordance = classifyConcordance(pending.layers, pending.dfdDerived);
             var proofFields = new LinkedHashMap<String, Object>();
             proofFields.put("provider", PROVIDER);
@@ -2291,11 +2446,15 @@ public final class DeclarativeTopologyProjection {
     }
 
     private static void refreshRoleOwners(RoleContext roles, Collection<ServiceEntry> buildServices,
-            Map<String, ServiceEntry> servicesByName) {
-        roles.configServer = findRoleOwner(roles, buildServices, servicesByName,
-                Set.of("CONFIG_SERVER"), List.of("config", "config-server", "config-service"));
-        roles.eurekaServer = findRoleOwner(roles, buildServices, servicesByName,
-                Set.of("EUREKA_SERVER"), List.of("eureka", "eureka-server", "registry", "discovery", "discovery-server"));
+            Map<String, ServiceEntry> servicesByName, boolean hasSpringSignals) {
+        roles.configServer = hasSpringSignals
+                ? findRoleOwner(roles, buildServices, servicesByName,
+                        Set.of("CONFIG_SERVER"), List.of("config", "config-server", "config-service"))
+                : null;
+        roles.eurekaServer = hasSpringSignals
+                ? findRoleOwner(roles, buildServices, servicesByName,
+                        Set.of("EUREKA_SERVER"), List.of("eureka", "eureka-server", "registry", "discovery", "discovery-server"))
+                : null;
         roles.zipkinServer = findRoleOwner(roles, buildServices, servicesByName,
                 Set.of("ZIPKIN_SERVER", "ZIPKIN_STREAM_SERVER"), List.of("zipkin", "zipkin-server"));
         if (roles.zipkinServer == null) {
@@ -2307,14 +2466,22 @@ public final class DeclarativeTopologyProjection {
         if (roles.zipkinServer == null) {
             roles.zipkinServer = findUniqueByPort(servicesByName, roles, "9411");
         }
-        roles.adminServer = findRoleOwner(roles, buildServices, servicesByName,
-                Set.of("ADMIN_SERVER"), List.of("admin", "admin-server", "spring-boot-admin"));
-        roles.authServer = findRoleOwner(roles, buildServices, servicesByName,
-                Set.of("OAUTH2_AUTH_SERVER"), List.of("auth", "auth-service", "uaa", "oauth", "oauth2", "authorization-server"));
-        roles.hystrixDashboard = findRoleOwner(roles, buildServices, servicesByName,
-                Set.of("HYSTRIX_DASHBOARD"), List.of("hystrix-dashboard", "hystrix"));
-        roles.turbineServer = findRoleOwner(roles, buildServices, servicesByName,
-                Set.of("TURBINE", "TURBINE_STREAM"), List.of("turbine", "turbine-server", "turbine-stream"));
+        roles.adminServer = hasSpringSignals
+                ? findRoleOwner(roles, buildServices, servicesByName,
+                        Set.of("ADMIN_SERVER"), List.of("admin", "admin-server", "spring-boot-admin"))
+                : null;
+        roles.authServer = hasSpringSignals
+                ? findRoleOwner(roles, buildServices, servicesByName,
+                        Set.of("OAUTH2_AUTH_SERVER"), List.of("auth", "auth-service", "uaa", "oauth", "oauth2", "authorization-server"))
+                : null;
+        roles.hystrixDashboard = hasSpringSignals
+                ? findRoleOwner(roles, buildServices, servicesByName,
+                        Set.of("HYSTRIX_DASHBOARD"), List.of("hystrix-dashboard", "hystrix"))
+                : null;
+        roles.turbineServer = hasSpringSignals
+                ? findRoleOwner(roles, buildServices, servicesByName,
+                        Set.of("TURBINE", "TURBINE_STREAM"), List.of("turbine", "turbine-server", "turbine-stream"))
+                : null;
     }
 
     private static ServiceEntry findRoleOwner(RoleContext roles, Collection<ServiceEntry> buildServices,
@@ -2749,6 +2916,28 @@ public final class DeclarativeTopologyProjection {
             if (all.stream().allMatch(p -> p.value().equals(first))) return all.getFirst();
         }
         return null;
+    }
+
+    private static String resolveInlinePlaceholders(String raw, ServiceEntry src,
+            Map<String, Map<String, PropSite>> propsByServiceId,
+            Map<String, Map<String, PropSite>> propsByRepoFile,
+            Map<String, List<PropSite>> globalProps) {
+        if (raw == null || !raw.contains("${")) return raw == null ? "" : raw;
+        String current = raw;
+        for (int depth = 0; depth < 8 && current.contains("${"); depth++) {
+            int start = current.indexOf("${");
+            int end = current.indexOf('}', start + 2);
+            if (end < 0) break;
+            String expr = current.substring(start + 2, end);
+            int colon = expr.indexOf(':');
+            String key = (colon >= 0 ? expr.substring(0, colon) : expr).trim();
+            String defVal = colon >= 0 ? expr.substring(colon + 1) : "";
+            PropSite found = key.isEmpty() ? null : lookupConfigProperty(key, src, propsByServiceId, propsByRepoFile, globalProps);
+            String replacement = (found != null && !found.value().isEmpty()) ? found.value() : defVal;
+            if (replacement.isEmpty()) break;
+            current = current.substring(0, start) + replacement + current.substring(end + 1);
+        }
+        return current;
     }
 
     /**
@@ -3285,12 +3474,7 @@ public final class DeclarativeTopologyProjection {
     }
 
     private static boolean isTestOnlyModuleDir(String normDir) {
-        if (normDir == null || normDir.isEmpty()) return false;
-        String base = baseOrDirName(normDir, "").toLowerCase(Locale.ROOT);
-        return TEST_MODULE_DIR_NAMES.contains(base)
-                || base.endsWith("-tests") || base.endsWith("-test")
-                || base.endsWith(".tests") || base.endsWith(".test")
-                || base.endsWith("_tests") || base.endsWith("_test");
+        return CanonicalServiceIdentityResolver.isTestOnlyModuleDir(normDir);
     }
 
     private static boolean isExplicitExternalHttpsUrl(String uri, Map<String, ServiceEntry> servicesByName) {
@@ -3438,6 +3622,12 @@ public final class DeclarativeTopologyProjection {
         }
         for (String knownImg : INFRA_IMAGES) {
             if (img.contains(knownImg)) return true;
+        }
+        for (String tok : DATASTORE_IMAGE_TOKENS) {
+            if (tok.length() >= 3 && img.contains(tok)) return true;
+        }
+        for (String tok : BROKER_TOKENS) {
+            if (tok.length() >= 3 && img.contains(tok)) return true;
         }
         return false;
     }

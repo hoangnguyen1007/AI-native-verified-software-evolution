@@ -14,6 +14,7 @@ import com.github.javaparser.ast.stmt.ExplicitConstructorInvocationStmt;
 import com.github.javaparser.ast.type.TypeParameter;
 import com.github.javaparser.resolution.UnsolvedSymbolException;
 import com.github.javaparser.resolution.declarations.*;
+import com.github.javaparser.resolution.types.ResolvedReferenceType;
 import com.github.javaparser.resolution.types.ResolvedType;
 import com.github.javaparser.symbolsolver.JavaSymbolSolver;
 import java.util.*;
@@ -328,7 +329,9 @@ final class Extraction {
                     android.isAndroidUsed(),
                     request.sourceRecovery() ? activeExplicitImports.materializedSignatures() : Map.of(),
                     passiveStubs.synthesizedCount() > 0,
-                    Set.copyOf(passiveStubs.synthesizedFqns())));
+                    Set.copyOf(passiveStubs.synthesizedFqns()),
+                    passiveStubs.synthesizedCount(),
+                    passiveStubs.generatorSummary().toString()));
         }
         progress.onModuleCompleted(
                 request.module().value(),
@@ -1054,6 +1057,10 @@ final class Extraction {
                 }
                 updatedEntries.put(docId, cached);
             }
+            if (prevEntry.hasPassiveStubs() && prevEntry.passiveStubCount() > 0) {
+                diagnostics.add(PassiveGeneratedStubSynthesizer.diagnosticFor(
+                        prevEntry.passiveStubCount(), prevEntry.passiveStubGenerators()));
+            }
             var assembled = IncrementalAndParallelSupport.assembleFromUnitEntries(
                     request, VERSION, fastArchitecture, false,
                     updatedEntries.values(), reactorDocOrder, diagnostics);
@@ -1064,7 +1071,8 @@ final class Extraction {
             if (!shiftedReactorDocs.isEmpty()) {
                 ModuleIncrementalCache.put(new ModuleIncrementalCache.ModuleEntry(
                         moduleContextKey, Set.of(), Map.copyOf(updatedEntries), Map.copyOf(nextReactorAbis), false,
-                        prevEntry.recoverySignatures(), prevEntry.hasPassiveStubs(), prevEntry.passiveStubFqns()));
+                        prevEntry.recoverySignatures(), prevEntry.hasPassiveStubs(), prevEntry.passiveStubFqns(),
+                        prevEntry.passiveStubCount(), prevEntry.passiveStubGenerators()));
             }
             int totalFiles = request.sources().size();
             progress.onModuleStarted(request.module().value(), request.sourceSet().name(), totalFiles);
@@ -3462,18 +3470,170 @@ final class Extraction {
                 if (request.sourceRecovery())
                     recoveryCallInputs.add(call);
                 return result;
-            } catch (UnsolvedSymbolException missing) {
-                var screened = screenDeclaredMethodByArity(call, recoveryReceiver(call, call.getScope()));
-                if (screened.isPresent()) {
-                    var result = callable(screened.orElseThrow(), call);
+            } catch (UnsolvedSymbolException | UnsupportedOperationException missing) {
+                var chained = resolveChainedGenericCall(call, 0);
+                if (chained.isPresent()) {
+                    var result = callable(chained.orElseThrow(), call);
                     if (request.sourceRecovery())
                         recoveryCallInputs.add(call);
                     return result;
+                }
+                if (missing instanceof UnsolvedSymbolException unsolved) {
+                    var screened = screenDeclaredMethodByArity(call, recoveryReceiver(call, call.getScope()));
+                    if (screened.isPresent()) {
+                        var result = callable(screened.orElseThrow(), call);
+                        if (request.sourceRecovery())
+                            recoveryCallInputs.add(call);
+                        return result;
+                    }
                 }
                 throw missing;
             }
         }
         return callable(((ObjectCreationExpr) expression).resolve());
+    }
+
+    private Optional<ResolvedMethodDeclaration> resolveChainedGenericCall(MethodCallExpr call, int depth) {
+        if (call == null || depth > 8 || call.getScope().isEmpty()) {
+            return Optional.empty();
+        }
+        Expression scope = call.getScope().orElseThrow();
+        while (scope instanceof EnclosedExpr enclosed) {
+            scope = enclosed.getInner();
+        }
+        if (!(scope instanceof MethodCallExpr innerCall)) {
+            return Optional.empty();
+        }
+        ResolvedType receiverType = resolveChainedReturnType(innerCall, depth + 1);
+        if (receiverType == null || !receiverType.isReferenceType()) {
+            return Optional.empty();
+        }
+        ResolvedReferenceType refReceiver = receiverType.asReferenceType();
+        if (refReceiver.getTypeDeclaration().isEmpty()) {
+            return Optional.empty();
+        }
+        String methodName = call.getNameAsString();
+        int argCount = call.getArguments().size();
+        List<ResolvedType> argTypes = new ArrayList<>(argCount);
+        for (Expression arg : call.getArguments()) {
+            try {
+                argTypes.add(arg.calculateResolvedType());
+            } catch (RuntimeException ex) {
+                if (arg instanceof MethodCallExpr argCall) {
+                    ResolvedType argRet = resolveChainedReturnType(argCall, depth + 1);
+                    if (argRet == null) {
+                        return Optional.empty();
+                    }
+                    argTypes.add(argRet);
+                } else {
+                    return Optional.empty();
+                }
+            }
+        }
+        var uniqueByErasedSig = new LinkedHashMap<String, ResolvedMethodDeclaration>();
+        for (ResolvedMethodDeclaration cand : refReceiver.getAllMethods()) {
+            if (!cand.getName().equals(methodName)) {
+                continue;
+            }
+            boolean varargs = cand.hasVariadicParameter();
+            int paramCount = cand.getNumberOfParams();
+            if ((!varargs && paramCount != argCount) || (varargs && argCount < paramCount - 1)) {
+                continue;
+            }
+            boolean compatible = true;
+            for (int i = 0; i < argCount; i++) {
+                int pIdx = varargs && i >= paramCount - 1 ? paramCount - 1 : i;
+                ResolvedType paramType = substituteTypeParamsForMethod(refReceiver, cand, cand.getParam(pIdx).getType());
+                if (varargs && i >= paramCount - 1 && paramType.isArray()) {
+                    ResolvedType component = paramType.asArrayType().getComponentType();
+                    if (component.isAssignableBy(argTypes.get(i)) || paramType.isAssignableBy(argTypes.get(i))) {
+                        continue;
+                    }
+                }
+                if (paramType.isTypeVariable()) {
+                    continue;
+                }
+                if (!paramType.isAssignableBy(argTypes.get(i))) {
+                    compatible = false;
+                    break;
+                }
+            }
+            if (compatible) {
+                uniqueByErasedSig.putIfAbsent(erasedParamSignature(cand), cand);
+            }
+        }
+        if (uniqueByErasedSig.size() == 1) {
+            return Optional.of(uniqueByErasedSig.values().iterator().next());
+        }
+        return Optional.empty();
+    }
+
+    private ResolvedType resolveChainedReturnType(MethodCallExpr innerCall, int depth) {
+        if (innerCall == null || depth > 8) {
+            return null;
+        }
+        ResolvedMethodDeclaration innerMethod;
+        try {
+            innerMethod = innerCall.resolve();
+        } catch (RuntimeException ex) {
+            innerMethod = resolveChainedGenericCall(innerCall, depth + 1).orElse(null);
+        }
+        if (innerMethod == null) {
+            return null;
+        }
+        ResolvedType rawReturn = innerMethod.getReturnType();
+        if (innerCall.getScope().isEmpty()) {
+            return rawReturn;
+        }
+        Expression innerScope = innerCall.getScope().orElseThrow();
+        while (innerScope instanceof EnclosedExpr enclosed) {
+            innerScope = enclosed.getInner();
+        }
+        ResolvedType innerReceiverType = null;
+        try {
+            innerReceiverType = innerScope.calculateResolvedType();
+        } catch (RuntimeException ex) {
+            if (innerScope instanceof MethodCallExpr nestedScopeCall) {
+                innerReceiverType = resolveChainedReturnType(nestedScopeCall, depth + 1);
+            }
+        }
+        if (innerReceiverType != null && innerReceiverType.isReferenceType()) {
+            return substituteTypeParamsForMethod(innerReceiverType.asReferenceType(), innerMethod, rawReturn);
+        }
+        return rawReturn;
+    }
+
+    private static ResolvedType substituteTypeParamsForMethod(
+            ResolvedReferenceType receiverType,
+            ResolvedMethodDeclaration method,
+            ResolvedType type) {
+        if (receiverType == null || method == null || type == null) {
+            return type;
+        }
+        String declaringQName = method.declaringType().getQualifiedName();
+        ResolvedType current = receiverType.typeParametersMap().replaceAll(type);
+        if (current.equals(type) && !declaringQName.equals(receiverType.getQualifiedName())) {
+            for (ResolvedReferenceType anc : receiverType.getAllAncestors()) {
+                if (declaringQName.equals(anc.getQualifiedName())) {
+                    current = anc.typeParametersMap().replaceAll(current);
+                    break;
+                }
+            }
+        }
+        return current;
+    }
+
+    private static String erasedParamSignature(ResolvedMethodDeclaration method) {
+        var sb = new StringBuilder(method.getName()).append('(');
+        for (int i = 0; i < method.getNumberOfParams(); i++) {
+            if (i > 0) sb.append(',');
+            try {
+                sb.append(method.getParam(i).getType().erasure().describe());
+            } catch (RuntimeException ex) {
+                sb.append(method.getParam(i).describeType());
+            }
+        }
+        return sb.append(')').toString();
     }
 
     private boolean boundedReceiver(Optional<Expression> scope) {
@@ -3519,7 +3679,13 @@ final class Extraction {
                 }
                 requireRecoveryReceiverType(nested);
                 if (nested != deferred) {
-                    nested.resolve();
+                    try {
+                        nested.resolve();
+                    } catch (UnsolvedSymbolException | UnsupportedOperationException nestedMissing) {
+                        if (resolveChainedGenericCall(nested, 0).isEmpty()) {
+                            throw nestedMissing;
+                        }
+                    }
                     recoveryCallInputs.add(nested);
                 }
             }
@@ -3554,6 +3720,15 @@ final class Extraction {
                         : scope instanceof TypeExpr expression ? expression.getType().resolve()
                                 : scope.calculateResolvedType();
             } catch (UnsolvedSymbolException missing) {
+                Expression unwrappedScope = scope;
+                while (unwrappedScope instanceof EnclosedExpr enclosed)
+                    unwrappedScope = enclosed.getInner();
+                if (unwrappedScope instanceof MethodCallExpr innerCall) {
+                    ResolvedType chainedType = resolveChainedReturnType(innerCall, 0);
+                    if (chainedType != null && chainedType.isReferenceType()) {
+                        return chainedType.asReferenceType().getTypeDeclaration().orElseThrow();
+                    }
+                }
                 var context = com.github.javaparser.symbolsolver.javaparsermodel.JavaParserFactory.getContext(scope,
                         activeSolver);
                 if (scope instanceof NameExpr name && context.solveSymbol(name.getNameAsString()).isSolved())

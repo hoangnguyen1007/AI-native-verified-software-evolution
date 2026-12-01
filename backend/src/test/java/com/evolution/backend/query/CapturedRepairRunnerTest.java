@@ -81,7 +81,50 @@ final class CapturedRepairRunnerTest {
         assertEquals(200, caps.status());
         String json = new String(caps.body());
         assertTrue(json.contains("\"isolatedRepairRunnerEnabled\":false"));
-        assertTrue(json.contains("\"repairRecipeCount\":22"));
+        assertTrue(json.contains("\"repairRecipeCount\":30"));
+    }
+
+    @Test
+    void waveD3EmitsM2ReadonlyMountAndSelectedModulesFlagsCleanly() {
+        var baseCfg = new CapturedRepairRunner.Config(
+                "python3",
+                Optional.empty(),
+                "maven",
+                Optional.of(temp.resolve("apache-maven.zip")),
+                Optional.of(temp.resolve("m2-repo")),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                false,
+                temp.resolve("work"),
+                Duration.ofMinutes(5));
+        assertFalse(baseCfg.m2ReadonlyMount());
+
+        var tier1Cfg = CapturedRepairRunner.tier1FastLoopConfig(baseCfg, temp);
+        assertTrue(tier1Cfg.m2ReadonlyMount());
+        assertEquals(CapturedRepairRunner.IsolationMode.DOCKER_HARDENED_CONTAINER, tier1Cfg.isolationMode());
+
+        var cmd = CapturedRepairRunner.buildCommand(
+                temp.resolve("run.py"),
+                temp.resolve("repo"),
+                temp.resolve("proposal.json"),
+                temp.resolve("verification.json"),
+                temp.resolve("out"),
+                tier1Cfg.withM2ReadonlyMount(true),
+                false,
+                Optional.empty(),
+                Optional.of("com.acme.alpha.AlphaServiceTest"),
+                Optional.of("mod-alpha,mod-beta"));
+        assertTrue(cmd.contains("--m2-readonly-mount"));
+        assertTrue(cmd.contains("--selected-tests"));
+        assertTrue(cmd.contains("com.acme.alpha.AlphaServiceTest"));
+        assertTrue(cmd.contains("--selected-modules"));
+        assertTrue(cmd.contains("mod-alpha,mod-beta"));
+
+        assertThrows(IllegalArgumentException.class, () -> CapturedRepairRunner.buildCommand(
+                temp.resolve("run.py"), temp.resolve("repo"), temp.resolve("proposal.json"),
+                temp.resolve("verification.json"), temp.resolve("out"), tier1Cfg,
+                false, Optional.empty(), Optional.empty(), Optional.of("bad module;rm -rf /")));
     }
 
     private static void restore(String key, String value) {

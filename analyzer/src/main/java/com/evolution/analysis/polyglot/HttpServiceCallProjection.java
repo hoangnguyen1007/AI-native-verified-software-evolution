@@ -25,11 +25,12 @@ public final class HttpServiceCallProjection {
             Pattern.CASE_INSENSITIVE);
 
     private record Endpoint(KnowledgeGraph.Node node, String path, Set<String> methods, ContentDigest proof,
-            boolean recovered, boolean spring, String serviceName, String profile, String truthRegion,
+            boolean recovered, boolean spring, String serviceName, String ownerService, String ownerDir,
+            String profile, String truthRegion,
             boolean multiProfile, List<String> allProfiles, boolean spelDynamic, String spelRaw) {
         Endpoint(KnowledgeGraph.Node node, String path, Set<String> methods, ContentDigest proof,
                 boolean recovered, boolean spring, String serviceName) {
-            this(node, path, methods, proof, recovered, spring, serviceName, "", "", false, List.of(), false, "");
+            this(node, path, methods, proof, recovered, spring, serviceName, "", "", "", "", false, List.of(), false, "");
         }
     }
 
@@ -255,6 +256,13 @@ public final class HttpServiceCallProjection {
         var supports = new TreeSet<ContentDigest>();
         supports.add(caller.proof());
         for (var target : candidates.values()) {
+            if (!caller.ownerDir().isEmpty() && caller.ownerDir().equals(target.ownerDir())) {
+                continue;
+            }
+            if (!caller.ownerService().isEmpty() && !target.serviceName().isEmpty()
+                    && normalizeSvc(caller.ownerService()).equals(normalizeSvc(target.serviceName()))) {
+                continue;
+            }
             String id = target.node().identity();
             if (!target.node().context().equals(root)) {
                 id = KnowledgeGraph.derivedIdentity("http-endpoint-reference",
@@ -678,7 +686,7 @@ public final class HttpServiceCallProjection {
                 String callUri = GraphJson.string(call.get("uri"));
                 if (isSpelExpression(callUri)) {
                     return List.of(new Endpoint(node, callUri, methods, support, false, false, "",
-                            "", "", false, List.of(), true, callUri));
+                            "", "", "", "", false, List.of(), true, callUri));
                 }
                 return List.of(new Endpoint(node, callUri, methods, support, false, false, ""));
             }
@@ -717,7 +725,7 @@ public final class HttpServiceCallProjection {
                     String exprText = !spelRaw.isEmpty() ? spelRaw : (!urlExpr.isEmpty() ? urlExpr : raw);
                     return List.of(new Endpoint(node, "", method.equals("UNKNOWN") ? Set.of() : Set.of(method),
                             support, Boolean.TRUE.equals(fact.get("recovered")), false, "",
-                            "", "", false, List.of(), true, exprText));
+                            "", "", "", "", false, List.of(), true, exprText));
                 }
                 if (raw.length() < 2 || raw.indexOf('\\') >= 0 || raw.charAt(raw.length() - 1) != raw.charAt(0)
                         || raw.charAt(0) != '\'' && raw.charAt(0) != '"' && raw.charAt(0) != '`')
@@ -729,11 +737,12 @@ public final class HttpServiceCallProjection {
                 String propertyKey = str(attrs.get("propertyKey"));
                 String servicePropertyKey = str(attrs.get("servicePropertyKey"));
                 String serviceDir = resolveServiceDir(normPath, sortedBuildDirs);
+                String ownerSvc = dirServiceNames.getOrDefault(serviceDir, "");
                 boolean recovered = Boolean.TRUE.equals(fact.get("recovered"));
 
                 if (node.kind().equals("SOURCE_HTTP_CALL_CANDIDATE")
                         && (!propertyKey.isEmpty() || !servicePropertyKey.isEmpty())) {
-                    String callerSvc = dirServiceNames.getOrDefault(serviceDir, "");
+                    String callerSvc = ownerSvc;
                     String effectiveKey = !propertyKey.isEmpty() ? propertyKey : servicePropertyKey;
                     boolean isServiceKeyOnly = propertyKey.isEmpty() && !servicePropertyKey.isEmpty();
                     var byProfile = resolveConfigPropertiesByProfile(effectiveKey, serviceDir, callerSvc,
@@ -757,13 +766,14 @@ public final class HttpServiceCallProjection {
                             String singleProfile = multiRaw ? "" : ("default".equals(firstEntry.getKey()) ? "" : firstEntry.getKey());
                             String truthRegion = multiRaw ? "MUST" : (singleProfile.isEmpty() ? "" : "MAY");
                             return List.of(new Endpoint(node, pair[0], methodSet, support, recovered, false, pair[1],
+                                    ownerSvc, serviceDir,
                                     singleProfile, truthRegion, false, multiRaw ? allProfiles : List.of(), false, ""));
                         }
                         for (var entry : tempResolved.entrySet()) {
                             String prof = entry.getKey();
                             String[] pair = entry.getValue();
                             resolvedVariants.put(prof, new Endpoint(node, pair[0], methodSet, support, recovered,
-                                    false, pair[1], prof, "MAY", true, allProfiles, false, ""));
+                                    false, pair[1], ownerSvc, serviceDir, prof, "MAY", true, allProfiles, false, ""));
                         }
                         return List.copyOf(resolvedVariants.values());
                     }
@@ -779,6 +789,7 @@ public final class HttpServiceCallProjection {
                     }
                     boolean hasDefault = !uri.isEmpty() && (hasUriScheme(uri) || !svcName.isEmpty());
                     return List.of(new Endpoint(node, uri, methodSet, support, recovered, false, svcName,
+                            ownerSvc, serviceDir,
                             hasDefault ? "default" : "", hasDefault ? "DEFAULT_FALLBACK" : "",
                             false, List.of(), false, ""));
                 }
@@ -793,9 +804,10 @@ public final class HttpServiceCallProjection {
                     }
                 }
                 if (svcName.isEmpty() && !node.kind().equals("SOURCE_HTTP_CALL_CANDIDATE")) {
-                    svcName = dirServiceNames.getOrDefault(serviceDir, "");
+                    svcName = ownerSvc;
                 }
-                return List.of(new Endpoint(node, uri, methodSet, support, recovered, false, svcName));
+                return List.of(new Endpoint(node, uri, methodSet, support, recovered, false, svcName,
+                        ownerSvc, serviceDir, "", "", false, List.of(), false, ""));
             }
         }
         return List.of();

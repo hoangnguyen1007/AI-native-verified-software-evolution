@@ -728,6 +728,72 @@ class TestDryRunEndToEndOrchestration(unittest.TestCase):
             nogo_rep = json.loads((out_nogo / "e5_multi_repo_oracle_report.json").read_text(encoding="utf-8"))
             self.assertEqual("NO_GO", nogo_rep["decision"])
 
+    def test_may_witness_pair_calibration_and_sandbox_assets(self) -> None:
+        # 1. Exact symmetric MAY witness pair + perfect calibration error 0.0
+        may_match = [
+            {
+                "sliceId": "may_exact_slice",
+                "repoId": "spring-cloud/spring-cloud-gateway",
+                "predictedTruth": "MAY",
+                "predictedExposure": 0.5,
+                "status": "EXECUTED",
+                "compiled": True,
+                "worlds": [
+                    {"worldId": "pos_w", "expectedPresent": True, "actualPresent": True, "status": "RESOLVED"},
+                    {"worldId": "neg_w", "expectedPresent": False, "actualPresent": False, "status": "RESOLVED"},
+                ],
+            }
+        ]
+        summary_ok = oracle.verify_closed_denominator_results(may_match)
+        self.assertEqual(1, summary_ok["maySlicesVerified"])
+        self.assertEqual(1, summary_ok["mayPositiveWitnessMatches"])
+        self.assertEqual(1, summary_ok["mayNegativeWitnessMatches"])
+        self.assertEqual(1, summary_ok["maySymmetricPairMatches"])
+        self.assertEqual(0, summary_ok["maySymmetricPairMismatches"])
+        self.assertEqual([], summary_ok["mayWitnessFindings"])
+        self.assertEqual(0, summary_ok["overApproxMay"])
+        self.assertEqual(1, summary_ok["mayExposureCalibration"]["slicesEvaluated"])
+        self.assertEqual(0.5, summary_ok["mayExposureCalibration"]["meanPredictedExposure"])
+        self.assertEqual(0.5, summary_ok["mayExposureCalibration"]["meanObservedRealizationRate"])
+        self.assertEqual(0.0, summary_ok["mayExposureCalibration"]["meanAbsCalibrationError"])
+
+        # 2. Witness mismatch inside symmetric pair triggers finding + calibration error 0.5
+        may_mismatch = [
+            {
+                "sliceId": "may_bad_slice",
+                "repoId": "spring-cloud/spring-cloud-gateway",
+                "predictedTruth": "MAY",
+                "mayExposureRatio": 0.5,
+                "status": "EXECUTED",
+                "compiled": True,
+                "worlds": [
+                    {"worldId": "pos_w", "expectedPresent": True, "actualPresent": False, "status": "RESOLVED"},
+                    {"worldId": "neg_w", "expectedPresent": False, "actualPresent": False, "status": "RESOLVED"},
+                ],
+            }
+        ]
+        summary_bad = oracle.verify_closed_denominator_results(may_mismatch)
+        self.assertEqual(1, summary_bad["maySlicesVerified"])
+        self.assertEqual(0, summary_bad["mayPositiveWitnessMatches"])
+        self.assertEqual(1, summary_bad["mayNegativeWitnessMatches"])
+        self.assertEqual(0, summary_bad["maySymmetricPairMatches"])
+        self.assertEqual(1, summary_bad["maySymmetricPairMismatches"])
+        self.assertEqual(1, summary_bad["overApproxMay"])
+        self.assertEqual(1, len(summary_bad["mayWitnessFindings"]))
+        self.assertEqual("MAY_WITNESS_MISMATCH", summary_bad["mayWitnessFindings"][0]["kind"])
+        self.assertAlmostEqual(0.5, summary_bad["mayExposureCalibration"]["meanAbsCalibrationError"], places=6)
+
+        # 3. Verify oracle-sandbox Dockerfile and LF-only run-slice.sh match I1 policy
+        sandbox_dir = SUITE_DIR / "oracle-sandbox"
+        dockerfile_text = (sandbox_dir / "Dockerfile").read_text(encoding="utf-8")
+        run_slice_bytes = (sandbox_dir / "run-slice.sh").read_bytes()
+        run_slice_text = run_slice_bytes.decode("utf-8")
+        self.assertIn("65532", dockerfile_text)
+        self.assertIn("/opt/evo-oracle/run-slice.sh", dockerfile_text)
+        self.assertNotIn(b"\r\n", run_slice_bytes, "run-slice.sh must use LF-only line endings")
+        self.assertIn("mvn -o -B -ntp", run_slice_text)
+        self.assertIn("EVO_ORACLE_WORLD_RESULT=", run_slice_text)
+
 
 if __name__ == "__main__":
     unittest.main()

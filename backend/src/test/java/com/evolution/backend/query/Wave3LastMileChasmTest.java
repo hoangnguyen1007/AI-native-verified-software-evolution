@@ -320,7 +320,8 @@ final class Wave3LastMileChasmTest {
                 List.of("graph.depends-on"), ArchitectureQuery.Classification.MUST, beforeDigest);
         var candidate = new CapturedRepair.Candidate(pin, beforeDigest, proof, List.of(),
                 CapturedRepair.Strategy.RECIPE,
-                Optional.of(JavaRepairRecipes.catalog().getFirst()),
+                Optional.of(new JavaRepairRecipes.Spec(
+                        JavaRepairRecipes.Recipe.EXTRACT_METHOD_SAFE.id(), "1", "OpenRewrite extract method")),
                 Optional.empty(), Optional.empty(),
                 List.of(new CapturedRepair.Edit("src/ServiceB.java", beforeDigest, afterDigest, beforeDigest, List.of())),
                 List.of(), ContentDigest.sha256Utf8(patch), patch, "UNVERIFIED");

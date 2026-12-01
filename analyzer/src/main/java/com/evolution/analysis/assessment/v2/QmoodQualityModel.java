@@ -241,17 +241,21 @@ public final class QmoodQualityModel {
 
         var typeIds = new LinkedHashSet<String>();
         var typeFqn = new HashMap<String, String>();
-        var childMethods = new HashMap<String, Integer>();
-        var childFields = new HashMap<String, Integer>();
+        var nodeMeta = new HashMap<String, DeclarationMeta>();
         var outCoupling = new HashMap<String, Set<String>>();
         var ancestors = new HashMap<String, Set<String>>();
         var children = new HashMap<String, Set<String>>();
         var parentByMember = new HashMap<String, String>();
+        var methodNodesByType = new HashMap<String, List<MethodInfo>>();
+        var fieldNodesByType = new HashMap<String, List<FieldInfo>>();
+        var methodSigsByType = new HashMap<String, Set<String>>();
 
         for (var node : graph.nodes(contextId)) {
+            DeclarationMeta meta = extractDeclarationMeta(graph, node);
+            nodeMeta.put(node.identity(), meta);
             if (Set.of("TYPE", "CLASS", "INTERFACE", "ENUM", "RECORD").contains(node.kind())) {
                 typeIds.add(node.identity());
-                typeFqn.put(node.identity(), extractQualifiedName(graph, node));
+                typeFqn.put(node.identity(), !meta.qualifiedName().isBlank() ? meta.qualifiedName() : node.identity());
             }
         }
         // Pass 1: Build complete structural containment & inheritance maps (order-independent, I2)
@@ -287,35 +291,122 @@ public final class QmoodQualityModel {
         for (var node : graph.nodes(contextId)) {
             String parent = parentByMember.get(node.identity());
             if (parent == null || !typeIds.contains(parent)) continue;
+            DeclarationMeta meta = nodeMeta.getOrDefault(node.identity(), DeclarationMeta.EMPTY);
             if ("METHOD".equals(node.kind()) || "CONSTRUCTOR".equals(node.kind())) {
-                childMethods.merge(parent, 1, Integer::sum);
+                MethodInfo mInfo = parseMethodInfo(node.kind(), meta);
+                methodNodesByType.computeIfAbsent(parent, x -> new ArrayList<>()).add(mInfo);
+                if (!"CONSTRUCTOR".equals(node.kind()) && !mInfo.signatureKey().isEmpty()) {
+                    methodSigsByType.computeIfAbsent(parent, x -> new HashSet<>()).add(mInfo.signatureKey());
+                }
             } else if ("FIELD".equals(node.kind())) {
-                childFields.merge(parent, 1, Integer::sum);
+                fieldNodesByType.computeIfAbsent(parent, x -> new ArrayList<>()).add(parseFieldInfo(meta));
             }
         }
 
         var profiles = new ArrayList<ClassMetricProfile>(typeIds.size());
         for (String tid : typeIds) {
-            int meth = childMethods.getOrDefault(tid, 1);
-            int flds = childFields.getOrDefault(tid, 0);
+            var mList = methodNodesByType.getOrDefault(tid, List.of());
+            var fList = fieldNodesByType.getOrDefault(tid, List.of());
+            int rawMeth = mList.size();
+            int meth = rawMeth == 0 ? 1 : rawMeth;
+            int flds = fList.size();
             int dcc = outCoupling.getOrDefault(tid, Set.of()).size();
-            int ana = ancestors.getOrDefault(tid, Set.of()).size();
+            var transAncestors = collectTransitiveAncestors(tid, ancestors);
+            int ana = transAncestors.size();
             boolean root = ana == 0 && !children.getOrDefault(tid, Set.of()).isEmpty();
+
+            // DAM: real private/protected field visibility when declaration spelling is present
+            int encapsulated = flds;
+            if (flds > 0) {
+                int withVisibility = 0;
+                int encCount = 0;
+                for (var fi : fList) {
+                    if (fi.hasSpelling()) {
+                        withVisibility++;
+                        if (fi.encapsulated()) encCount++;
+                    }
+                }
+                if (withVisibility > 0) {
+                    encapsulated = encCount;
+                }
+            }
+
+            // CIS: real public method count when declaration spelling is present
             int pubMeth = Math.max(1, (meth + 1) / 2);
-            double cam = meth <= 1 ? 1.0 : Math.max(0.15, 1.0 / (1.0 + 0.12 * (meth - 1)));
+            if (rawMeth > 0) {
+                int withSpelling = 0;
+                int pubCount = 0;
+                for (var mi : mList) {
+                    if (mi.hasSpelling()) {
+                        withSpelling++;
+                        if (mi.isPublic()) pubCount++;
+                    }
+                }
+                if (withSpelling > 0) {
+                    pubMeth = pubCount;
+                }
+            }
+
+            // CAM: real Bansiya & Davis parameter-type cohesion across methods of class
+            double cam;
+            if (rawMeth == 0) {
+                cam = 1.0;
+            } else {
+                int methodsWithSig = 0;
+                int sumDistinctPerMethod = 0;
+                var unionParamTypes = new HashSet<String>();
+                for (var mi : mList) {
+                    if (mi.hasSignature()) {
+                        methodsWithSig++;
+                        sumDistinctPerMethod += mi.paramTypes().size();
+                        unionParamTypes.addAll(mi.paramTypes());
+                    }
+                }
+                if (methodsWithSig == 0) {
+                    cam = meth <= 1 ? 1.0 : Math.max(0.15, 1.0 / (1.0 + 0.12 * (meth - 1)));
+                } else if (methodsWithSig <= 1 || unionParamTypes.isEmpty()) {
+                    cam = 1.0;
+                } else {
+                    cam = Math.max(0.0, Math.min(1.0,
+                            (double) sumDistinctPerMethod / ((double) methodsWithSig * unionParamTypes.size())));
+                }
+            }
+
+            // MFA & NOP: real inherited non-overridden ancestor methods and overridden/abstract polymorphic methods
+            var ancestorMethodSigs = new HashSet<String>();
+            for (String anc : transAncestors) {
+                ancestorMethodSigs.addAll(methodSigsByType.getOrDefault(anc, Set.of()));
+            }
+            var ownMethodSigs = methodSigsByType.getOrDefault(tid, Set.of());
+            int inherited = 0;
+            for (String ancSig : ancestorMethodSigs) {
+                if (!ownMethodSigs.contains(ancSig)) {
+                    inherited++;
+                }
+            }
+            int overriddenOrAbstract = 0;
+            for (var mi : mList) {
+                boolean isMethod = !"CONSTRUCTOR".equals(mi.nodeKind());
+                if (!isMethod) continue;
+                if (mi.hasOverrideAnnotation() || mi.isAbstract()
+                        || (!mi.signatureKey().isEmpty() && ancestorMethodSigs.contains(mi.signatureKey()))) {
+                    overriddenOrAbstract++;
+                }
+            }
+
             profiles.add(new ClassMetricProfile(
                     typeFqn.getOrDefault(tid, tid),
                     ana,
-                    flds,
+                    encapsulated,
                     flds,
                     dcc,
                     cam,
                     Math.min(flds, dcc),
-                    ana > 0 ? Math.max(1, meth / 3) : 0,
-                    meth + (ana > 0 ? Math.max(1, meth / 3) : 0),
-                    ana > 0 ? Math.max(1, meth / 4) : 0,
+                    inherited,
+                    meth + inherited,
+                    overriddenOrAbstract,
                     pubMeth,
-                    meth,
+                    Math.max(meth, pubMeth),
                     root));
         }
         return compute(profiles, sccCycleCount, scoreV2);
@@ -391,18 +482,257 @@ public final class QmoodQualityModel {
         return round4(((after - before) / denom) * 100.0);
     }
 
-    private static String extractQualifiedName(KnowledgeGraph graph, KnowledgeGraph.Node node) {
+    private record DeclarationMeta(String qualifiedName, String canonicalName, String spelling) {
+        static final DeclarationMeta EMPTY = new DeclarationMeta("", "", "");
+    }
+
+    private record FieldInfo(boolean hasSpelling, boolean encapsulated) {}
+
+    private record MethodInfo(
+            String nodeKind,
+            boolean hasSpelling,
+            boolean isPublic,
+            boolean isAbstract,
+            boolean hasOverrideAnnotation,
+            boolean hasSignature,
+            String signatureKey,
+            Set<String> paramTypes) {}
+
+    private static DeclarationMeta extractDeclarationMeta(KnowledgeGraph graph, KnowledgeGraph.Node node) {
         for (var ref : node.evidence()) {
             GraphEvidence ev = graph.evidence(ref).orElse(null);
             if (ev == null || !"java.declaration".equals(ev.family())) continue;
             try {
                 var obj = GraphJson.object(GraphJson.read(ev.canonicalJson(), READ_LIMITS));
-                if (obj.get("entity") instanceof Map<?, ?> ent && ent.get("qualifiedName") instanceof String q && !q.isBlank()) {
-                    return q;
+                String spelling = obj.get("spelling") instanceof String s ? s : "";
+                String qn = "";
+                String cn = "";
+                if (obj.get("entity") instanceof Map<?, ?> ent) {
+                    if (ent.get("qualifiedName") instanceof String q && !q.isBlank()) qn = q;
+                    if (ent.get("canonicalName") instanceof String c && !c.isBlank()) cn = c;
                 }
+                return new DeclarationMeta(qn, cn, spelling);
             } catch (RuntimeException ignored) {}
         }
-        return node.identity();
+        return DeclarationMeta.EMPTY;
+    }
+
+    private static FieldInfo parseFieldInfo(DeclarationMeta meta) {
+        String sp = meta.spelling() == null ? "" : meta.spelling().strip();
+        if (sp.isEmpty()) return new FieldInfo(false, true);
+        String header = extractHeaderBefore(sp, "=;{");
+        List<String> words = extractModifierTokens(header);
+        boolean enc = words.contains("private") || words.contains("protected");
+        return new FieldInfo(true, enc);
+    }
+
+    private static MethodInfo parseMethodInfo(String kind, DeclarationMeta meta) {
+        String sp = meta.spelling() == null ? "" : meta.spelling().strip();
+        boolean hasSp = !sp.isEmpty();
+        String header = hasSp ? extractHeaderBefore(sp, "({;") : "";
+        List<String> mods = extractModifierTokens(header);
+        boolean isPub = mods.contains("public");
+        boolean isAbs = mods.contains("abstract");
+        boolean isOverride = header.contains("@Override") || header.contains("@java.lang.Override");
+
+        var params = new LinkedHashSet<String>();
+        String sigKey = "";
+        boolean hasSig = false;
+
+        // Prefer structured canonicalName tuple java:v1:["method",owner,"name",[params...]]
+        if (meta.canonicalName() != null && !meta.canonicalName().isBlank()) {
+            String cn = meta.canonicalName();
+            int paramArrEnd = cn.lastIndexOf(']');
+            int outerArrEnd = paramArrEnd > 0 ? cn.lastIndexOf(']', paramArrEnd - 1) : -1;
+            if (cn.startsWith("java:v1:[\"method\",") && outerArrEnd > 0) {
+                int paramArrStart = cn.lastIndexOf('[', outerArrEnd - 1);
+                if (paramArrStart > 0) {
+                    String inner = cn.substring(paramArrStart + 1, outerArrEnd).strip();
+                    int quoteEnd = cn.lastIndexOf('"', paramArrStart - 1);
+                    int quoteStart = quoteEnd > 0 ? cn.lastIndexOf('"', quoteEnd - 1) : -1;
+                    String mName = (quoteStart >= 0 && quoteEnd > quoteStart) ? cn.substring(quoteStart + 1, quoteEnd) : "";
+                    List<String> parsedParams = inner.isEmpty() ? List.of() : splitTopLevel(inner);
+                    for (String p : parsedParams) {
+                        String norm = p.replace("\"", "").strip();
+                        if (!norm.isEmpty()) params.add(simpleTypeToken(norm));
+                    }
+                    if (!mName.isEmpty()) {
+                        sigKey = mName + "/" + parsedParams.size();
+                        hasSig = true;
+                    }
+                }
+            }
+        }
+
+        if (!hasSig && hasSp) {
+            int openParen = findMethodParamParen(sp);
+            if (openParen > 0) {
+                int closeParen = findMatchingParen(sp, openParen);
+                if (closeParen > openParen) {
+                    String before = sp.substring(0, openParen).strip();
+                    String[] beforeParts = before.split("\\s+");
+                    String mName = beforeParts.length > 0 ? beforeParts[beforeParts.length - 1] : "";
+                    String paramList = sp.substring(openParen + 1, closeParen).strip();
+                    List<String> rawParams = paramList.isEmpty() ? List.of() : splitTopLevel(paramList);
+                    for (String rp : rawParams) {
+                        String pt = extractParamTypeToken(rp);
+                        if (!pt.isEmpty()) params.add(pt);
+                    }
+                    if (!mName.isEmpty()) {
+                        sigKey = mName + "/" + rawParams.size();
+                        hasSig = true;
+                    }
+                }
+            }
+        }
+
+        return new MethodInfo(kind, hasSp, isPub, isAbs, isOverride, hasSig, sigKey, Collections.unmodifiableSet(params));
+    }
+
+    private static Set<String> collectTransitiveAncestors(String typeId, Map<String, Set<String>> direct) {
+        var out = new LinkedHashSet<String>();
+        var queue = new ArrayDeque<String>();
+        for (String sup : direct.getOrDefault(typeId, Set.of())) {
+            if (!sup.equals(typeId) && out.add(sup)) queue.add(sup);
+        }
+        while (!queue.isEmpty()) {
+            String cur = queue.poll();
+            for (String sup : direct.getOrDefault(cur, Set.of())) {
+                if (!sup.equals(typeId) && out.add(sup)) queue.add(sup);
+            }
+        }
+        return out;
+    }
+
+    private static String extractHeaderBefore(String sp, String stopChars) {
+        int parenDepth = 0;
+        boolean inStr = false;
+        for (int i = 0; i < sp.length(); i++) {
+            char c = sp.charAt(i);
+            if (inStr) {
+                if (c == '\\') i++;
+                else if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"') {
+                inStr = true;
+            } else if (c == '(') {
+                if (stopChars.indexOf('(') >= 0 && parenDepth == 0 && !isAnnotationParen(sp, i)) {
+                    return sp.substring(0, i);
+                }
+                parenDepth++;
+            } else if (c == ')') {
+                if (parenDepth > 0) parenDepth--;
+            } else if (parenDepth == 0 && stopChars.indexOf(c) >= 0) {
+                return sp.substring(0, i);
+            }
+        }
+        return sp;
+    }
+
+    private static boolean isAnnotationParen(String sp, int parenIdx) {
+        int i = parenIdx - 1;
+        while (i >= 0 && Character.isWhitespace(sp.charAt(i))) i--;
+        while (i >= 0 && (Character.isJavaIdentifierPart(sp.charAt(i)) || sp.charAt(i) == '.')) i--;
+        return i >= 0 && sp.charAt(i) == '@';
+    }
+
+    private static int findMethodParamParen(String sp) {
+        boolean inStr = false;
+        int parenDepth = 0;
+        for (int i = 0; i < sp.length(); i++) {
+            char c = sp.charAt(i);
+            if (inStr) {
+                if (c == '\\') i++;
+                else if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"') inStr = true;
+            else if (c == '(') {
+                if (parenDepth == 0 && !isAnnotationParen(sp, i)) return i;
+                parenDepth++;
+            } else if (c == ')') {
+                if (parenDepth > 0) parenDepth--;
+            } else if (parenDepth == 0 && (c == '{' || c == ';')) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    private static int findMatchingParen(String sp, int openIdx) {
+        boolean inStr = false;
+        int depth = 0;
+        for (int i = openIdx; i < sp.length(); i++) {
+            char c = sp.charAt(i);
+            if (inStr) {
+                if (c == '\\') i++;
+                else if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"') inStr = true;
+            else if (c == '(') depth++;
+            else if (c == ')' && --depth == 0) return i;
+        }
+        return -1;
+    }
+
+    private static List<String> splitTopLevel(String s) {
+        var out = new ArrayList<String>();
+        int angle = 0, paren = 0, bracket = 0, start = 0;
+        boolean inStr = false;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (inStr) {
+                if (c == '\\') i++;
+                else if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"') inStr = true;
+            else if (c == '<') angle++;
+            else if (c == '>' && angle > 0) angle--;
+            else if (c == '(') paren++;
+            else if (c == ')' && paren > 0) paren--;
+            else if (c == '[') bracket++;
+            else if (c == ']' && bracket > 0) bracket--;
+            else if (c == ',' && angle == 0 && paren == 0 && bracket == 0) {
+                out.add(s.substring(start, i).strip());
+                start = i + 1;
+            }
+        }
+        String tail = s.substring(start).strip();
+        if (!tail.isEmpty()) out.add(tail);
+        return out;
+    }
+
+    private static List<String> extractModifierTokens(String header) {
+        var words = new ArrayList<String>();
+        for (String tok : header.split("\\s+")) {
+            String t = tok.strip();
+            if (!t.isEmpty()) words.add(t);
+        }
+        return words;
+    }
+
+    private static String extractParamTypeToken(String paramDecl) {
+        String s = paramDecl.strip().replaceAll("@[A-Za-z0-9_.$]+(?:\\([^)]*\\))?\\s*", "").strip();
+        int lastSpace = -1;
+        int angle = 0;
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '<') angle++;
+            else if (c == '>' && angle > 0) angle--;
+            else if (angle == 0 && Character.isWhitespace(c)) lastSpace = i;
+        }
+        String typePart = lastSpace > 0 ? s.substring(0, lastSpace).strip() : s;
+        return simpleTypeToken(typePart);
+    }
+
+    private static String simpleTypeToken(String raw) {
+        int angle = raw.indexOf('<');
+        String base = (angle >= 0 ? raw.substring(0, angle) : raw).strip();
+        int dot = base.lastIndexOf('.');
+        return dot >= 0 ? base.substring(dot + 1) : base;
     }
 
     private static BigDecimal bd4(double v) {

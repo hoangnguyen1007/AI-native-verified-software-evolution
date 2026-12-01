@@ -64,7 +64,8 @@ public final class CapturedRepairRunner {
             Optional<String> baseCacheTag,
             Optional<Path> npmCache,
             Optional<Path> pipWheelhouse,
-            Optional<Path> goModCache) {
+            Optional<Path> goModCache,
+            boolean m2ReadonlyMount) {
         public Config(
                 String pythonExecutable,
                 Optional<String> baseImage,
@@ -79,7 +80,7 @@ public final class CapturedRepairRunner {
                 Duration timeout) {
             this(pythonExecutable, baseImage, buildTool, mavenZip, m2Repository, gradleZip, gradleHome,
                     dockerContext, skipTests, workRoot, timeout, IsolationMode.QEMU_IN_DOCKER, Optional.empty(),
-                    Optional.empty(), Optional.empty(), Optional.empty());
+                    Optional.empty(), Optional.empty(), Optional.empty(), false);
         }
         public Config(
                 String pythonExecutable,
@@ -97,7 +98,28 @@ public final class CapturedRepairRunner {
                 Optional<String> baseCacheTag) {
             this(pythonExecutable, baseImage, buildTool, mavenZip, m2Repository, gradleZip, gradleHome,
                     dockerContext, skipTests, workRoot, timeout, isolationMode, baseCacheTag,
-                    Optional.empty(), Optional.empty(), Optional.empty());
+                    Optional.empty(), Optional.empty(), Optional.empty(), false);
+        }
+        public Config(
+                String pythonExecutable,
+                Optional<String> baseImage,
+                String buildTool,
+                Optional<Path> mavenZip,
+                Optional<Path> m2Repository,
+                Optional<Path> gradleZip,
+                Optional<Path> gradleHome,
+                Optional<String> dockerContext,
+                boolean skipTests,
+                Path workRoot,
+                Duration timeout,
+                IsolationMode isolationMode,
+                Optional<String> baseCacheTag,
+                Optional<Path> npmCache,
+                Optional<Path> pipWheelhouse,
+                Optional<Path> goModCache) {
+            this(pythonExecutable, baseImage, buildTool, mavenZip, m2Repository, gradleZip, gradleHome,
+                    dockerContext, skipTests, workRoot, timeout, isolationMode, baseCacheTag,
+                    npmCache, pipWheelhouse, goModCache, false);
         }
         public Config {
             if (pythonExecutable == null || pythonExecutable.isBlank()) {
@@ -138,6 +160,13 @@ public final class CapturedRepairRunner {
         public static String defaultPython() {
             String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
             return os.contains("win") ? "python" : "python3";
+        }
+
+        public Config withM2ReadonlyMount(boolean value) {
+            return new Config(
+                    pythonExecutable, baseImage, buildTool, mavenZip, m2Repository,
+                    gradleZip, gradleHome, dockerContext, skipTests, workRoot, timeout,
+                    isolationMode, baseCacheTag, npmCache, pipWheelhouse, goModCache, value);
         }
     }
 
@@ -197,6 +226,7 @@ public final class CapturedRepairRunner {
         String npmCache = System.getProperty("evo.captured.repair.runner.npmCache");
         String pipWheelhouse = System.getProperty("evo.captured.repair.runner.pipWheelhouse");
         String goModCache = System.getProperty("evo.captured.repair.runner.goModCache");
+        String m2RoProp = System.getProperty("evo.captured.repair.runner.m2ReadonlyMount");
 
         boolean anyConfigured = mavenZip != null || m2 != null || gradleZip != null || gradleHome != null
                 || npmCache != null || pipWheelhouse != null || goModCache != null;
@@ -212,6 +242,10 @@ public final class CapturedRepairRunner {
         Duration timeout = timeoutSeconds == null || timeoutSeconds.isBlank()
                 ? Duration.ofMinutes(15)
                 : Duration.ofSeconds(Long.parseLong(timeoutSeconds.trim()));
+        IsolationMode isolatedMode = IsolationMode.parse(mode);
+        boolean m2ReadonlyMount = m2RoProp != null && !m2RoProp.isBlank()
+                ? Boolean.parseBoolean(m2RoProp.strip())
+                : isolatedMode == IsolationMode.DOCKER_HARDENED_CONTAINER;
         return Optional.of(new Config(
                 python,
                 Optional.ofNullable(base).filter(s -> !s.isBlank()),
@@ -224,11 +258,12 @@ public final class CapturedRepairRunner {
                 Boolean.parseBoolean(skipTests),
                 Path.of(workRoot).toAbsolutePath().normalize(),
                 timeout,
-                IsolationMode.parse(mode),
+                isolatedMode,
                 Optional.ofNullable(cacheTag).filter(s -> !s.isBlank()),
                 Optional.ofNullable(npmCache).filter(s -> !s.isBlank()).map(Path::of),
                 Optional.ofNullable(pipWheelhouse).filter(s -> !s.isBlank()).map(Path::of),
-                Optional.ofNullable(goModCache).filter(s -> !s.isBlank()).map(Path::of)));
+                Optional.ofNullable(goModCache).filter(s -> !s.isBlank()).map(Path::of),
+                m2ReadonlyMount));
     }
 
     /** Extracts the bundled control scripts from {@code /captured-repair/*} into {@code targetDir}. */
@@ -276,6 +311,19 @@ public final class CapturedRepairRunner {
             Optional<String> behavioralProbesJson,
             Optional<String> selectedTests,
             BooleanSupplier cancelled) throws IOException {
+        return run(repoRoot, proposalOutcome, initialVerification, behavioralDiff, behavioralProbesJson,
+                selectedTests, Optional.empty(), cancelled);
+    }
+
+    public InvocationResult run(
+            Path repoRoot,
+            CapturedRepair.Outcome proposalOutcome,
+            CapturedRepairVerification.Result initialVerification,
+            boolean behavioralDiff,
+            Optional<String> behavioralProbesJson,
+            Optional<String> selectedTests,
+            Optional<String> selectedModules,
+            BooleanSupplier cancelled) throws IOException {
         Objects.requireNonNull(repoRoot);
         Objects.requireNonNull(proposalOutcome);
         Objects.requireNonNull(initialVerification);
@@ -301,7 +349,7 @@ public final class CapturedRepairRunner {
         }
 
         var command = buildCommand(controlsDir.resolve("run.py"), repoRoot.toAbsolutePath().normalize(),
-                proposalFile, planFile, outDir, config, behavioralDiff, probesFile, selectedTests);
+                proposalFile, planFile, outDir, config, behavioralDiff, probesFile, selectedTests, selectedModules);
         var process = new ProcessBuilder(command)
                 .directory(runDir.toFile())
                 .redirectErrorStream(true)
@@ -422,6 +470,21 @@ public final class CapturedRepairRunner {
             boolean behavioralDiff,
             Optional<Path> behavioralProbesFile,
             Optional<String> selectedTests) {
+        return buildCommand(runPy, repoRoot, proposalFile, verificationFile, outDir, config,
+                behavioralDiff, behavioralProbesFile, selectedTests, Optional.empty());
+    }
+
+    static List<String> buildCommand(
+            Path runPy,
+            Path repoRoot,
+            Path proposalFile,
+            Path verificationFile,
+            Path outDir,
+            Config config,
+            boolean behavioralDiff,
+            Optional<Path> behavioralProbesFile,
+            Optional<String> selectedTests,
+            Optional<String> selectedModules) {
         var cmd = new ArrayList<String>();
         cmd.add(config.pythonExecutable());
         cmd.add(runPy.toString());
@@ -496,6 +559,21 @@ public final class CapturedRepairRunner {
                 cmd.add("--selected-tests");
                 cmd.add(filter);
             }
+        }
+        if (!config.skipTests() && selectedModules != null && selectedModules.isPresent()) {
+            String mods = selectedModules.orElseThrow().strip();
+            if (!mods.isEmpty()) {
+                if (!SAFE_TEST_FILTER.matcher(mods).matches()) {
+                    throw new IllegalArgumentException("UNSAFE_SELECTED_MODULES_FILTER");
+                }
+                cmd.add("--selected-modules");
+                cmd.add(mods);
+            }
+        }
+        if (config.m2ReadonlyMount()
+                && config.isolationMode() == IsolationMode.DOCKER_HARDENED_CONTAINER
+                && config.m2Repository().isPresent()) {
+            cmd.add("--m2-readonly-mount");
         }
         return List.copyOf(cmd);
     }
@@ -855,7 +933,8 @@ public final class CapturedRepairRunner {
                 base.baseCacheTag(),
                 base.npmCache(),
                 base.pipWheelhouse(),
-                base.goModCache());
+                base.goModCache(),
+                true);
     }
 
     /** Builds a Tier-2 final-certification {@link Config} pinned to {@code QEMU_IN_DOCKER} for Negative Control. */
@@ -879,7 +958,8 @@ public final class CapturedRepairRunner {
                 base.baseCacheTag(),
                 base.npmCache(),
                 base.pipWheelhouse(),
-                base.goModCache());
+                base.goModCache(),
+                false);
     }
 
     /**
@@ -910,12 +990,12 @@ public final class CapturedRepairRunner {
                 config.buildTool(), config.mavenZip(), config.m2Repository(), config.gradleZip(), config.gradleHome(),
                 config.dockerContext(), config.skipTests(), config.workRoot(), config.timeout(),
                 IsolationMode.DOCKER_HARDENED_CONTAINER, config.baseCacheTag(),
-                config.npmCache(), config.pipWheelhouse(), config.goModCache())
+                config.npmCache(), config.pipWheelhouse(), config.goModCache(), m2ReadonlyMount)
                 : new Config(config.pythonExecutable(), Optional.of(resolveBaseImageForJdk(jdkVersion, config.baseImage())),
                 config.buildTool(), config.mavenZip(), config.m2Repository(), config.gradleZip(), config.gradleHome(),
                 config.dockerContext(), false, config.workRoot(), config.timeout(),
                 IsolationMode.QEMU_IN_DOCKER, config.baseCacheTag(),
-                config.npmCache(), config.pipWheelhouse(), config.goModCache());
+                config.npmCache(), config.pipWheelhouse(), config.goModCache(), false);
 
         var cmd = new ArrayList<>(buildCommand(
                 script, repoRoot, proposalFile, verificationFile, outDir,
@@ -923,7 +1003,7 @@ public final class CapturedRepairRunner {
                 tier == CertificationTier.TIER_1_FAST_CONTAINER ? selectedTests : Optional.empty()));
         cmd.add("--jdk-version");
         cmd.add(Integer.toString(jdkVersion));
-        if (tier == CertificationTier.TIER_1_FAST_CONTAINER && m2ReadonlyMount) {
+        if (tier == CertificationTier.TIER_1_FAST_CONTAINER && m2ReadonlyMount && !cmd.contains("--m2-readonly-mount")) {
             cmd.add("--m2-readonly-mount");
         }
         if (collectJacoco) {

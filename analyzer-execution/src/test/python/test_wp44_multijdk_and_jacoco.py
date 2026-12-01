@@ -335,6 +335,55 @@ class Wp44MultiJdkAndJacocoTest(unittest.TestCase):
             res = subprocess.run([javac_bin, "--release", "8", "-d", tmp, str(census_java)], capture_output=True, text=True)
             self.assertEqual(0, res.returncode, f"ClassDependencyCensus must compile under JDK 8:\n{res.stderr}")
 
+    def test_wave_d3_jacoco_line_numbers_and_baseline_test_filtering_and_modules(self):
+        xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <report name="lines">
+          <package name="com/acme">
+            <sourcefile name="Svc.java">
+              <line nr="10" mi="0" ci="3" mb="0" cb="0"/>
+              <line nr="12" mi="4" ci="0" mb="0" cb="0"/>
+              <counter type="LINE" missed="1" covered="1"/>
+            </sourcefile>
+            <sourcefile name="Svc.java">
+              <line nr="12" mi="0" ci="2" mb="0" cb="0"/>
+              <line nr="15" mi="2" ci="0" mb="0" cb="0"/>
+              <counter type="LINE" missed="1" covered="1"/>
+            </sourcefile>
+          </package>
+        </report>"""
+        summary = run_mod.parse_jacoco_xml_bytes(xml)
+        svc = summary["files"]["com/acme/Svc.java"]
+        self.assertEqual([10, 12], svc["coveredLines"])
+        self.assertEqual([15], svc["missedLines"])
+
+        nonce = "0123456789abcdef0123456789abcdef"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run_mod.write_container_runner_files(root, "maven", nonce)
+            script = (root / "container-run.sh").read_text(encoding="utf-8")
+            self.assertIn("-T 1C", script)
+            self.assertIn("BASE_MVN_TEST_ARGS=\"${BASE_MVN_ARGS} -DfailIfNoTests=false\"", script)
+            self.assertIn("if [ -n \"${EVO_SELECTED_TESTS:-}\" ]; then BASE_MVN_TEST_ARGS=\"${BASE_MVN_TEST_ARGS} -Dtest=${EVO_SELECTED_TESTS}\"; fi", script)
+            self.assertIn("BASE_GRADLE_ARGS=\"--offline --no-daemon -Dgradle.user.home=/work/gradle-home -Duser.home=/work test\"", script)
+            self.assertIn("javaagent:/opt/jacoco/jacocoagent.jar", script)
+
+            cand_dir = root / "repo"
+            (cand_dir / "pom.xml").parent.mkdir(parents=True, exist_ok=True)
+            (cand_dir / "pom.xml").write_text("<project/>", encoding="utf-8")
+            (cand_dir / "mod-a" / "src" / "test" / "java" / "com" / "acme").mkdir(parents=True)
+            (cand_dir / "mod-a" / "pom.xml").write_text("<project/>", encoding="utf-8")
+            (cand_dir / "mod-a" / "src" / "test" / "java" / "com" / "acme" / "AlphaTest.java").write_text("class AlphaTest {}", encoding="utf-8")
+            inferred = run_mod.infer_maven_modules_for_selected_tests(cand_dir, "com.acme.AlphaTest")
+            self.assertEqual(["mod-a"], inferred)
+
+        guest_init = (REPO_ROOT / "analyzer-execution" / "src" / "main" / "resources" / "captured-repair" / "guest-init.sh").read_text(encoding="utf-8")
+        self.assertIn("BASE_MVN_TEST_ARGS", guest_init)
+        self.assertIn("-Dtest=${EVO_SELECTED_TESTS}", guest_init)
+        self.assertIn("--tests ${pat}", guest_init)
+        df_tier1 = (REPO_ROOT / "analyzer-execution" / "src" / "main" / "resources" / "captured-repair" / "Dockerfile.tier1-pinned").read_text(encoding="utf-8")
+        self.assertIn("USER 65532:65532", df_tier1)
+        self.assertIn("/inputs/.evo-ctrl-nonce", df_tier1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,13 +1,13 @@
 {
   "schemaVersion": "0.1",
-  "generatedAtUtc": "2026-09-02T09:02:25.819378200Z",
+  "generatedAtUtc": "2026-12-01T12:31:42.887757400Z",
   "javaVersion": "21.0.12.1",
   "javaVendor": "Oracle Corporation",
   "results": {
     "CONFIG_A_SOURCE_AND_JDK": [
       {
-        "frontendId": "javaparser-symbolsolver-3.26.1",
-        "elapsedMillis": 777,
+        "frontendId": "javaparser-symbolsolver-3.28.2",
+        "elapsedMillis": 821,
         "diagnostics": [],
         "observations": [
           {
@@ -19,11 +19,11 @@
               14,
               51
             ],
-            "diagnostic": "UnsolvedSymbolException: Unsolved symbol in values.get(0).trim() : values.get(0)",
+            "diagnostic": "",
             "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "values.get(0).trim()"
+            "origin": "JDK",
+            "state": "RESOLVED",
+            "target": "java.lang.String.trim()"
           },
           {
             "category": "CALLS",
@@ -119,7 +119,7 @@
       },
       {
         "frontendId": "openrewrite-java-8.87.7",
-        "elapsedMillis": 3609,
+        "elapsedMillis": 3520,
         "diagnostics": [],
         "observations": [
           {
@@ -232,8 +232,8 @@
     ],
     "CONFIG_B_EXACT_COMPILE_CLASSPATH": [
       {
-        "frontendId": "javaparser-symbolsolver-3.26.1",
-        "elapsedMillis": 141,
+        "frontendId": "javaparser-symbolsolver-3.28.2",
+        "elapsedMillis": 84,
         "diagnostics": [],
         "observations": [
           {
@@ -245,11 +245,11 @@
               14,
               51
             ],
-            "diagnostic": "UnsolvedSymbolException: Unsolved symbol in values.get(0).trim() : values.get(0)",
+            "diagnostic": "",
             "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "values.get(0).trim()"
+            "origin": "JDK",
+            "state": "RESOLVED",
+            "target": "java.lang.String.trim()"
           },
           {
             "category": "CALLS",
@@ -345,7 +345,7 @@
       },
       {
         "frontendId": "openrewrite-java-8.87.7",
-        "elapsedMillis": 1012,
+        "elapsedMillis": 723,
         "diagnostics": [],
         "observations": [
           {
@@ -456,10 +456,10 @@
         ]
       }
     ],
-    "CONFIG_C_OPTIONAL_DEPENDENCY_REMOVED": [
+    "CONFIG_C_CONTROLLED_PARTIAL_CLASSPATH": [
       {
-        "frontendId": "javaparser-symbolsolver-3.26.1",
-        "elapsedMillis": 45,
+        "frontendId": "javaparser-symbolsolver-3.28.2",
+        "elapsedMillis": 34,
         "diagnostics": [],
         "observations": [
           {
@@ -471,11 +471,11 @@
               14,
               51
             ],
-            "diagnostic": "UnsolvedSymbolException: Unsolved symbol in values.get(0).trim() : values.get(0)",
+            "diagnostic": "",
             "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "values.get(0).trim()"
+            "origin": "JDK",
+            "state": "RESOLVED",
+            "target": "java.lang.String.trim()"
           },
           {
             "category": "CALLS",
@@ -571,7 +571,7 @@
       },
       {
         "frontendId": "openrewrite-java-8.87.7",
-        "elapsedMillis": 326,
+        "elapsedMillis": 346,
         "diagnostics": [],
         "observations": [
           {

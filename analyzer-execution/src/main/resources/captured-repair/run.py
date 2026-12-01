@@ -39,6 +39,7 @@ DEFAULT_DYNAMIC_SLICE_TIMEOUT_SECONDS = 300
 MAX_JACOCO_XML_BYTES = 16 * 1024 * 1024  # 16 MiB
 XML_ENTITY_DECL_RE = re.compile(rb"<!\s*ENTITY\b", re.IGNORECASE)
 PINNED_BASE_RE = re.compile(r"^(docker\.io/library/)?(eclipse-temurin|node|python|golang)@sha256:[a-f0-9]{64}$")
+PREBUILT_IMAGE_RE = re.compile(r"^[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9_.-]+|@sha256:[a-f0-9]{64})$")
 MAVEN_COORD_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 CONTROL_NONCE_RE = re.compile(r"^[a-f0-9]{32}$")
 NON_ROOT_USER = "65532:65532"
@@ -925,6 +926,21 @@ def parse_jacoco_xml_bytes(raw: bytes, max_bytes: int = MAX_JACOCO_XML_BYTES) ->
                     bc = int(counter.attrib.get("covered", "0"))
             if lm < 0 or lc < 0 or bm < 0 or bc < 0:
                 raise ValueError("JACOCO_XML_INVALID_COUNTER")
+            sf_covered_lines: set[int] = set()
+            sf_missed_lines: set[int] = set()
+            for line_el in sf.findall("line"):
+                nr_raw = line_el.attrib.get("nr")
+                if not nr_raw:
+                    continue
+                nr = int(nr_raw)
+                ci = int(line_el.attrib.get("ci", "0"))
+                mi = int(line_el.attrib.get("mi", "0"))
+                if nr <= 0 or ci < 0 or mi < 0:
+                    raise ValueError("JACOCO_XML_INVALID_LINE")
+                if ci > 0:
+                    sf_covered_lines.add(nr)
+                elif mi > 0:
+                    sf_missed_lines.add(nr)
             total_lines_missed += lm
             total_lines_covered += lc
             total_branches_missed += bm
@@ -935,14 +951,20 @@ def parse_jacoco_xml_bytes(raw: bytes, max_bytes: int = MAX_JACOCO_XML_BYTES) ->
                 agg_lc = prev["linesCovered"] + lc
                 agg_bm = prev["branchesMissed"] + bm
                 agg_bc = prev["branchesCovered"] + bc
+                cov_set = set(prev["coveredLines"]) | sf_covered_lines
+                miss_set = (set(prev["missedLines"]) | sf_missed_lines) - cov_set
             else:
                 agg_lm, agg_lc, agg_bm, agg_bc = lm, lc, bm, bc
+                cov_set = sf_covered_lines
+                miss_set = sf_missed_lines - cov_set
             files[rel] = {
                 "linesMissed": agg_lm,
                 "linesCovered": agg_lc,
                 "branchesMissed": agg_bm,
                 "branchesCovered": agg_bc,
                 "lineCoveragePercent": _canonical_percent(agg_lc, agg_lm + agg_lc),
+                "coveredLines": sorted(cov_set),
+                "missedLines": sorted(miss_set),
             }
 
     overall_lines = total_lines_missed + total_lines_covered
@@ -985,7 +1007,13 @@ def detect_offline_dependency_missing(log_text: str) -> bool:
     return any(m in low for m in markers)
 
 
-def run_isolated_container(docker_bin: list[str], image: str, mode: str, m2_ro_mount: Path | None = None) -> tuple[str, str]:
+def run_isolated_container(
+    docker_bin: list[str],
+    image: str,
+    mode: str,
+    m2_ro_mount: Path | None = None,
+    inputs_ro_mount: Path | None = None,
+) -> tuple[str, str]:
     create_args = [
         "create",
         "--pull=never",
@@ -1008,9 +1036,17 @@ def run_isolated_container(docker_bin: list[str], image: str, mode: str, m2_ro_m
             "--tmpfs", "/work:rw,nosuid,nodev,mode=1777,size=2048m",
             "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777,size=512m",
         ])
+        if inputs_ro_mount is not None:
+            resolved_inputs = inputs_ro_mount.resolve()
+            if inputs_ro_mount.is_symlink() or resolved_inputs.is_symlink() or not resolved_inputs.is_dir():
+                raise ValueError("INVALID_INPUTS_READONLY_MOUNT")
+            create_args.extend([
+                "--mount",
+                f"type=bind,src={resolved_inputs},dst=/inputs,readonly",
+            ])
         if m2_ro_mount is not None:
             resolved_m2 = m2_ro_mount.resolve()
-            if resolved_m2.is_symlink() or not resolved_m2.is_dir():
+            if m2_ro_mount.is_symlink() or resolved_m2.is_symlink() or not resolved_m2.is_dir():
                 raise ValueError("INVALID_M2_READONLY_MOUNT")
             create_args.extend([
                 "--mount",
@@ -1027,11 +1063,17 @@ def run_isolated_container(docker_bin: list[str], image: str, mode: str, m2_ro_m
         sec_opt_ok = sec_opt in (["no-new-privileges:true"], ["no-new-privileges"])
         user_ok = (mode != "docker-container") or (config.get("Config", {}).get("User") == NON_ROOT_USER)
         mounts = config.get("Mounts") or []
-        if m2_ro_mount is not None and mode == "docker-container":
+        expected_ro_dests: list[str] = []
+        if mode == "docker-container":
+            if inputs_ro_mount is not None:
+                expected_ro_dests.append("/inputs")
+            if m2_ro_mount is not None:
+                expected_ro_dests.append("/inputs/m2-ro")
+        if expected_ro_dests:
             mounts_ok = (
-                len(mounts) == 1
-                and mounts[0].get("Destination") == "/inputs/m2-ro"
-                and mounts[0].get("RW") is False
+                len(mounts) == len(expected_ro_dests)
+                and {m.get("Destination") for m in mounts} == set(expected_ro_dests)
+                and all(m.get("RW") is False for m in mounts)
             )
         else:
             mounts_ok = not mounts
@@ -1155,7 +1197,7 @@ if [ "${{EVO_BUILD_TOOL}}" = "gradle" ]; then
 else
   M2_LOCAL="${{EVO_M2_REPO_LOCAL:-/inputs/m2}}"
   if [ "${{M2_LOCAL}}" = "/inputs/m2-ro" ] && [ ! -d /inputs/m2-ro ]; then M2_LOCAL="/inputs/m2"; fi
-  MVN_ARGS="-o -B -ntp -Dmaven.repo.local=${{M2_LOCAL}} -Duser.home=/work"
+  MVN_ARGS="-o -B -ntp -T 1C -Dmaven.repo.local=${{M2_LOCAL}} -Duser.home=/work"
   if [ -n "${{EVO_MVN_PL:-}}" ]; then MVN_ARGS="${{MVN_ARGS}} -pl ${{EVO_MVN_PL}} -am"; fi
   set +e; mvn ${{MVN_ARGS}} test-compile > /tmp/compile.log 2>&1; COMPILE_EXIT=$?; set -e
   emit "EVO_COMPILE_EXIT ${{COMPILE_EXIT}}"
@@ -1165,6 +1207,9 @@ else
     else
       MVN_TEST_ARGS="${{MVN_ARGS}} -DfailIfNoTests=false"
       if [ -n "${{EVO_SELECTED_TESTS:-}}" ]; then MVN_TEST_ARGS="${{MVN_TEST_ARGS}} -Dtest=${{EVO_SELECTED_TESTS}}"; fi
+      if [ "${{EVO_COLLECT_JACOCO:-false}}" = "true" ] && [ -f /opt/jacoco/jacocoagent.jar ]; then
+        MVN_TEST_ARGS="${{MVN_TEST_ARGS}} -DargLine=-javaagent:/opt/jacoco/jacocoagent.jar=destfile=/work/jacoco.exec,append=true"
+      fi
       set +e; mvn ${{MVN_TEST_ARGS}} test > /tmp/test.log 2>&1; TEST_EXIT=$?; set -e
     fi
   fi
@@ -1176,7 +1221,7 @@ if [ "${{EVO_COLLECT_JACOCO:-false}}" = "true" ] && [ "${{EVO_SKIP_TESTS:-false}
   else
     M2_LOCAL="${{EVO_M2_REPO_LOCAL:-/inputs/m2}}"
     if [ "${{M2_LOCAL}}" = "/inputs/m2-ro" ] && [ ! -d /inputs/m2-ro ]; then M2_LOCAL="/inputs/m2"; fi
-    if find /work/repo -name 'jacoco.exec' -print -quit 2>/dev/null | grep -q .; then
+    if find /work -name 'jacoco.exec' -print -quit 2>/dev/null | grep -q .; then
       set +e; mvn -o -B -ntp -Dmaven.repo.local="${{M2_LOCAL}}" -Duser.home=/work jacoco:report >/dev/null 2>&1; set -e
     fi
   fi
@@ -1202,13 +1247,26 @@ if [ "${{EVO_SKIP_TESTS:-false}}" != "true" ] && [ "${{EVO_BEHAVIORAL_DIFF:-fals
   BASE_TEST_EXIT=1
   : > /tmp/base-test.log
   if [ "${{EVO_BUILD_TOOL}}" = "gradle" ]; then
-    set +e; gradle --offline --no-daemon -Dgradle.user.home=/work/gradle-home -Duser.home=/work test > /tmp/base-test.log 2>&1; BASE_TEST_EXIT=$?; set -e
+    BASE_GRADLE_ARGS="--offline --no-daemon -Dgradle.user.home=/work/gradle-home -Duser.home=/work test"
+    if [ -n "${{EVO_SELECTED_TESTS:-}}" ]; then
+      OLD_IFS="${{IFS}}"
+      IFS=','
+      set -f
+      for pat in ${{EVO_SELECTED_TESTS}}; do
+        if [ -n "${{pat}}" ]; then BASE_GRADLE_ARGS="${{BASE_GRADLE_ARGS}} --tests ${{pat}}"; fi
+      done
+      set +f
+      IFS="${{OLD_IFS}}"
+    fi
+    set +e; gradle ${{BASE_GRADLE_ARGS}} > /tmp/base-test.log 2>&1; BASE_TEST_EXIT=$?; set -e
   else
     BASE_M2_LOCAL="${{EVO_M2_REPO_LOCAL:-/inputs/m2}}"
     if [ "${{BASE_M2_LOCAL}}" = "/inputs/m2-ro" ] && [ ! -d /inputs/m2-ro ]; then BASE_M2_LOCAL="/inputs/m2"; fi
-    BASE_MVN_ARGS="-o -B -ntp -Dmaven.repo.local=${{BASE_M2_LOCAL}} -Duser.home=/work"
+    BASE_MVN_ARGS="-o -B -ntp -T 1C -Dmaven.repo.local=${{BASE_M2_LOCAL}} -Duser.home=/work"
     if [ -n "${{EVO_MVN_PL:-}}" ]; then BASE_MVN_ARGS="${{BASE_MVN_ARGS}} -pl ${{EVO_MVN_PL}} -am"; fi
-    set +e; mvn ${{BASE_MVN_ARGS}} -DfailIfNoTests=false test > /tmp/base-test.log 2>&1; BASE_TEST_EXIT=$?; set -e
+    BASE_MVN_TEST_ARGS="${{BASE_MVN_ARGS}} -DfailIfNoTests=false"
+    if [ -n "${{EVO_SELECTED_TESTS:-}}" ]; then BASE_MVN_TEST_ARGS="${{BASE_MVN_TEST_ARGS}} -Dtest=${{EVO_SELECTED_TESTS}}"; fi
+    set +e; mvn ${{BASE_MVN_TEST_ARGS}} test > /tmp/base-test.log 2>&1; BASE_TEST_EXIT=$?; set -e
   fi
   java -cp /opt/census ClassDependencyCensus /work/base-repo /tmp/base-census.json /tmp/base-census.env /tmp/base-failures.json /tmp/base-fail-ids.txt || true
   BASE_RUN=0; BASE_FAILED=0; BASE_ERRORS=0
@@ -2289,6 +2347,49 @@ def effective_behavioral_diff_enabled(behavioral_diff: bool, skip_tests: bool) -
     return bool(behavioral_diff and not skip_tests)
 
 
+def infer_maven_modules_for_selected_tests(cand_dir: Path, selected_tests: str) -> list[str]:
+    """Resolves safe Maven module paths owning test classes named in --selected-tests."""
+    raw = (selected_tests or "").strip()
+    if not raw or not cand_dir.is_dir():
+        return []
+    cand_res = cand_dir.resolve()
+    module_dirs: list[tuple[str, Path]] = []
+    for pom in sorted(cand_dir.rglob("pom.xml")):
+        if pom.is_symlink():
+            continue
+        parent = pom.parent
+        if parent == cand_dir:
+            continue
+        rel = posixpath.join(*parent.relative_to(cand_dir).parts)
+        if is_safe_mvn_module_path(rel) and pom.resolve().is_relative_to(cand_res):
+            module_dirs.append((rel, parent))
+    if not module_dirs:
+        return []
+
+    found: set[str] = set()
+    for token in raw.split(","):
+        cls_spec = token.strip().split("#", 1)[0].strip()
+        if not cls_spec or "*" in cls_spec or "?" in cls_spec:
+            continue
+        if "." in cls_spec:
+            rel_base = cls_spec.replace(".", "/")
+            for rel_mod, mod_dir in module_dirs:
+                for src_root in ("src/test/java", "src/test/kotlin", "src/test/groovy", "src/it/java"):
+                    for ext in (".java", ".kt", ".groovy"):
+                        candidate = mod_dir / src_root / (rel_base + ext)
+                        if candidate.is_file() and not candidate.is_symlink() and candidate.resolve().is_relative_to(cand_res):
+                            found.add(rel_mod)
+        else:
+            for rel_mod, mod_dir in module_dirs:
+                for src_root in ("src/test/java", "src/test/kotlin", "src/it/java"):
+                    root_path = mod_dir / src_root
+                    if root_path.is_dir() and not root_path.is_symlink():
+                        for ext in (".java", ".kt"):
+                            if any(p.is_file() and not p.is_symlink() for p in root_path.rglob(cls_spec + ext)):
+                                found.add(rel_mod)
+    return sorted(found)
+
+
 def build_spec_env(
     build_tool: str,
     mvn_pl_list: list[str],
@@ -2330,15 +2431,23 @@ def main():
     parser.add_argument("--gradle-cache-max-mb", type=int, default=2048, help="Max Gradle cache MiB to stage (default 2048)")
     parser.add_argument("--skip-tests", action="store_true", help="Skip test execution after compile passes")
     parser.add_argument("--selected-tests", default="", help="Optional SKG-RTS comma-separated test class filter")
+    parser.add_argument("--selected-modules", default="", help="Optional SKG-RTS comma-separated Maven module paths")
     parser.add_argument("--out", required=True, type=Path, help="Output capture directory")
     parser.add_argument("--base", default=DEFAULT_BASE_IMAGE, help="Pinned official image digest (eclipse-temurin|node|python|golang@sha256:...)")
     parser.add_argument("--jdk-version", default="auto", choices=["auto", "8", "11", "17", "21"], help="Target JDK major version for multi-JDK matrix (WP4.4)")
     parser.add_argument("--m2-readonly-mount", action="store_true", help="Bind-mount host .m2 read-only into Tier-1 hardened container (avoids stage_m2_subset rebuild overhead)")
+    parser.add_argument("--prebuilt-image", default="", help="Optional prebuilt Tier-1 hardened runner image tag or digest (docker-container mode only)")
     parser.add_argument("--collect-jacoco", action="store_true", help="Collect JaCoCo XML coverage summary inside isolated sandbox")
     parser.add_argument("--dynamic-slice-timeout", type=int, default=DEFAULT_DYNAMIC_SLICE_TIMEOUT_SECONDS, help="Hard timeout in seconds for isolated dynamic slice trace (default 300s)")
     parser.add_argument("--base-cache-tag", default="", help="Optional Docker cache tag for fast layer reuse")
     parser.add_argument("--docker-context", default=None, help="Docker CLI context (empty for default)")
     args = parser.parse_args()
+
+    if args.prebuilt_image:
+        if args.mode != "docker-container":
+            raise ValueError("PREBUILT_IMAGE_REQUIRES_DOCKER_CONTAINER_MODE")
+        if not PREBUILT_IMAGE_RE.fullmatch(args.prebuilt_image):
+            raise ValueError("INVALID_PREBUILT_IMAGE")
 
     repo_src = args.repo.resolve()
     build_tool = detect_build_tool(repo_src, args.build_tool)
@@ -2348,9 +2457,9 @@ def main():
         effective_jdk_major, effective_base = resolve_jdk_base_image(args.jdk_version, args.base, repo_src)
     if not PINNED_BASE_RE.fullmatch(effective_base):
         raise ValueError("UNPINNED_BASE_IMAGE")
-    if build_tool == "maven" and (args.m2 is None or args.maven_zip is None):
+    if build_tool == "maven" and (args.m2 is None or (args.maven_zip is None and not args.prebuilt_image)):
         raise ValueError("OFFLINE_TOOLCHAIN_MISSING: --m2 and --maven-zip are required for Maven builds")
-    if build_tool == "gradle" and (args.gradle_zip is None or args.gradle_home is None):
+    if build_tool == "gradle" and ((args.gradle_zip is None and not args.prebuilt_image) or args.gradle_home is None):
         raise ValueError("OFFLINE_TOOLCHAIN_MISSING: --gradle-zip and --gradle-home are required for Gradle builds")
     if build_tool in ("node", "python", "go") and args.mode != "docker-container":
         raise ValueError("POLYGLOT_REQUIRES_DOCKER_CONTAINER_MODE: polyglot toolchains require --mode docker-container")
@@ -2460,11 +2569,17 @@ def main():
 
         mvn_pl_list = []
         use_m2_ro = bool(args.m2_readonly_mount and args.mode == "docker-container" and build_tool == "maven" and args.m2 is not None)
+        use_prebuilt = bool(args.prebuilt_image and args.mode == "docker-container")
+        raw_selected = (args.selected_tests or "").strip()
+        if raw_selected and not re.fullmatch(r"[A-Za-z0-9_.$#,*?/-]{1,2048}", raw_selected):
+            raise ValueError("UNSAFE_SELECTED_TESTS_FILTER")
+        raw_selected_mods = [s.strip() for s in (args.selected_modules or "").split(",") if s.strip()]
         if build_tool == "maven":
             if not use_m2_ro:
                 stage_m2_subset(cand_dir, args.m2, m2_stage)
             cand_dir_res = cand_dir.resolve()
-            for m in affected_modules:
+            merged_mods: list[str] = []
+            for m in [*affected_modules, *raw_selected_mods]:
                 if not m or m == "." or m.startswith("module:"):
                     continue
                 if not is_safe_mvn_module_path(m):
@@ -2475,19 +2590,21 @@ def main():
                     and mod_pom.is_file()
                     and mod_pom.resolve().is_relative_to(cand_dir_res)
                 ):
-                    mvn_pl_list.append(m)
-            if not mvn_pl_list:
-                seen_mods = set()
-                for edit in candidate["edits"]:
-                    rel_parts = Path(*edit["path"].split("/")).parts
-                    for end in range(len(rel_parts) - 1, 0, -1):
-                        candidate_mod = posixpath.join(*rel_parts[:end])
-                        if is_safe_mvn_module_path(candidate_mod):
-                            mod_pom = cand_dir / Path(*rel_parts[:end]) / "pom.xml"
-                            if not mod_pom.is_symlink() and mod_pom.is_file() and mod_pom.resolve().is_relative_to(cand_dir_res):
-                                seen_mods.add(candidate_mod)
-                                break
-                mvn_pl_list = sorted(seen_mods)
+                    merged_mods.append(m)
+            edited_mods: set[str] = set()
+            for edit in candidate["edits"]:
+                rel_parts = Path(*edit["path"].split("/")).parts
+                for end in range(len(rel_parts) - 1, 0, -1):
+                    candidate_mod = posixpath.join(*rel_parts[:end])
+                    if is_safe_mvn_module_path(candidate_mod):
+                        mod_pom = cand_dir / Path(*rel_parts[:end]) / "pom.xml"
+                        if not mod_pom.is_symlink() and mod_pom.is_file() and mod_pom.resolve().is_relative_to(cand_dir_res):
+                            edited_mods.add(candidate_mod)
+                            break
+            inferred_test_mods = infer_maven_modules_for_selected_tests(cand_dir, raw_selected)
+            all_mod_candidates = set(merged_mods) | set(inferred_test_mods)
+            if all_mod_candidates or edited_mods:
+                mvn_pl_list = sorted(all_mod_candidates | edited_mods)
         elif build_tool == "gradle":
             stage_gradle_home(args.gradle_home, gradle_stage, max_bytes=max(256, args.gradle_cache_max_mb) * 1024 * 1024)
         elif build_tool == "node":
@@ -2505,14 +2622,13 @@ def main():
         for mod in mvn_pl_list:
             if not is_safe_mvn_module_path(mod):
                 raise ValueError(f"UNSAFE_MVN_MODULE_PATH: {mod}")
-        raw_selected = (args.selected_tests or "").strip()
-        if raw_selected and not re.fullmatch(r"[A-Za-z0-9_.$#,*?/-]{1,2048}", raw_selected):
-            raise ValueError("UNSAFE_SELECTED_TESTS_FILTER")
         build_spec = build_spec_env(
             build_tool, mvn_pl_list, args.skip_tests, args.behavioral_diff, raw_selected,
             m2_readonly_mount=use_m2_ro, collect_jacoco=bool(args.collect_jacoco),
         )
         (inputs_dir / "build-spec.env").write_text(build_spec, encoding="utf-8", newline="\n")
+        if use_prebuilt:
+            (inputs_dir / ".evo-ctrl-nonce").write_text(ctrl_nonce, encoding="ascii", newline="\n")
 
         manifest_entries = []
         for fpath in sorted(inputs_dir.rglob("*")):
@@ -2525,44 +2641,58 @@ def main():
         (out_dir / "manifest.sha256").write_bytes(manifest_bytes)
         inputs_digest = sha256_bytes(manifest_bytes)
 
-        if args.mode == "docker-container":
-            write_container_runner_files(ctx_dir, build_tool, ctrl_nonce)
+        if use_prebuilt:
+            prebuilt_id = docker_cmd(docker_bin, "image", "inspect", "--format", "{{.Id}}", args.prebuilt_image, timeout=15).strip()
+            if not re.fullmatch(r"sha256:[a-f0-9]{64}", prebuilt_id):
+                raise RuntimeError(f"IMAGE_ID_UNAVAILABLE: {prebuilt_id}")
+            image_id = prebuilt_id
+            if use_m2_ro:
+                container_id, raw_serial = run_isolated_container(
+                    docker_bin, prebuilt_id, args.mode, m2_ro_mount=args.m2, inputs_ro_mount=inputs_dir,
+                )
+            else:
+                container_id, raw_serial = run_isolated_container(
+                    docker_bin, prebuilt_id, args.mode, inputs_ro_mount=inputs_dir,
+                )
         else:
-            raw_df = (script_dir / "Dockerfile").read_text(encoding="utf-8")
-            (ctx_dir / "Dockerfile").write_bytes(normalize_eol(raw_df))
-            raw_gi = (script_dir / "guest-init.sh").read_text(encoding="utf-8")
-            instantiated_gi = instantiate_guest_init(raw_gi, ctrl_nonce)
-            (ctx_dir / "guest-init.sh").write_bytes(normalize_eol(instantiated_gi))
+            if args.mode == "docker-container":
+                write_container_runner_files(ctx_dir, build_tool, ctrl_nonce)
+            else:
+                raw_df = (script_dir / "Dockerfile").read_text(encoding="utf-8")
+                (ctx_dir / "Dockerfile").write_bytes(normalize_eol(raw_df))
+                raw_gi = (script_dir / "guest-init.sh").read_text(encoding="utf-8")
+                instantiated_gi = instantiate_guest_init(raw_gi, ctrl_nonce)
+                (ctx_dir / "guest-init.sh").write_bytes(normalize_eol(instantiated_gi))
 
-        tool_dist = ctx_dir / "tool-dist"
-        tool_dist.mkdir(parents=True, exist_ok=True)
-        if args.maven_zip is not None:
-            if args.maven_zip.is_symlink() or not args.maven_zip.is_file():
-                raise ValueError("OFFLINE_TOOLCHAIN_MISSING: --maven-zip missing or symlinked")
-            shutil.copy2(args.maven_zip, tool_dist / "maven.zip")
-        if args.gradle_zip is not None:
-            if args.gradle_zip.is_symlink() or not args.gradle_zip.is_file():
-                raise ValueError("OFFLINE_TOOLCHAIN_MISSING: --gradle-zip missing or symlinked")
-            shutil.copy2(args.gradle_zip, tool_dist / "gradle.zip")
+            tool_dist = ctx_dir / "tool-dist"
+            tool_dist.mkdir(parents=True, exist_ok=True)
+            if args.maven_zip is not None:
+                if args.maven_zip.is_symlink() or not args.maven_zip.is_file():
+                    raise ValueError("OFFLINE_TOOLCHAIN_MISSING: --maven-zip missing or symlinked")
+                shutil.copy2(args.maven_zip, tool_dist / "maven.zip")
+            if args.gradle_zip is not None:
+                if args.gradle_zip.is_symlink() or not args.gradle_zip.is_file():
+                    raise ValueError("OFFLINE_TOOLCHAIN_MISSING: --gradle-zip missing or symlinked")
+                shutil.copy2(args.gradle_zip, tool_dist / "gradle.zip")
 
-        build_cmd = [*docker_bin, "build", "--platform=linux/amd64"]
-        if args.mode == "docker-container":
-            build_cmd.append("--network=none")
-        build_cmd.extend(["--build-arg", f"BASE={effective_base}"])
-        if args.base_cache_tag:
-            build_cmd.extend(["-t", args.base_cache_tag])
-        build_cmd.extend(["--iidfile", str(iid_file), str(ctx_dir)])
-        subprocess.run(build_cmd, check=True, timeout=900)
-        safe_rmtree(tool_dist)
-        image_id = iid_file.read_text(encoding="utf-8").strip()
-        if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
-            raise RuntimeError(f"IMAGE_ID_UNAVAILABLE: {image_id}")
-        ephemeral_image_id = image_id
+            build_cmd = [*docker_bin, "build", "--platform=linux/amd64"]
+            if args.mode == "docker-container":
+                build_cmd.append("--network=none")
+            build_cmd.extend(["--build-arg", f"BASE={effective_base}"])
+            if args.base_cache_tag:
+                build_cmd.extend(["-t", args.base_cache_tag])
+            build_cmd.extend(["--iidfile", str(iid_file), str(ctx_dir)])
+            subprocess.run(build_cmd, check=True, timeout=900)
+            safe_rmtree(tool_dist)
+            image_id = iid_file.read_text(encoding="utf-8").strip()
+            if not re.fullmatch(r"sha256:[a-f0-9]{64}", image_id):
+                raise RuntimeError(f"IMAGE_ID_UNAVAILABLE: {image_id}")
+            ephemeral_image_id = image_id
 
-        if use_m2_ro:
-            container_id, raw_serial = run_isolated_container(docker_bin, image_id, args.mode, m2_ro_mount=args.m2)
-        else:
-            container_id, raw_serial = run_isolated_container(docker_bin, image_id, args.mode)
+            if use_m2_ro:
+                container_id, raw_serial = run_isolated_container(docker_bin, image_id, args.mode, m2_ro_mount=args.m2)
+            else:
+                container_id, raw_serial = run_isolated_container(docker_bin, image_id, args.mode)
     finally:
         try:
             if ephemeral_image_id is None and iid_file.is_file():

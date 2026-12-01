@@ -715,6 +715,85 @@ class DeclarativeTopologyParsersTest {
         assertTrue(normalFacts.isEmpty(), "Non-test .csproj must not inflate syntax parsed counts");
     }
 
+    @Test
+    void kubernetesParserHandlesMetadataBeforeKindTemplateLabelsKustomizeOverlaysAndServiceAddrEnv() throws Exception {
+        String baseManifest = """
+                apiVersion: apps/v1
+                metadata:
+                  name: storefront-web
+                kind: Deployment
+                spec:
+                  template:
+                    metadata:
+                      labels:
+                        app: storefront-app
+                    spec:
+                      containers:
+                        - name: server
+                          image: acme/storefront:1.0
+                          env:
+                            - name: BASKET_SERVICE_ADDR
+                              value: "basket:7070"
+                            - name: MAILER_SERVICE_ADDR
+                              value: "mailer:50051"
+                          ports:
+                            - containerPort: 8080
+                --- # external service selecting pod template label
+                apiVersion: v1
+                kind: Service
+                metadata:
+                  name: storefront-external
+                spec:
+                  type: LoadBalancer
+                  selector:
+                    app: storefront-app
+                  ports:
+                    - port: 80
+                """;
+        var baseFacts = new ArrayList<TreeSitterSourceFrontend.Fact>();
+        DeclarativeTopologyParsers.parseKubernetesManifest("release/k8s.yaml",
+                baseManifest, coords(baseManifest), baseFacts, new long[2], () -> false);
+
+        var deployDecl = baseFacts.stream()
+                .filter(f -> f.category().equals("DECLARATION") && f.nodeKind().equals("k8s_deployment"))
+                .findFirst().orElseThrow();
+        assertEquals("storefront-web", deployDecl.name());
+        assertEquals("storefront-app", deployDecl.attributes().get("templateAppLabel"));
+        assertFalse(deployDecl.attributes().containsKey("kustomizeScope"));
+
+        var svcDecl = baseFacts.stream()
+                .filter(f -> f.category().equals("DECLARATION") && f.nodeKind().equals("k8s_service"))
+                .findFirst().orElseThrow();
+        assertEquals("storefront-external", svcDecl.name());
+        assertEquals("storefront-app", svcDecl.attributes().get("selectorTarget"));
+
+        var envRefs = baseFacts.stream().filter(f -> f.category().equals("INFRA_ENV_REF")).toList();
+        assertEquals(2, envRefs.size());
+        assertTrue(envRefs.stream().anyMatch(f -> "basket".equals(f.attributes().get("target"))
+                && "7070".equals(f.attributes().get("port"))));
+        assertTrue(envRefs.stream().anyMatch(f -> "mailer".equals(f.attributes().get("target"))
+                && "50051".equals(f.attributes().get("port"))));
+
+        // Kustomize optional components must carry kustomizeScope=OPTIONAL_OVERLAY
+        String overlayManifest = """
+                apiVersion: apps/v1
+                kind: Deployment
+                metadata:
+                  name: optional-collector
+                spec:
+                  template:
+                    spec:
+                      containers:
+                        - name: collector
+                          image: otel/collector:0.90
+                """;
+        var overlayFacts = new ArrayList<TreeSitterSourceFrontend.Fact>();
+        DeclarativeTopologyParsers.parseKubernetesManifest("kustomize/components/observability/collector.yaml",
+                overlayManifest, coords(overlayManifest), overlayFacts, new long[2], () -> false);
+        assertFalse(overlayFacts.isEmpty());
+        assertTrue(overlayFacts.stream().allMatch(f -> "OPTIONAL_OVERLAY".equals(f.attributes().get("kustomizeScope"))));
+    }
+
     private static void assertRef(List<TreeSitterSourceFrontend.Fact> refs, String role, String target, String port) {
         boolean found = refs.stream().anyMatch(f ->
                 role.equals(f.attributes().get("role"))

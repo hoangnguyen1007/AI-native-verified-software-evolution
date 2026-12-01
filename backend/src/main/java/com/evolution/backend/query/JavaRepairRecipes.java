@@ -31,7 +31,15 @@ public final class JavaRepairRecipes {
         EXTRACT_AND_MOVE_METHOD("java.extract-and-move-method","Atomic 2-step compound recipe extracting a cohesive block directly into a collaborator target class method."),
         MOVE_AND_RENAME_METHOD("java.move-and-rename-method","Move and rename a method across classes while deterministically updating every caller in context."),
         EXTRACT_CLASS_GOD_DECOMPOSE("java.extract-class-god-decompose","Extract a cohesive Leiden/DSM field+method cluster from a God Class into a dedicated collaborator delegate."),
-        BREAK_PACKAGE_SCC_CYCLE("java.break-package-scc-cycle","Extract a package contract interface and rewire cyclic concrete dependencies to break a Tarjan package SCC.");
+        BREAK_PACKAGE_SCC_CYCLE("java.break-package-scc-cycle","Extract a package contract interface and rewire cyclic concrete dependencies to break a Tarjan package SCC."),
+        INLINE_METHOD("java.inline-method","Inline a single-caller private helper method directly into its call site."),
+        MOVE_AND_INLINE_METHOD("java.move-and-inline-method","Move and inline a single-caller collaborator helper method into the calling class."),
+        SPRING_FIX_SELF_INVOCATION_AOP("java.spring-fix-self-invocation-aop","Extract a self-invoked @Transactional/@Cacheable/@Async method into a collaborator bean to restore Spring AOP proxy interception."),
+        SPRING_FIX_SINGLETON_PROTOTYPE_SCOPE("java.spring-fix-singleton-prototype-scope","Wrap a prototype-scoped Spring dependency injected into a singleton bean with ObjectProvider<T>."),
+        SPRING_QUALIFIER_DISAMBIGUATION("java.spring-qualifier-disambiguation","Add explicit @Qualifier disambiguation to an ambiguous Spring injection point."),
+        JSPECIFY_NULL_CONTRACT_REPAIR("java.jspecify-null-contract-repair","Repair a JSpecify nullability contract violation by adding @Nullable or an explicit Objects.requireNonNull guard."),
+        FAIL_CLOSE_ADD_TIMEOUT_RESILIENCE("java.fail-close-add-timeout-resilience","Add bounded timeout/fallback guard around a fail-close remote service call."),
+        INTRODUCE_PARAMETER_OBJECT("java.introduce-parameter-object","Group a long parameter list (4+ parameters) into a Java record parameter object.");
         final String id, summary;
         Recipe(String id,String summary) { this.id=id; this.summary=summary; }
         public String id() { return id; }
@@ -62,8 +70,8 @@ public final class JavaRepairRecipes {
             "jakarta.inject.Qualifier","javax.inject.Qualifier",
             "jakarta.annotation.Resource","javax.annotation.Resource");
 
-    static Optional<Recipe> find(String id) { return Arrays.stream(Recipe.values()).filter(r -> r.id.equals(id)).findFirst(); }
-    static List<Spec> catalog() { return Arrays.stream(Recipe.values()).map(Recipe::spec).toList(); }
+    public static Optional<Recipe> find(String id) { return Arrays.stream(Recipe.values()).filter(r -> r.id.equals(id)).findFirst(); }
+    public static List<Spec> catalog() { return Arrays.stream(Recipe.values()).map(Recipe::spec).toList(); }
 
     static List<String> candidates(Recipe recipe, RepairSource.File source, JavaRepairSyntax.Parsed parsed) {
         if (parsed.tree()==null || source.text().contains("\\u")) return List.of();
@@ -89,6 +97,13 @@ public final class JavaRepairRecipes {
                         case OBJECT_PROVIDER_CYCLE_BREAKER -> collectObjectProviderCycleBreaker(owner,unit,parsed,text,targets,results);
                         case REPLACE_NEW_WITH_CONSTRUCTOR_INJECTION -> collectReplaceNewWithConstructorInjection(owner,unit,parsed,text,targets,results);
                         case CONVERT_LOMBOK_FIELD_INJECTION -> collectConvertLombokFieldInjection(owner,unit,parsed,text,targets,results);
+                        case SPRING_FIX_SINGLETON_PROTOTYPE_SCOPE -> collectObjectProviderCycleBreaker(owner,unit,parsed,text,targets,results);
+                        case SPRING_QUALIFIER_DISAMBIGUATION -> collectSpringQualifierDisambiguation(owner,unit,parsed,text,targets,results);
+                        case JSPECIFY_NULL_CONTRACT_REPAIR -> collectJspecifyNullContractRepair(owner,unit,parsed,text,targets,results);
+                        case FAIL_CLOSE_ADD_TIMEOUT_RESILIENCE -> collectFailCloseTimeoutResilience(owner,unit,parsed,text,targets,results);
+                        case EXTRACT_METHOD_SAFE -> collectCompoundSingleFileCandidate(Recipe.EXTRACT_METHOD_SAFE,owner,parsed,source,results);
+                        case INLINE_METHOD -> collectCompoundSingleFileCandidate(Recipe.INLINE_METHOD,owner,parsed,source,results);
+                        case INTRODUCE_PARAMETER_OBJECT -> collectCompoundSingleFileCandidate(Recipe.INTRODUCE_PARAMETER_OBJECT,owner,parsed,source,results);
                         default -> {}
                     }
                 } else if ((owner.getKind()==Tree.Kind.RECORD || owner.getKind()==Tree.Kind.ENUM)
@@ -102,7 +117,14 @@ public final class JavaRepairRecipes {
     }
 
     static boolean isMultiFileRecipe(Recipe recipe) {
-        return recipe == Recipe.EXTRACT_INTERFACE_DECOUPLE || recipe == Recipe.BREAK_PACKAGE_SCC_CYCLE;
+        return recipe == Recipe.EXTRACT_INTERFACE_DECOUPLE
+                || recipe == Recipe.BREAK_PACKAGE_SCC_CYCLE
+                || recipe == Recipe.MOVE_INSTANCE_METHOD
+                || recipe == Recipe.EXTRACT_AND_MOVE_METHOD
+                || recipe == Recipe.MOVE_AND_RENAME_METHOD
+                || recipe == Recipe.EXTRACT_CLASS_GOD_DECOMPOSE
+                || recipe == Recipe.MOVE_AND_INLINE_METHOD
+                || recipe == Recipe.SPRING_FIX_SELF_INVOCATION_AOP;
     }
 
     static List<MultiFileCandidate> multiFileCandidates(
@@ -116,24 +138,39 @@ public final class JavaRepairRecipes {
                 || primarySource.text().contains("\\u") || contextFiles == null || contextFiles.isEmpty()) {
             return List.of();
         }
-        return collectExtractInterfaceDecouple(primarySource, primaryParsed, contextFiles, profile);
+        return switch (recipe) {
+            case EXTRACT_INTERFACE_DECOUPLE ->
+                    collectExtractInterfaceDecouple(primarySource, primaryParsed, contextFiles, profile);
+            case BREAK_PACKAGE_SCC_CYCLE ->
+                    collectBreakPackageSccCycle(primarySource, primaryParsed, contextFiles, profile);
+            case SPRING_FIX_SELF_INVOCATION_AOP ->
+                    collectSpringFixSelfInvocationAopCandidates(primarySource, primaryParsed, contextFiles);
+            case MOVE_INSTANCE_METHOD, EXTRACT_AND_MOVE_METHOD, MOVE_AND_RENAME_METHOD,
+                 EXTRACT_CLASS_GOD_DECOMPOSE, MOVE_AND_INLINE_METHOD ->
+                    collectCompoundMultiFileCandidates(recipe, primarySource, primaryParsed, contextFiles);
+            default -> List.of();
+        };
     }
 
-    /** Executes one of the 6 WP4.3 deterministic OO & compound architectural OpenRewrite recipes. */
+    /** Executes one of the deterministic OO &amp; compound architectural OpenRewrite recipes. */
     public static OpenRewriteCompoundRecipes.CompoundOutcome applyCompound(
             OpenRewriteCompoundRecipes.CompoundRequest request,
             Map<String, String> filesByPath) {
         return OpenRewriteCompoundRecipes.apply(request, filesByPath);
     }
 
-    /** Returns true when {@code recipe} is one of the 6 WP4.3 OO / compound architectural recipes. */
+    /** Returns true when {@code recipe} is one of the deterministic OO / compound architectural recipes. */
     public static boolean isCompoundArchitectureRecipe(Recipe recipe) {
         return recipe == Recipe.EXTRACT_METHOD_SAFE
                 || recipe == Recipe.MOVE_INSTANCE_METHOD
                 || recipe == Recipe.EXTRACT_AND_MOVE_METHOD
                 || recipe == Recipe.MOVE_AND_RENAME_METHOD
                 || recipe == Recipe.EXTRACT_CLASS_GOD_DECOMPOSE
-                || recipe == Recipe.BREAK_PACKAGE_SCC_CYCLE;
+                || recipe == Recipe.BREAK_PACKAGE_SCC_CYCLE
+                || recipe == Recipe.INLINE_METHOD
+                || recipe == Recipe.MOVE_AND_INLINE_METHOD
+                || recipe == Recipe.SPRING_FIX_SELF_INVOCATION_AOP
+                || recipe == Recipe.INTRODUCE_PARAMETER_OBJECT;
     }
 
     private static void collectConvertLombokFieldInjection(ClassTree owner, CompilationUnitTree unit,
@@ -1830,5 +1867,432 @@ public final class JavaRepairRecipes {
         }
         return result;
     }
+
+    // ─── Wave D2: Expanded Single-File & Multi-File Compound Dispatch Collectors ───
+
+    private static final Set<String> PRIMITIVE_TYPES = Set.of(
+            "boolean", "byte", "short", "char", "int", "long", "float", "double", "void");
+
+    private static void collectSpringQualifierDisambiguation(
+            ClassTree owner, CompilationUnitTree unit, JavaRepairSyntax.Parsed parsed,
+            String text, List<Range> targets, Set<String> out) {
+        boolean hasQualifierImport = unit.getImports().stream().anyMatch(imp -> {
+            String q = imp.getQualifiedIdentifier().toString();
+            return q.equals("org.springframework.beans.factory.annotation.Qualifier")
+                    || q.equals("org.springframework.beans.factory.annotation.*");
+        });
+        String nl = text.contains("\r\n") ? "\r\n" : "\n";
+        for (var member : owner.getMembers()) {
+            if (member instanceof VariableTree field && !field.getModifiers().getAnnotations().isEmpty()) {
+                boolean isDi = field.getModifiers().getAnnotations().stream()
+                        .anyMatch(ann -> DI_ANNOTATION_NAMES.contains(ann.getAnnotationType().toString()));
+                boolean alreadyQualified = field.getModifiers().getAnnotations().stream()
+                        .anyMatch(ann -> ann.getAnnotationType().toString().endsWith("Qualifier"));
+                var fr = range(parsed, field, text.length());
+                if (!isDi || alreadyQualified || fr.isEmpty() || !citedOverlapping(fr.orElseThrow(), targets)) continue;
+                String beanName = field.getName().toString();
+                String indent = lineIndentAt(text, fr.orElseThrow().start());
+                var patches = new ArrayList<TextPatch>();
+                if (!hasQualifierImport && !addImportPatch(unit, parsed, text,
+                        "org.springframework.beans.factory.annotation.Qualifier", nl, patches)) continue;
+                patches.add(new TextPatch(fr.orElseThrow().start(), fr.orElseThrow().start(),
+                        "@Qualifier(\"" + beanName + "\")" + nl + indent));
+                out.add(applyPatches(text, patches));
+            } else if (member instanceof MethodTree ctor && ctor.getReturnType() == null && ctor.getReceiverParameter() == null) {
+                for (var param : ctor.getParameters()) {
+                    boolean alreadyQualified = param.getModifiers().getAnnotations().stream()
+                            .anyMatch(ann -> ann.getAnnotationType().toString().endsWith("Qualifier"));
+                    var pr = range(parsed, param, text.length());
+                    if (alreadyQualified || pr.isEmpty() || !citedOverlapping(pr.orElseThrow(), targets)) continue;
+                    String beanName = param.getName().toString();
+                    var patches = new ArrayList<TextPatch>();
+                    if (!hasQualifierImport && !addImportPatch(unit, parsed, text,
+                            "org.springframework.beans.factory.annotation.Qualifier", nl, patches)) continue;
+                    patches.add(new TextPatch(pr.orElseThrow().start(), pr.orElseThrow().start(),
+                            "@Qualifier(\"" + beanName + "\") "));
+                    out.add(applyPatches(text, patches));
+                }
+            }
+        }
+    }
+
+    private static void collectJspecifyNullContractRepair(
+            ClassTree owner, CompilationUnitTree unit, JavaRepairSyntax.Parsed parsed,
+            String text, List<Range> targets, Set<String> out) {
+        String nl = text.contains("\r\n") ? "\r\n" : "\n";
+        boolean hasNullableImport = unit.getImports().stream().anyMatch(imp -> {
+            String q = imp.getQualifiedIdentifier().toString();
+            return q.equals("org.jspecify.annotations.Nullable") || q.equals("org.jspecify.annotations.*");
+        });
+        boolean hasObjectsImport = unit.getImports().stream().anyMatch(imp -> {
+            String q = imp.getQualifiedIdentifier().toString();
+            return q.equals("java.util.Objects") || q.equals("java.util.*");
+        });
+        for (var member : owner.getMembers()) {
+            if (!(member instanceof MethodTree method) || method.getReturnType() == null
+                    || method.getBody() == null) continue;
+            var mr = range(parsed, method, text.length());
+            if (mr.isEmpty() || !citedOverlapping(mr.orElseThrow(), targets)) continue;
+            String retType = normalizedType(method.getReturnType());
+            boolean returnsNull = Boolean.TRUE.equals(new TreeScanner<Boolean, Void>() {
+                @Override public Boolean reduce(Boolean a, Boolean b) { return Boolean.TRUE.equals(a) || Boolean.TRUE.equals(b); }
+                @Override public Boolean visitClass(ClassTree t, Void v) { return false; }
+                @Override public Boolean visitLambdaExpression(LambdaExpressionTree t, Void v) { return false; }
+                @Override public Boolean visitReturn(ReturnTree rt, Void v) {
+                    return rt.getExpression() != null && rt.getExpression().getKind() == Tree.Kind.NULL_LITERAL;
+                }
+            }.scan(method.getBody(), null));
+            boolean alreadyNullable = method.getModifiers().getAnnotations().stream()
+                    .anyMatch(ann -> ann.getAnnotationType().toString().endsWith("Nullable"));
+            if (returnsNull && !PRIMITIVE_TYPES.contains(retType) && !alreadyNullable) {
+                var patches = new ArrayList<TextPatch>();
+                if (!hasNullableImport && !addImportPatch(unit, parsed, text,
+                        "org.jspecify.annotations.Nullable", nl, patches)) continue;
+                String indent = lineIndentAt(text, mr.orElseThrow().start());
+                patches.add(new TextPatch(mr.orElseThrow().start(), mr.orElseThrow().start(),
+                        "@Nullable" + nl + indent));
+                if (!hasOverlappingTextPatches(patches)) {
+                    out.add(applyPatches(text, patches));
+                }
+                continue;
+            }
+            var bodyRange = range(parsed, method.getBody(), text.length());
+            if (bodyRange.isEmpty()) continue;
+            for (var param : method.getParameters()) {
+                String pType = normalizedType(param.getType());
+                if (PRIMITIVE_TYPES.contains(pType)) continue;
+                boolean paramNullable = param.getModifiers().getAnnotations().stream()
+                        .anyMatch(ann -> ann.getAnnotationType().toString().endsWith("Nullable"));
+                if (paramNullable) continue;
+                String paramName = param.getName().toString();
+                String bodyStr = text.substring(bodyRange.orElseThrow().start(), bodyRange.orElseThrow().end());
+                if (bodyStr.contains("requireNonNull(" + paramName)) continue;
+                int openBrace = bodyStr.indexOf('{');
+                if (openBrace < 0) continue;
+                int insertAt = bodyRange.orElseThrow().start() + openBrace + 1;
+                String indent = lineIndentAt(text, mr.orElseThrow().start()) + "    ";
+                var patches = new ArrayList<TextPatch>();
+                if (!hasObjectsImport && !addImportPatch(unit, parsed, text, "java.util.Objects", nl, patches)) continue;
+                patches.add(new TextPatch(insertAt, insertAt,
+                        nl + indent + "Objects.requireNonNull(" + paramName + ", \"" + paramName + " must not be null\");"));
+                if (!hasOverlappingTextPatches(patches)) {
+                    out.add(applyPatches(text, patches));
+                    break;
+                }
+            }
+        }
+    }
+
+    private static void collectFailCloseTimeoutResilience(
+            ClassTree owner, CompilationUnitTree unit, JavaRepairSyntax.Parsed parsed,
+            String text, List<Range> targets, Set<String> out) {
+        String nl = text.contains("\r\n") ? "\r\n" : "\n";
+        boolean hasTimeUnitImport = unit.getImports().stream().anyMatch(imp -> {
+            String q = imp.getQualifiedIdentifier().toString();
+            return q.equals("java.util.concurrent.TimeUnit") || q.equals("java.util.concurrent.*");
+        });
+        boolean hasDurationImport = unit.getImports().stream().anyMatch(imp -> {
+            String q = imp.getQualifiedIdentifier().toString();
+            return q.equals("java.time.Duration") || q.equals("java.time.*");
+        });
+        for (var member : owner.getMembers()) {
+            if (!(member instanceof MethodTree method) || method.getReturnType() == null
+                    || method.getBody() == null) continue;
+            var mr = range(parsed, method, text.length());
+            if (mr.isEmpty() || !citedOverlapping(mr.orElseThrow(), targets)) continue;
+            var foundPatch = new ArrayList<TextPatch>();
+            String[] neededImport = new String[1];
+            new TreeScanner<Void, Void>() {
+                @Override public Void visitMethodInvocation(MethodInvocationTree tree, Void v) {
+                    if (!foundPatch.isEmpty()) return null;
+                    if (tree.getMethodSelect() instanceof MemberSelectTree ms && tree.getArguments().isEmpty()) {
+                        String mName = ms.getIdentifier().toString();
+                        var cr = range(parsed, tree, text.length());
+                        if (cr.isPresent()) {
+                            String callText = text.substring(cr.orElseThrow().start(), cr.orElseThrow().end());
+                            if ("get".equals(mName) && callText.endsWith("()")) {
+                                int openParen = cr.orElseThrow().end() - 2;
+                                foundPatch.add(new TextPatch(openParen, cr.orElseThrow().end(), "(3L, TimeUnit.SECONDS)"));
+                                neededImport[0] = "java.util.concurrent.TimeUnit";
+                                return null;
+                            }
+                            if ("block".equals(mName) && !callText.contains(".timeout(")) {
+                                int dotBlock = callText.lastIndexOf(".block()");
+                                if (dotBlock >= 0) {
+                                    int pos = cr.orElseThrow().start() + dotBlock;
+                                    foundPatch.add(new TextPatch(pos, cr.orElseThrow().end(),
+                                            ".timeout(Duration.ofSeconds(3)).block()"));
+                                    neededImport[0] = "java.time.Duration";
+                                    return null;
+                                }
+                            }
+                        }
+                    }
+                    return super.visitMethodInvocation(tree, v);
+                }
+            }.scan(method.getBody(), null);
+            if (!foundPatch.isEmpty() && neededImport[0] != null) {
+                var patches = new ArrayList<TextPatch>();
+                boolean already = "java.util.concurrent.TimeUnit".equals(neededImport[0]) ? hasTimeUnitImport : hasDurationImport;
+                if (!already && !addImportPatch(unit, parsed, text, neededImport[0], nl, patches)) continue;
+                patches.addAll(foundPatch);
+                if (!hasOverlappingTextPatches(patches)) {
+                    out.add(applyPatches(text, patches));
+                }
+            }
+        }
+    }
+
+    private static void collectCompoundSingleFileCandidate(
+            Recipe recipe, ClassTree owner, JavaRepairSyntax.Parsed parsed,
+            RepairSource.File source, Set<String> out) {
+        String text = source.text();
+        var targets = citationRanges(source);
+        for (var member : owner.getMembers()) {
+            if (!(member instanceof MethodTree method) || method.getReturnType() == null
+                    || method.getBody() == null) continue;
+            var mr = range(parsed, method, text.length());
+            if (mr.isEmpty() || !citedOverlapping(mr.orElseThrow(), targets)) continue;
+            String mName = method.getName().toString();
+            if (recipe == Recipe.INLINE_METHOD && method.getModifiers().getFlags().contains(Modifier.PRIVATE)) {
+                var res = OpenRewriteCompoundRecipes.apply(
+                        new OpenRewriteCompoundRecipes.CompoundRequest(
+                                Recipe.INLINE_METHOD, source.path(), mName, 0, 0, "", "", "", "", Set.of(), Set.of()),
+                        Map.of(source.path(), text));
+                if (res.applied() && !res.changes().isEmpty()) {
+                    out.add(res.changes().getFirst().afterText());
+                }
+            } else if (recipe == Recipe.INTRODUCE_PARAMETER_OBJECT && method.getParameters().size() >= 4) {
+                var res = OpenRewriteCompoundRecipes.apply(
+                        new OpenRewriteCompoundRecipes.CompoundRequest(
+                                Recipe.INTRODUCE_PARAMETER_OBJECT, source.path(), mName, 0, 0, "", "", "", "", Set.of(), Set.of()),
+                        Map.of(source.path(), text));
+                if (res.applied() && !res.changes().isEmpty()) {
+                    out.add(res.changes().getFirst().afterText());
+                }
+            } else if (recipe == Recipe.EXTRACT_METHOD_SAFE && method.getBody().getStatements().size() >= 2) {
+                var stmts = method.getBody().getStatements();
+                int sLine = -1;
+                int eLine = -1;
+                for (var st : stmts) {
+                    var sr = range(parsed, st, text.length());
+                    if (sr.isPresent() && citedOverlapping(sr.orElseThrow(), targets)) {
+                        int stBeginLine = lineNumberAt(text, sr.orElseThrow().start());
+                        int stEndLine = lineNumberAt(text, sr.orElseThrow().end() - 1);
+                        sLine = sLine < 0 ? stBeginLine : Math.min(sLine, stBeginLine);
+                        eLine = Math.max(eLine, stEndLine);
+                    }
+                }
+                if (sLine < 0) {
+                    var sr0 = range(parsed, stmts.get(0), text.length());
+                    var srLast = range(parsed, stmts.get(Math.min(1, stmts.size() - 1)), text.length());
+                    if (sr0.isPresent() && srLast.isPresent()) {
+                        sLine = lineNumberAt(text, sr0.orElseThrow().start());
+                        eLine = lineNumberAt(text, srLast.orElseThrow().end() - 1);
+                    }
+                }
+                if (sLine > 0 && eLine >= sLine) {
+                    var res = OpenRewriteCompoundRecipes.apply(
+                            new OpenRewriteCompoundRecipes.CompoundRequest(
+                                    Recipe.EXTRACT_METHOD_SAFE, source.path(), mName, sLine, eLine,
+                                    "", "", mName + "Extracted", "", Set.of(), Set.of()),
+                            Map.of(source.path(), text));
+                    if (res.applied() && !res.changes().isEmpty()) {
+                        out.add(res.changes().getFirst().afterText());
+                    }
+                }
+            }
+        }
+    }
+
+    private static List<MultiFileCandidate> collectBreakPackageSccCycle(
+            RepairSource.File callerFile,
+            JavaRepairSyntax.Parsed callerParsed,
+            Map<String, RepairSource.File> contextFiles,
+            JavaRepairSyntax.ContextProfile profile) {
+        String callerText = callerFile.text();
+        var callerUnit = callerParsed.tree();
+        var targets = citationRanges(callerFile);
+
+        record TargetInfo(RepairSource.File file, ClassTree tree, String simple) {}
+        var targetBySimple = new LinkedHashMap<String, TargetInfo>();
+        var filesMap = new TreeMap<String, String>();
+        filesMap.put(callerFile.path(), callerText);
+        for (var entry : contextFiles.entrySet()) {
+            var f = entry.getValue();
+            if (!f.path().endsWith(".java")) continue;
+            filesMap.put(f.path(), f.text());
+            if (f.path().equals(callerFile.path())) continue;
+            var p = JavaRepairSyntax.parse(f.text(), profile.forFile(f));
+            if (p.tree() == null) continue;
+            for (var decl : p.tree().getTypeDecls()) {
+                if (decl instanceof ClassTree cls && cls.getKind() == Tree.Kind.CLASS
+                        && cls.getModifiers().getFlags().contains(Modifier.PUBLIC)
+                        && !cls.getModifiers().getFlags().contains(Modifier.FINAL)) {
+                    String simple = cls.getSimpleName().toString();
+                    targetBySimple.putIfAbsent(simple, new TargetInfo(f, cls, simple));
+                }
+            }
+        }
+        if (targetBySimple.isEmpty()) return List.of();
+
+        var results = new ArrayList<MultiFileCandidate>();
+        var seenTypes = new HashSet<String>();
+        for (var decl : callerUnit.getTypeDecls()) {
+            if (!(decl instanceof ClassTree owner) || owner.getKind() != Tree.Kind.CLASS) continue;
+            for (var member : owner.getMembers()) {
+                String candidateTypeName = null;
+                if (member instanceof VariableTree field) {
+                    var fr = range(callerParsed, field, callerText.length());
+                    if (fr.isPresent() && (targets.isEmpty() || citedOverlapping(fr.orElseThrow(), targets))) {
+                        candidateTypeName = simpleTypeName(field.getType());
+                    }
+                } else if (member instanceof MethodTree ctor && ctor.getReturnType() == null) {
+                    for (var param : ctor.getParameters()) {
+                        var pr = range(callerParsed, param, callerText.length());
+                        if (pr.isPresent() && (targets.isEmpty() || citedOverlapping(pr.orElseThrow(), targets))) {
+                            candidateTypeName = simpleTypeName(param.getType());
+                            break;
+                        }
+                    }
+                }
+                if (candidateTypeName == null || !seenTypes.add(candidateTypeName)) continue;
+                var info = targetBySimple.get(candidateTypeName);
+                if (info == null) continue;
+                String portName = info.simple() + "Port";
+                if (mentions(callerText, portName) || mentions(info.file().text(), portName)) continue;
+                int lastSlash = callerFile.path().lastIndexOf('/');
+                String portPath = (lastSlash >= 0 ? callerFile.path().substring(0, lastSlash + 1) : "") + portName + ".java";
+                if (contextFiles.containsKey(portPath)) continue;
+
+                var outcome = OpenRewriteCompoundRecipes.apply(
+                        new OpenRewriteCompoundRecipes.CompoundRequest(
+                                Recipe.BREAK_PACKAGE_SCC_CYCLE,
+                                callerFile.path(), "", 0, 0,
+                                info.file().path(), portName, "", "", Set.of(), Set.of()),
+                        filesMap);
+                if (outcome.applied() && !outcome.changes().isEmpty()) {
+                    results.add(new MultiFileCandidate(outcome.changes()));
+                }
+            }
+        }
+        return List.copyOf(results);
+    }
+
+    private static List<MultiFileCandidate> collectSpringFixSelfInvocationAopCandidates(
+            RepairSource.File primarySource,
+            JavaRepairSyntax.Parsed primaryParsed,
+            Map<String, RepairSource.File> contextFiles) {
+        String text = primarySource.text();
+        var targets = citationRanges(primarySource);
+        var filesMap = new TreeMap<String, String>();
+        filesMap.put(primarySource.path(), text);
+        contextFiles.forEach((k, v) -> { if (k.endsWith(".java")) filesMap.putIfAbsent(k, v.text()); });
+
+        var results = new ArrayList<MultiFileCandidate>();
+        for (var decl : primaryParsed.tree().getTypeDecls()) {
+            if (!(decl instanceof ClassTree owner) || owner.getKind() != Tree.Kind.CLASS) continue;
+            for (var member : owner.getMembers()) {
+                if (!(member instanceof MethodTree m) || m.getReturnType() == null || m.getBody() == null) continue;
+                boolean aopAnnotated = m.getModifiers().getAnnotations().stream().anyMatch(ann -> {
+                    String n = ann.getAnnotationType().toString();
+                    return n.endsWith("Transactional") || n.endsWith("Cacheable")
+                            || n.endsWith("Async") || n.endsWith("Retryable");
+                });
+                if (!aopAnnotated) continue;
+                var mr = range(primaryParsed, m, text.length());
+                if (mr.isEmpty() || (!targets.isEmpty() && !citedOverlapping(mr.orElseThrow(), targets))) continue;
+                var outcome = OpenRewriteCompoundRecipes.apply(
+                        new OpenRewriteCompoundRecipes.CompoundRequest(
+                                Recipe.SPRING_FIX_SELF_INVOCATION_AOP,
+                                primarySource.path(), m.getName().toString(), 0, 0,
+                                "", "", "", "", Set.of(), Set.of()),
+                        filesMap);
+                if (outcome.applied() && !outcome.changes().isEmpty()) {
+                    results.add(new MultiFileCandidate(outcome.changes()));
+                    break;
+                }
+            }
+        }
+        return List.copyOf(results);
+    }
+
+    private static List<MultiFileCandidate> collectCompoundMultiFileCandidates(
+            Recipe recipe,
+            RepairSource.File primarySource,
+            JavaRepairSyntax.Parsed primaryParsed,
+            Map<String, RepairSource.File> contextFiles) {
+        String text = primarySource.text();
+        var targets = citationRanges(primarySource);
+        var filesMap = new TreeMap<String, String>();
+        filesMap.put(primarySource.path(), text);
+        var fileByClassSimple = new LinkedHashMap<String, String>();
+        for (var e : contextFiles.entrySet()) {
+            if (!e.getKey().endsWith(".java")) continue;
+            filesMap.putIfAbsent(e.getKey(), e.getValue().text());
+            if (!e.getKey().equals(primarySource.path())) {
+                String fname = e.getKey().substring(e.getKey().lastIndexOf('/') + 1);
+                int dot = fname.lastIndexOf('.');
+                if (dot > 0) fileByClassSimple.putIfAbsent(fname.substring(0, dot), e.getKey());
+            }
+        }
+        var results = new ArrayList<MultiFileCandidate>();
+        for (var decl : primaryParsed.tree().getTypeDecls()) {
+            if (!(decl instanceof ClassTree owner) || owner.getKind() != Tree.Kind.CLASS) continue;
+            String collabPath = "";
+            String collabField = "";
+            for (var member : owner.getMembers()) {
+                if (member instanceof VariableTree f) {
+                    String sType = simpleTypeName(f.getType());
+                    if (sType != null && fileByClassSimple.containsKey(sType)) {
+                        collabPath = fileByClassSimple.get(sType);
+                        collabField = f.getName().toString();
+                        break;
+                    }
+                }
+            }
+            for (var member : owner.getMembers()) {
+                if (!(member instanceof MethodTree m) || m.getReturnType() == null || m.getBody() == null) continue;
+                var mr = range(primaryParsed, m, text.length());
+                if (mr.isEmpty() || !citedOverlapping(mr.orElseThrow(), targets)) continue;
+                String mName = m.getName().toString();
+                if (recipe == Recipe.EXTRACT_CLASS_GOD_DECOMPOSE) {
+                    if (owner.getMembers().stream().filter(mm -> mm instanceof MethodTree mt && mt.getReturnType() != null).count() < 2) {
+                        continue;
+                    }
+                    var outcome = OpenRewriteCompoundRecipes.apply(
+                            new OpenRewriteCompoundRecipes.CompoundRequest(
+                                    Recipe.EXTRACT_CLASS_GOD_DECOMPOSE, primarySource.path(), "", 0, 0,
+                                    "", owner.getSimpleName() + "Delegate", "", "", Set.of(), Set.of(mName)),
+                            filesMap);
+                    if (outcome.applied() && !outcome.changes().isEmpty()) {
+                        results.add(new MultiFileCandidate(outcome.changes()));
+                        break;
+                    }
+                } else if (!collabPath.isEmpty()) {
+                    var outcome = OpenRewriteCompoundRecipes.apply(
+                            new OpenRewriteCompoundRecipes.CompoundRequest(
+                                    recipe, primarySource.path(), mName, 0, 0,
+                                    collabPath, "", mName + "Extracted", collabField, Set.of(), Set.of()),
+                            filesMap);
+                    if (outcome.applied() && !outcome.changes().isEmpty()) {
+                        results.add(new MultiFileCandidate(outcome.changes()));
+                        break;
+                    }
+                }
+            }
+        }
+        return List.copyOf(results);
+    }
+
+    private static int lineNumberAt(String text, int offset) {
+        int line = 1;
+        int limit = Math.min(offset, text.length());
+        for (int i = 0; i < limit; i++) {
+            if (text.charAt(i) == '\n') line++;
+        }
+        return line;
+    }
+
     private JavaRepairRecipes() {}
 }

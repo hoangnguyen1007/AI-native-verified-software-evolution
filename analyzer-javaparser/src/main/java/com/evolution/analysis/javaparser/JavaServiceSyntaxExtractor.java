@@ -33,6 +33,7 @@ public final class JavaServiceSyntaxExtractor {
             "WebTarget", "ClientBuilder",
             "DiscoveryClient", "LoadBalancerClient",
             "RouteLocatorBuilder", "RouteLocator", "GatewayRouterFunctions",
+            "RouterFunctions", "RouterFunction",
             "RabbitListener", "KafkaListener", "StreamListener",
             "RabbitTemplate", "AmqpTemplate", "KafkaTemplate",
             "BindingBuilder", "TopicExchange", "DirectExchange", "FanoutExchange",
@@ -1102,6 +1103,9 @@ public final class JavaServiceSyntaxExtractor {
         // 0. Spring Cloud Gateway Java Fluent DSL (RouteLocatorBuilder & GatewayRouterFunctions)
         extractGatewayJavaDsl(methodCalls, varTypes, constants, propKeys, spelVars, imports, enumConstants,
                 ownerSlot, coordinates, recovered, sink, counts, emittedCallSpans, cancelled);
+        // 0b. Spring WebFlux RouterFunctions functional & builder route definitions
+        extractWebFluxRouterFunctions(methodCalls, constants, imports, enumConstants,
+                ownerSlot, coordinates, recovered, sink, counts, cancelled);
 
         for (MethodCallExpr call : methodCalls) {
             check(cancelled);
@@ -1489,6 +1493,158 @@ public final class JavaServiceSyntaxExtractor {
         return "";
     }
 
+    private static void extractWebFluxRouterFunctions(
+            List<MethodCallExpr> methodCalls,
+            Map<String, String> constants,
+            ImportIndex imports,
+            HttpClientConstants.EnumConstantMap enumConstants,
+            String ownerSlot,
+            SourceCoordinates coordinates,
+            boolean recovered,
+            JavaGrpcSourceFrontend.Sink sink,
+            long[] counts,
+            BooleanSupplier cancelled) throws IOException {
+        boolean hasWebFluxImport = imports.explicit.values().stream()
+                .anyMatch(v -> v.startsWith("org.springframework.web.reactive.function.server.")
+                        || v.startsWith("org.springframework.web.servlet.function."))
+                || imports.wildcards.stream()
+                .anyMatch(w -> w.startsWith("org.springframework.web.reactive.function.server.")
+                        || w.startsWith("org.springframework.web.servlet.function."));
+        if (!hasWebFluxImport) {
+            return;
+        }
+        var seen = new HashSet<String>();
+        for (MethodCallExpr call : methodCalls) {
+            check(cancelled);
+            String mName = call.getNameAsString();
+            // Form A: RouterFunctions.route(GET("/p"), handler) / .andRoute(POST("/p"), handler)
+            if (("route".equals(mName) || "andRoute".equals(mName)) && call.getArguments().size() >= 2) {
+                if ("route".equals(mName) && !isWebFluxRouterFunctionsScope(call, imports)) continue;
+                var verbPath = extractRequestPredicateVerbAndPath(call.getArgument(0), constants, enumConstants);
+                if (verbPath != null) {
+                    String prefix = enclosingNestPrefix(call, constants, enumConstants);
+                    String fullPath = combinePaths(prefix, verbPath[1]);
+                    emitWebFluxRoute(call, verbPath[0], fullPath, ownerSlot, coordinates, recovered, sink, counts, seen);
+                }
+                continue;
+            }
+            // Form B: RouterFunctions.route().GET("/p", handler).POST("/p2", handler)...
+            if (GATEWAY_MVC_VERBS.contains(mName) && call.getArguments().size() >= 2
+                    && isWebFluxRouterBuilderChain(call, imports)) {
+                String path = HttpClientConstants.syntaxUri(call.getArgument(0), constants, enumConstants).trim();
+                if (!path.isEmpty()) {
+                    String prefix = enclosingNestPrefix(call, constants, enumConstants);
+                    String fullPath = combinePaths(prefix, path);
+                    emitWebFluxRoute(call, mName, fullPath, ownerSlot, coordinates, recovered, sink, counts, seen);
+                }
+            }
+        }
+    }
+
+    private static boolean isWebFluxRouterFunctionsScope(MethodCallExpr call, ImportIndex imports) {
+        return call.getScope().map(s -> {
+            String resolved = resolveImportedSpringType(s.toString(), imports);
+            return resolved.endsWith(".RouterFunctions") || "RouterFunctions".equals(s.toString());
+        }).orElse(imports.staticImportedNames.contains("route"));
+    }
+
+    private static boolean isWebFluxRouterBuilderChain(MethodCallExpr call, ImportIndex imports) {
+        return isWebFluxRouterBuilderChain(call, imports, 0);
+    }
+
+    private static boolean isWebFluxRouterBuilderChain(MethodCallExpr call, ImportIndex imports, int depth) {
+        if (depth > 8) return false;
+        Expression cur = call.getScope().orElse(null);
+        int steps = 0;
+        while (cur instanceof MethodCallExpr mc && steps++ < 16) {
+            if ("route".equals(mc.getNameAsString()) && mc.getArguments().isEmpty()
+                    && isWebFluxRouterFunctionsScope(mc, imports)) {
+                return true;
+            }
+            cur = mc.getScope().orElse(null);
+        }
+        if (cur instanceof NameExpr ne) {
+            String varName = ne.getNameAsString();
+            Node walk = call;
+            while (walk != null) {
+                if (walk instanceof LambdaExpr lambda
+                        && lambda.getParameters().stream().anyMatch(p -> p.getNameAsString().equals(varName))
+                        && lambda.getParentNode().orElse(null) instanceof MethodCallExpr host
+                        && ("nest".equals(host.getNameAsString()) || "andNest".equals(host.getNameAsString())
+                                || "path".equals(host.getNameAsString()))
+                        && host.getScope().map(s -> s != lambda).orElse(true)) {
+                    if (isWebFluxRouterBuilderChain(host, imports, depth + 1)) {
+                        return true;
+                    }
+                }
+                walk = walk.getParentNode().orElse(null);
+            }
+        }
+        return false;
+    }
+
+    private static String[] extractRequestPredicateVerbAndPath(Expression expr, Map<String, String> constants,
+            HttpClientConstants.EnumConstantMap enumConstants) {
+        if (expr instanceof MethodCallExpr mc) {
+            String n = mc.getNameAsString();
+            if (GATEWAY_MVC_VERBS.contains(n) && !mc.getArguments().isEmpty()) {
+                String p = HttpClientConstants.syntaxUri(mc.getArgument(0), constants, enumConstants).trim();
+                if (!p.isEmpty()) return new String[] { n, p };
+            }
+            for (MethodCallExpr nested : mc.findAll(MethodCallExpr.class)) {
+                String nn = nested.getNameAsString();
+                if (GATEWAY_MVC_VERBS.contains(nn) && !nested.getArguments().isEmpty()) {
+                    String p = HttpClientConstants.syntaxUri(nested.getArgument(0), constants, enumConstants).trim();
+                    if (!p.isEmpty()) return new String[] { nn, p };
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String enclosingNestPrefix(MethodCallExpr call, Map<String, String> constants,
+            HttpClientConstants.EnumConstantMap enumConstants) {
+        var prefixes = new ArrayList<String>();
+        Node child = call;
+        Node cur = call.getParentNode().orElse(null);
+        while (cur != null) {
+            final Node childRef = child;
+            if (cur instanceof MethodCallExpr mc
+                    && ("nest".equals(mc.getNameAsString()) || "andNest".equals(mc.getNameAsString()))
+                    && mc.getArguments().size() >= 2
+                    && mc.getScope().map(s -> s != childRef).orElse(true)) {
+                Expression pred = mc.getArgument(0);
+                String p = HttpClientConstants.syntaxUri(pred, constants, enumConstants).trim();
+                if (p.isEmpty() && pred instanceof MethodCallExpr pm && !pm.getArguments().isEmpty()) {
+                    p = HttpClientConstants.syntaxUri(pm.getArgument(0), constants, enumConstants).trim();
+                }
+                if (!p.isEmpty()) prefixes.add(p);
+            }
+            child = cur;
+            cur = cur.getParentNode().orElse(null);
+        }
+        String combined = "";
+        for (int i = prefixes.size() - 1; i >= 0; i--) {
+            combined = combinePaths(combined, prefixes.get(i));
+        }
+        return combined;
+    }
+
+    private static void emitWebFluxRoute(Node anchor, String verb, String path, String ownerSlot,
+            SourceCoordinates coordinates, boolean recovered, JavaGrpcSourceFrontend.Sink sink,
+            long[] counts, Set<String> seen) throws IOException {
+        if (path == null || path.isEmpty()) return;
+        String normPath = path.startsWith("/") ? path : "/" + path;
+        if (!seen.add(verb + " " + normPath)) return;
+        var attrs = new TreeMap<String, String>();
+        attrs.put("method", verb);
+        attrs.put("path", normPath);
+        attrs.put("spec", "spring-webflux");
+        attrs.put("trigger", "JAVA_SOURCE_SYNTAX");
+        emit(anchor, "ROUTE_CANDIDATE", "webflux_router_function", "\"" + normPath + "\"",
+                ownerSlot, attrs, coordinates, recovered, sink, counts);
+    }
+
     private static void emitRabbitProducer(MethodCallExpr call, Map<String, String> constants,
             HttpClientConstants.EnumConstantMap enumConstants, String ownerSlot,
             SourceCoordinates coordinates, boolean recovered, JavaGrpcSourceFrontend.Sink sink, long[] counts) throws IOException {
@@ -1599,6 +1755,7 @@ public final class JavaServiceSyntaxExtractor {
                         "FanoutExchange", "HeadersExchange", "CustomExchange",
                         "Binding", "BindingBuilder", "QueueBuilder", "ExchangeBuilder", "Declarables",
                         "RouteLocatorBuilder", "RouteLocator", "GatewayRouterFunctions",
+            "RouterFunctions", "RouterFunction",
                         "HandlerFunctions", "BeforeFilterFunctions", "FilterFunctions", "LoadBalancerFilterFunctions")
                         .contains(base)) {
                     return wc + base;

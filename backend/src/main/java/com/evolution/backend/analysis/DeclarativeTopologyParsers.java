@@ -26,7 +26,7 @@ final class DeclarativeTopologyParsers {
             "(?i)^(?:.*(?:_HOST|_ADDR|_ADDRESS|_URL|_URI|_ENDPOINT|_SERVICE)"
                     + "|SPRING_DATASOURCE_URL|SPRING_RABBITMQ_HOST|SPRING_DATA_MONGODB_URI"
                     + "|SPRING_REDIS_HOST|SPRING_KAFKA_BOOTSTRAP_SERVERS|EUREKA_CLIENT_SERVICEURL_DEFAULTZONE)$");
-    private static final Pattern K8S_DOC_BOUNDARY = Pattern.compile("(?m)^---\\s*$");
+    private static final Pattern K8S_DOC_BOUNDARY = Pattern.compile("(?m)^---(?:\\s*(?:#.*)?)?$");
     private static final Pattern DNS_1123_NAME = Pattern.compile("^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$");
     private static final Pattern PLACEHOLDER_DEFAULT = Pattern.compile("\\$\\{[^:}]+:([^}]+)}");
     private static final Pattern SSH_GIT_URI = Pattern.compile("^[^@\\s]+@([A-Za-z0-9._-]+):.*$");
@@ -229,13 +229,17 @@ final class DeclarativeTopologyParsers {
                 }
             }
             if (key != null && val != null && !val.isEmpty() && COMPOSE_SERVICE_ENV_KEY.matcher(key).matches()) {
-                Optional<String> targetOpt = extractHostTarget(val);
-                if (targetOpt.isPresent()) {
-                    String target = targetOpt.orElseThrow();
+                Optional<HostPort> hpOpt = extractHostAndPort(val, false);
+                if (hpOpt.isPresent()) {
+                    HostPort hp = hpOpt.orElseThrow();
                     var span = coords.range(start, contentEnd, SourceCoordinates.Encoding.UTF16);
-                    out.add(new TreeSitterSourceFrontend.Fact("INFRA_ENV_REF", "compose_env", target,
-                            truncate(trimmed, 1024), span, serviceSlot, false,
-                            Map.of("target", target, "envKey", key, "spec", "docker-compose")));
+                    var envAttrs = new TreeMap<String, String>();
+                    envAttrs.put("target", hp.target());
+                    envAttrs.put("envKey", key);
+                    envAttrs.put("spec", "docker-compose");
+                    if (!hp.port().isEmpty()) envAttrs.put("port", hp.port());
+                    out.add(new TreeSitterSourceFrontend.Fact("INFRA_ENV_REF", "compose_env", hp.target(),
+                            truncate(trimmed, 1024), span, serviceSlot, false, envAttrs));
                 }
             }
         }
@@ -271,22 +275,31 @@ final class DeclarativeTopologyParsers {
         parseKubernetesManifest("", text, coords, out, stats, cancelled);
     }
 
+    static boolean isKustomizeOptionalOverlayPath(String path) {
+        if (path == null || path.isEmpty()) return false;
+        String norm = path.replace('\\', '/').toLowerCase(Locale.ROOT);
+        while (norm.startsWith("./")) norm = norm.substring(2);
+        while (norm.startsWith("/")) norm = norm.substring(1);
+        return norm.startsWith("kustomize/components/") || norm.contains("/kustomize/components/");
+    }
+
     static void parseKubernetesManifest(String path, String text, SourceCoordinates coords,
             List<TreeSitterSourceFrontend.Fact> out, long[] stats, BooleanSupplier cancelled) throws IOException {
         if (isHelmTemplatePath(path)) return;
+        boolean optionalOverlay = isKustomizeOptionalOverlayPath(path);
         Matcher docMatcher = K8S_DOC_BOUNDARY.matcher(text);
         int pos = 0;
         while (pos <= text.length()) {
             if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new IOException("SYNTAX_CANCELLED");
             int nextBoundary = docMatcher.find(pos) ? docMatcher.start() : text.length();
             String doc = text.substring(pos, nextBoundary);
-            parseSingleK8sDoc(doc, pos, coords, out, stats);
+            parseSingleK8sDoc(doc, pos, optionalOverlay, coords, out, stats);
             pos = docMatcher.hitEnd() ? text.length() + 1 : docMatcher.end();
         }
     }
 
-    private static void parseSingleK8sDoc(String doc, int baseOffset, SourceCoordinates coords,
-            List<TreeSitterSourceFrontend.Fact> out, long[] stats) {
+    private static void parseSingleK8sDoc(String doc, int baseOffset, boolean optionalOverlay,
+            SourceCoordinates coords, List<TreeSitterSourceFrontend.Fact> out, long[] stats) {
         String kind = "";
         String metaName = "";
         boolean sawMetadataName = false;
@@ -294,17 +307,27 @@ final class DeclarativeTopologyParsers {
         boolean isDeletePatch = false;
         String serviceType = "";
         String selectorTarget = "";
+        String templateAppLabel = "";
         int metaIndent = -1;
         int metaChildIndent = -1;
         boolean inMetadata = false;
         boolean inSpec = false;
         boolean inSelector = false;
         int selectorIndent = -1;
+        boolean inTemplate = false;
+        int templateIndent = -1;
+        boolean inTemplateMetadata = false;
+        int templateMetaIndent = -1;
+        boolean inTemplateLabels = false;
+        int templateLabelsIndent = -1;
         String currentEnvName = null;
-        String ownerSlot = "";
-        SourceCoordinates.Range declSpan = null;
+        int metaNameStart = -1;
+        int metaNameEnd = -1;
         String declWritten = "";
-        var docFacts = new ArrayList<TreeSitterSourceFrontend.Fact>();
+        record PendingImage(String image, String written, int start, int end) {}
+        record PendingEnvRef(String target, String port, String envKey, String written, int start, int end) {}
+        var pendingImages = new ArrayList<PendingImage>();
+        var pendingEnvRefs = new ArrayList<PendingEnvRef>();
         List<int[]> pendingPortSpans = new ArrayList<>();
         List<String> pendingPortVals = new ArrayList<>();
 
@@ -322,7 +345,7 @@ final class DeclarativeTopologyParsers {
                 int start = baseOffset + offset + indent;
                 int absEnd = baseOffset + contentEnd;
                 String body = cleaned.startsWith("- ") ? cleaned.substring(2).trim() : cleaned;
-                int colon = body.indexOf(':');
+                int colon = findYamlColon(body);
                 if (colon > 0) {
                     String k = unquote(body.substring(0, colon).trim());
                     String v = unquote(body.substring(colon + 1).trim());
@@ -333,6 +356,18 @@ final class DeclarativeTopologyParsers {
                     if (inSelector && indent <= selectorIndent) {
                         inSelector = false;
                         selectorIndent = -1;
+                    }
+                    if (inTemplateLabels && indent <= templateLabelsIndent) {
+                        inTemplateLabels = false;
+                        templateLabelsIndent = -1;
+                    }
+                    if (inTemplateMetadata && indent <= templateMetaIndent) {
+                        inTemplateMetadata = false;
+                        templateMetaIndent = -1;
+                    }
+                    if (inTemplate && indent <= templateIndent) {
+                        inTemplate = false;
+                        templateIndent = -1;
                     }
                     if (indent == 0 && k.equals("kind")) {
                         kind = v;
@@ -360,14 +395,27 @@ final class DeclarativeTopologyParsers {
                                 return;
                             }
                             metaName = v;
-                            if (Set.of("Deployment", "StatefulSet", "DaemonSet", "Service").contains(kind)) {
-                                declSpan = coords.range(start, Math.max(start + 1, absEnd), SourceCoordinates.Encoding.UTF16);
-                                ownerSlot = declSpan.start() + ":" + declSpan.end();
-                                declWritten = truncate(cleaned, 1024);
-                            }
+                            metaNameStart = start;
+                            metaNameEnd = Math.max(start + 1, absEnd);
+                            declWritten = truncate(cleaned, 1024);
                         }
-                    } else if (!kind.isEmpty() && Set.of("Deployment", "StatefulSet", "DaemonSet", "Service").contains(kind)) {
-                        if (kind.equals("Service") && inSpec && k.equals("selector") && v.isEmpty()) {
+                    } else if (inSpec) {
+                        if (k.equals("template") && v.isEmpty()) {
+                            inTemplate = true;
+                            templateIndent = indent;
+                        } else if (inTemplate && indent > templateIndent && k.equals("metadata") && v.isEmpty()) {
+                            inTemplateMetadata = true;
+                            templateMetaIndent = indent;
+                        } else if (inTemplateMetadata && indent > templateMetaIndent && k.equals("labels") && v.isEmpty()) {
+                            inTemplateLabels = true;
+                            templateLabelsIndent = indent;
+                        } else if (inTemplateLabels && indent > templateLabelsIndent) {
+                            if ((k.equals("app") || k.equals("app.kubernetes.io/name") || k.equals("k8s-app")
+                                    || (k.equals("name") && templateAppLabel.isEmpty()))
+                                    && isValidDns1123Name(v)) {
+                                templateAppLabel = v;
+                            }
+                        } else if (k.equals("selector") && v.isEmpty()) {
                             inSelector = true;
                             selectorIndent = indent;
                         } else if (inSelector && indent > selectorIndent) {
@@ -376,13 +424,10 @@ final class DeclarativeTopologyParsers {
                                     && isValidDns1123Name(v)) {
                                 selectorTarget = v;
                             }
-                        } else if (k.equals("type") && kind.equals("Service") && !v.isEmpty()) {
+                        } else if (k.equals("type") && !v.isEmpty() && indent <= 4) {
                             serviceType = v;
                         } else if (k.equals("image") && !v.isEmpty() && !v.contains("{{")) {
-                            var span = coords.range(start, Math.max(start + 1, absEnd), SourceCoordinates.Encoding.UTF16);
-                            docFacts.add(new TreeSitterSourceFrontend.Fact("INFRA_BASE_IMAGE", "k8s_image", v,
-                                    truncate(cleaned, 1024), span, ownerSlot, false,
-                                    Map.of("image", v, "spec", "kubernetes")));
+                            pendingImages.add(new PendingImage(v, truncate(cleaned, 1024), start, Math.max(start + 1, absEnd)));
                         } else if ((k.equals("containerPort") || k.equals("port")) && v.matches("\\d+")) {
                             pendingPortSpans.add(new int[]{start, Math.max(start + 1, absEnd)});
                             pendingPortVals.add(v);
@@ -394,13 +439,11 @@ final class DeclarativeTopologyParsers {
                             String envKey = currentEnvName;
                             currentEnvName = null;
                             if (COMPOSE_SERVICE_ENV_KEY.matcher(envKey).matches() && !v.isEmpty() && !v.contains("{{")) {
-                                Optional<String> targetOpt = extractHostTarget(v);
-                                if (targetOpt.isPresent()) {
-                                    String target = targetOpt.orElseThrow();
-                                    var span = coords.range(start, Math.max(start + 1, absEnd), SourceCoordinates.Encoding.UTF16);
-                                    docFacts.add(new TreeSitterSourceFrontend.Fact("INFRA_ENV_REF", "k8s_env", target,
-                                            truncate(envKey + "=" + v, 1024), span, ownerSlot, false,
-                                            Map.of("target", target, "envKey", envKey, "spec", "kubernetes")));
+                                Optional<HostPort> hpOpt = extractHostAndPort(v, false);
+                                if (hpOpt.isPresent()) {
+                                    HostPort hp = hpOpt.orElseThrow();
+                                    pendingEnvRefs.add(new PendingEnvRef(hp.target(), hp.port(), envKey,
+                                            truncate(envKey + "=" + v, 1024), start, Math.max(start + 1, absEnd)));
                                 }
                             }
                         }
@@ -409,28 +452,61 @@ final class DeclarativeTopologyParsers {
             }
             offset = nl < 0 ? len : nl + 1;
         }
-        if (isDeletePatch || invalidMetaName || metaName.isEmpty() || ownerSlot.isEmpty() || declSpan == null) {
+        if (isDeletePatch || invalidMetaName || metaName.isEmpty() || metaNameStart < 0
+                || !Set.of("Deployment", "StatefulSet", "DaemonSet", "Service").contains(kind)) {
             return;
         }
+        SourceCoordinates.Range declSpan = coords.range(metaNameStart, metaNameEnd, SourceCoordinates.Encoding.UTF16);
+        String ownerSlot = declSpan.start() + ":" + declSpan.end();
         var declAttrs = new TreeMap<String, String>();
         declAttrs.put("role", "service");
         declAttrs.put("kind", kind);
         declAttrs.put("spec", "kubernetes");
-        if (!serviceType.isEmpty()) declAttrs.put("serviceType", serviceType);
-        if (!selectorTarget.isEmpty()) declAttrs.put("selectorTarget", selectorTarget);
+        if (optionalOverlay) declAttrs.put("kustomizeScope", "OPTIONAL_OVERLAY");
+        if ("Service".equals(kind)) {
+            if (!serviceType.isEmpty()) declAttrs.put("serviceType", serviceType);
+            if (!selectorTarget.isEmpty()) declAttrs.put("selectorTarget", selectorTarget);
+        } else {
+            if (!templateAppLabel.isEmpty()) declAttrs.put("templateAppLabel", templateAppLabel);
+            else if (!selectorTarget.isEmpty()) declAttrs.put("templateAppLabel", selectorTarget);
+        }
         out.add(new TreeSitterSourceFrontend.Fact("DECLARATION",
                 "k8s_" + kind.toLowerCase(Locale.ROOT),
                 metaName, declWritten, declSpan, "", false, declAttrs));
-        out.addAll(docFacts);
+        for (PendingImage img : pendingImages) {
+            var span = coords.range(img.start(), img.end(), SourceCoordinates.Encoding.UTF16);
+            var imgAttrs = new TreeMap<String, String>();
+            imgAttrs.put("image", img.image());
+            imgAttrs.put("spec", "kubernetes");
+            if (optionalOverlay) imgAttrs.put("kustomizeScope", "OPTIONAL_OVERLAY");
+            out.add(new TreeSitterSourceFrontend.Fact("INFRA_BASE_IMAGE", "k8s_image", img.image(),
+                    img.written(), span, ownerSlot, false, imgAttrs));
+        }
+        for (PendingEnvRef envRef : pendingEnvRefs) {
+            var span = coords.range(envRef.start(), envRef.end(), SourceCoordinates.Encoding.UTF16);
+            var envAttrs = new TreeMap<String, String>();
+            envAttrs.put("target", envRef.target());
+            envAttrs.put("envKey", envRef.envKey());
+            envAttrs.put("spec", "kubernetes");
+            if (!envRef.port().isEmpty()) envAttrs.put("port", envRef.port());
+            if (optionalOverlay) envAttrs.put("kustomizeScope", "OPTIONAL_OVERLAY");
+            out.add(new TreeSitterSourceFrontend.Fact("INFRA_ENV_REF", "k8s_env", envRef.target(),
+                    envRef.written(), span, ownerSlot, false, envAttrs));
+        }
         if (!pendingPortVals.isEmpty()) {
-            boolean external = serviceType.equalsIgnoreCase("LoadBalancer") || serviceType.equalsIgnoreCase("NodePort");
+            boolean external = "Service".equals(kind)
+                    && (serviceType.equalsIgnoreCase("LoadBalancer") || serviceType.equalsIgnoreCase("NodePort"));
             for (int i = 0; i < pendingPortVals.size(); i++) {
                 int[] ps = pendingPortSpans.get(i);
                 String pv = pendingPortVals.get(i);
                 var span = coords.range(ps[0], ps[1], SourceCoordinates.Encoding.UTF16);
+                var portAttrs = new TreeMap<String, String>();
+                portAttrs.put("port", pv);
+                portAttrs.put("externalPort", Boolean.toString(external));
+                portAttrs.put("spec", "kubernetes");
+                if (optionalOverlay) portAttrs.put("kustomizeScope", "OPTIONAL_OVERLAY");
                 out.add(new TreeSitterSourceFrontend.Fact("INFRA_PORT", "k8s_port", pv,
-                        pv, span, ownerSlot, false,
-                        Map.of("port", pv, "externalPort", Boolean.toString(external), "spec", "kubernetes")));
+                        pv, span, ownerSlot, false, portAttrs));
             }
         }
     }

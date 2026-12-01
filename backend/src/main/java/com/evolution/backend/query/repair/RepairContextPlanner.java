@@ -1590,7 +1590,7 @@ public final class RepairContextPlanner {
         }
     }
 
-    static Map<String, String> indexDocumentPaths(KnowledgeGraph graph) {
+    public static Map<String, String> indexDocumentPaths(KnowledgeGraph graph) {
         var map = new HashMap<String, String>();
         for (var node : graph.nodes(graph.snapshot().value())) {
             if (!"SOURCE_DOCUMENT".equals(node.kind())) continue;
@@ -1759,16 +1759,111 @@ public final class RepairContextPlanner {
             CompressedContext compressedCallees) {
         Objects.requireNonNull(graph, "graph");
         var fileIndex = CapturedFileIndex.forGraph(graph);
+        var docPaths = indexDocumentPaths(graph);
         var gaps = new ArrayList<CapabilityGapRecord>();
 
-        // Build SKG-backed helper resolver for cross-file test helpers (strictly passive --build=off)
+        // Build SKG-backed helper resolver via java.calls & java.extends edges first (strictly passive --build=off)
+        var nodePathById = new HashMap<String, String>();
+        var nodeNameById = new HashMap<String, String>();
+        for (var node : graph.nodes(context)) {
+            for (var ref : node.evidence()) {
+                var ev = graph.evidence(ref).orElse(null);
+                if (ev == null || ev.canonicalJson().length() > 131_072) continue;
+                if ("java.declaration".equals(ev.family())) {
+                    try {
+                        var obj = GraphJson.object(GraphJson.read(ev.canonicalJson(), new GraphJson.Limits(131_072, 32, 8_192)));
+                        if (obj.get("entity") instanceof Map<?, ?> ent) {
+                            if (ent.get("name") instanceof String nm && !nm.isBlank()) {
+                                nodeNameById.putIfAbsent(node.identity(), nm);
+                            }
+                            if (ent.get("declaration") instanceof Map<?, ?> decl) {
+                                Object rawDoc = decl.get("document");
+                                String docVal = rawDoc instanceof String s ? s
+                                        : (rawDoc instanceof Map<?, ?> doc && doc.get("value") instanceof String v ? v : null);
+                                if (docVal != null) {
+                                    String dp = docPaths.get(docVal);
+                                    if (dp != null && !dp.isBlank()) {
+                                        nodePathById.putIfAbsent(node.identity(), CapturedFileIndex.normalizePath(dp));
+                                    }
+                                }
+                            }
+                        }
+                    } catch (RuntimeException ignored) {}
+                }
+            }
+        }
+        // Fallback: map java.calls / java.extends via graph edges
+        var skgCallTargets = new HashMap<String, Set<String>>();
+        var skgSuperPaths = new HashMap<String, Set<String>>();
+        for (var edge : graph.edges(context)) {
+            String kind = edge.kind();
+            String srcPath = nodePathById.get(edge.source());
+            if ("java.calls".equals(kind) && srcPath != null) {
+                for (String tgt : edge.target().identities()) {
+                    String tgtPath = nodePathById.get(tgt);
+                    String tgtName = nodeNameById.get(tgt);
+                    if (tgtPath != null && tgtName != null && !tgtName.isBlank()) {
+                        skgCallTargets.computeIfAbsent(srcPath + "|" + tgtName, k -> new LinkedHashSet<>()).add(tgtPath);
+                    }
+                }
+            } else if ("java.extends".equals(kind) && srcPath != null) {
+                for (String sup : edge.target().identities()) {
+                    String supPath = nodePathById.get(sup);
+                    if (supPath != null && !supPath.equals(srcPath)) {
+                        skgSuperPaths.computeIfAbsent(srcPath, k -> new LinkedHashSet<>()).add(supPath);
+                    }
+                }
+            }
+        }
+
         JavaMethodSlicer.TestHelperResolver skgHelperResolver = (callerPath, receiverHint, methodName, arity) -> {
             if (methodName == null || methodName.isBlank()) return Optional.empty();
+            String normCaller = CapturedFileIndex.normalizePath(callerPath);
+            if ("<setup>".equals(methodName)) {
+                for (String supPath : skgSuperPaths.getOrDefault(normCaller, Set.of())) {
+                    var entryOpt = fileIndex.findExact(supPath);
+                    if (entryOpt.isPresent()) {
+                        var txtOpt = fileIndex.readText(graph, entryOpt.orElseThrow());
+                        if (txtOpt.isPresent()) {
+                            return Optional.of(new JavaMethodSlicer.ResolvedHelperSource(supPath, txtOpt.orElseThrow(), "", 1));
+                        }
+                    }
+                }
+                String superSimple = receiverHint == null ? "" : receiverHint.strip();
+                if (superSimple.contains(".")) superSimple = superSimple.substring(superSimple.lastIndexOf('.') + 1);
+                if (!superSimple.isEmpty()) {
+                    for (var entry : fileIndex.entries()) {
+                        String p = CapturedFileIndex.normalizePath(entry.path());
+                        if (!p.endsWith(".java") || p.equals(normCaller)) continue;
+                        String fname = p.substring(p.lastIndexOf('/') + 1);
+                        if (fname.equals(superSimple + ".java")) {
+                            var txtOpt = fileIndex.readText(graph, entry);
+                            if (txtOpt.isPresent()) {
+                                return Optional.of(new JavaMethodSlicer.ResolvedHelperSource(p, txtOpt.orElseThrow(), "", 1));
+                            }
+                        }
+                    }
+                }
+                return Optional.empty();
+            }
+            for (String targetPath : skgCallTargets.getOrDefault(normCaller + "|" + methodName, Set.of())) {
+                if (targetPath.equals(normCaller)) continue;
+                var entryOpt = fileIndex.findExact(targetPath);
+                if (entryOpt.isPresent()) {
+                    var txtOpt = fileIndex.readText(graph, entryOpt.orElseThrow());
+                    if (txtOpt.isPresent()) {
+                        int line = findMethodDeclarationLine(txtOpt.orElseThrow(), methodName);
+                        if (line > 0) {
+                            return Optional.of(new JavaMethodSlicer.ResolvedHelperSource(targetPath, txtOpt.orElseThrow(), methodName, line));
+                        }
+                    }
+                }
+            }
             String recvSimple = receiverHint == null ? "" : receiverHint.strip();
             if (recvSimple.contains(".")) recvSimple = recvSimple.substring(recvSimple.lastIndexOf('.') + 1);
             for (var entry : fileIndex.entries()) {
                 String p = CapturedFileIndex.normalizePath(entry.path());
-                if (!p.endsWith(".java") || p.equals(CapturedFileIndex.normalizePath(callerPath))) continue;
+                if (!p.endsWith(".java") || p.equals(normCaller)) continue;
                 if (!recvSimple.isEmpty()) {
                     String fname = p.substring(p.lastIndexOf('/') + 1);
                     if (!fname.equalsIgnoreCase(recvSimple + ".java")

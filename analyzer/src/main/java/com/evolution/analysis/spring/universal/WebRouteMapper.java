@@ -12,6 +12,15 @@ import java.util.*;
 public final class WebRouteMapper {
     private static final String PREFIX="org.springframework.web.bind.annotation.";
     private static final String MEDIA_TYPE_PREFIX="org.springframework.http.MediaType.";
+    private static final Set<String> CONTROLLER_ANNOTATIONS=Set.of(
+            PREFIX+"RestController",
+            "org.springframework.stereotype.Controller",
+            "org.springframework.data.rest.webmvc.RepositoryRestController",
+            "org.springframework.data.rest.webmvc.BasePathAwareController");
+    private static final Set<String> FEIGN_ANNOTATIONS=Set.of(
+            "org.springframework.cloud.openfeign.FeignClient",
+            "org.springframework.cloud.netflix.feign.FeignClient");
+    private static final String REPO_REST_RESOURCE="org.springframework.data.rest.core.annotation.RepositoryRestResource";
     private static final Map<String,String> SHORTCUTS=Map.of("GetMapping","GET","PostMapping","POST","PutMapping","PUT","DeleteMapping","DELETE","PatchMapping","PATCH");
     private static final Set<String> METHODS=Set.of("GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS","TRACE");
     private static final Map<String,String> MEDIA_TYPE_VALUES=Map.ofEntries(
@@ -61,6 +70,25 @@ public final class WebRouteMapper {
         if(maxRoutes<1)throw new IllegalArgumentException("Positive route limit required");
         var input=IngestionEvidence.digest(List.of("spring.web-routes:m4u.2-v1",source.identity(),new TreeMap<>(properties),maxRoutes));
         var routes=new ArrayList<Route>();var rows=new ArrayList<Row>();var issues=new ArrayList<UniversalSpringEvidence.Issue>();
+        var typeDeclById=new HashMap<EntityIdentity,com.evolution.analysis.frontend.TypeDeclarationRecord>();
+        for(var t:source.frontend().typeDeclarations())typeDeclById.put(t.type(),t);
+        var concreteControllers=new LinkedHashSet<EntityIdentity>();
+        for(var declaration:source.declarations().values())if(declaration.entity().origin()==EntityOrigin.PROJECT&&declaration.entity().kind()==EntityKind.TYPE){
+            EntityIdentity typeId=declaration.entity().identity();
+            if(isConcreteController(source,typeId,typeDeclById))concreteControllers.add(typeId);
+        }
+        var controllerMethodSignatures=new HashMap<EntityIdentity,Set<String>>();
+        for(var declaration:source.declarations().values())if(declaration.entity().origin()==EntityOrigin.PROJECT&&declaration.entity().kind()==EntityKind.METHOD){
+            var owner=source.owner(declaration.entity().identity());
+            if(owner.isPresent()&&concreteControllers.contains(owner.orElseThrow())){
+                var methodId=declaration.entity().identity();
+                boolean hasMapping=source.annotations(methodId).stream().anyMatch(WebRouteMapper::mapping);
+                if(hasMapping){
+                    controllerMethodSignatures.computeIfAbsent(owner.orElseThrow(),k->new HashSet<>())
+                            .add(methodSignatureKey(declaration.entity().canonicalName()));
+                }
+            }
+        }
         for(var declaration:source.declarations().values())if(declaration.entity().origin()==EntityOrigin.PROJECT&&declaration.entity().kind()==EntityKind.METHOD) {
             var method=declaration.entity().identity();var uses=source.annotations(method);var mappings=uses.stream().filter(WebRouteMapper::mapping).toList();
             boolean unknown=uses.stream().anyMatch(a->a.name().isEmpty()&&a.use().spelling().matches("(?s).*\\w*Mapping.*"));
@@ -69,34 +97,60 @@ public final class WebRouteMapper {
             if(owner.isEmpty()||unknown||mappings.size()!=1) {status=Status.UNKNOWN;issue(issues,UniversalSpringEvidence.Reason.ROUTE_UNSUPPORTED,method,evidence);}
             else {
                 EntityIdentity controller=owner.orElseThrow();
-                boolean controllerKnown=source.annotations(controller).stream().anyMatch(a->a.name().filter(n->n.equals(PREFIX+"RestController")||n.equals("org.springframework.stereotype.Controller")).isPresent());
+                boolean controllerKnown=concreteControllers.contains(controller);
                 if(!controllerKnown){
-                    boolean inherited=source.frontend().typeDeclarations().stream().anyMatch(t->!t.type().equals(controller)&&source.ancestry(t.type(),maxRoutes).contains(controller)
-                            &&source.annotations(t.type()).stream().anyMatch(a->a.name().filter(n->n.equals(PREFIX+"RestController")||n.equals("org.springframework.stereotype.Controller")).isPresent()));
-                    status=inherited?Status.UNKNOWN:Status.NOT_CONTROLLER;
-                    if(inherited)issue(issues,UniversalSpringEvidence.Reason.ROUTE_UNSUPPORTED,method,evidence);
-                }
-                else try {
-                    var bases=source.annotations(controller).stream().filter(WebRouteMapper::mapping).toList();
-                    if(bases.size()>1)throw new IllegalArgumentException();
-                    Mapping base=bases.isEmpty()?new Mapping(List.of(""),List.of(),List.of(),List.of(),List.of(),List.of(),source.evidence(controller)):decode(bases.getFirst(),properties);
-                    Mapping local=decode(mappings.getFirst(),properties);
-                    long count=(long)base.paths().size()*local.paths().size();
-                    if(count>maxRoutes-routes.size()) {status=Status.LIMITED;issue(issues,UniversalSpringEvidence.Reason.RESOURCE_LIMIT,method,evidence);}
-                    else {
-                        var methods=union(base.methods(),local.methods());var params=union(base.params(),local.params());var headers=union(base.headers(),local.headers());
-                        var consumes=local.consumes().isEmpty()?base.consumes():local.consumes();var produces=local.produces().isEmpty()?base.produces():local.produces();
-                        for(String parent:base.paths())for(String child:local.paths()) {
-                            String path=combine(parent,child);
-                            var proof=new ConditionEvidence.Derived(List.of(input,base.evidence().identity(),local.evidence().identity()),UniversalSpringEvidence.PROVIDER,"http-route:"+method.value()+":"+path);
-                            var route=new Route(controller,method,path,methods,params,headers,consumes,produces,methods.contains("GET"),proof);
-                            routes.add(route);ids.add(route.identity());
-                        }
+                    List<EntityIdentity> inheritingControllers=concreteControllers.stream()
+                            .filter(sub->!sub.equals(controller)&&source.ancestry(sub,Math.max(16,maxRoutes)).contains(controller))
+                            .filter(sub->!controllerMethodSignatures.getOrDefault(sub,Set.of()).contains(methodSignatureKey(declaration.entity().canonicalName())))
+                            .toList();
+                    if(inheritingControllers.isEmpty()){
+                        boolean anySub=source.frontend().typeDeclarations().stream().anyMatch(t->!t.type().equals(controller)
+                                &&source.ancestry(t.type(),maxRoutes).contains(controller)&&hasControllerAnnotation(source,t.type()));
+                        status=anySub?Status.UNKNOWN:Status.NOT_CONTROLLER;
+                        if(anySub)issue(issues,UniversalSpringEvidence.Reason.ROUTE_UNSUPPORTED,method,evidence);
+                    } else {
                         status=Status.MAPPED;
+                        for(EntityIdentity targetCtrl:inheritingControllers){
+                            status=mapMethodOntoController(source,targetCtrl,controller,method,mappings.getFirst(),evidence,properties,maxRoutes,routes,ids,issues,input);
+                            if(status!=Status.MAPPED)break;
+                        }
                     }
-                }catch(IllegalArgumentException invalid){status=Status.UNKNOWN;issue(issues,UniversalSpringEvidence.Reason.ROUTE_UNSUPPORTED,method,evidence);}
+                }
+                else {
+                    status=mapMethodOntoController(source,controller,controller,method,mappings.getFirst(),evidence,properties,maxRoutes,routes,ids,issues,input);
+                }
             }
             rows.add(new Row(method,status,ids,List.of(evidence)));
+        }
+        // Spring Data REST (@RepositoryRestResource) endpoints
+        for(var declaration:source.declarations().values())if(declaration.entity().origin()==EntityOrigin.PROJECT&&declaration.entity().kind()==EntityKind.TYPE){
+            EntityIdentity repoType=declaration.entity().identity();
+            var restAnns=source.annotations(repoType).stream()
+                    .filter(a->a.name().filter(REPO_REST_RESOURCE::equals).isPresent())
+                    .toList();
+            if(restAnns.isEmpty())continue;
+            var ann=restAnns.getFirst();
+            try{
+                var attrs=LiteralConditionAnnotation.parse(ann.use().spelling());
+                if(attrs.get("exported") instanceof LiteralConditionAnnotation.Bool b&&!b.value())continue;
+                String basePath=properties.getOrDefault("spring.data.rest.base-path","");
+                String seg=firstNonEmpty(
+                        LiteralConditionAnnotation.strings(attrs,"path",List.of()),
+                        LiteralConditionAnnotation.strings(attrs,"collectionResourceRel",List.of()));
+                if(seg.isEmpty())seg=defaultRestResourcePath(declaration.entity().canonicalName());
+                String collectionPath=combine(basePath,seg);
+                String itemPath=combine(collectionPath,"{id}");
+                if(2>maxRoutes-routes.size()){
+                    issue(issues,UniversalSpringEvidence.Reason.RESOURCE_LIMIT,repoType,ann.evidence());
+                    continue;
+                }
+                var colProof=new ConditionEvidence.Derived(List.of(input,ann.evidence().identity()),UniversalSpringEvidence.PROVIDER,"http-route:"+repoType.value()+":"+collectionPath);
+                var itemProof=new ConditionEvidence.Derived(List.of(input,ann.evidence().identity()),UniversalSpringEvidence.PROVIDER,"http-route:"+repoType.value()+":"+itemPath);
+                routes.add(new Route(repoType,repoType,collectionPath,List.of("GET","POST"),List.of(),List.of(),List.of(),List.of(),true,colProof));
+                routes.add(new Route(repoType,repoType,itemPath,List.of("GET","PUT","PATCH","DELETE"),List.of(),List.of(),List.of(),List.of(),true,itemProof));
+            }catch(IllegalArgumentException invalid){
+                issue(issues,UniversalSpringEvidence.Reason.ROUTE_UNSUPPORTED,repoType,ann.evidence());
+            }
         }
         var routeKeys=new HashMap<ContentDigest,Route>();
         for(var route:routes) {
@@ -164,5 +218,80 @@ public final class WebRouteMapper {
     private static List<String> sorted(Collection<String> values){return values.stream().distinct().sorted().toList();}
     private static List<String> union(List<String>a,List<String>b){var values=new TreeSet<>(a);values.addAll(b);return List.copyOf(values);}
     private static void issue(List<UniversalSpringEvidence.Issue> issues,UniversalSpringEvidence.Reason reason,EntityIdentity method,ConditionEvidence evidence){issues.add(new UniversalSpringEvidence.Issue(reason,method.value(),List.of(evidence)));}
+    private static boolean hasControllerAnnotation(SpringSourceEvidence source,EntityIdentity typeId){
+        return source.annotations(typeId).stream().anyMatch(a->a.name().filter(CONTROLLER_ANNOTATIONS::contains).isPresent());
+    }
+    private static boolean hasFeignAnnotation(SpringSourceEvidence source,EntityIdentity typeId){
+        return source.annotations(typeId).stream().anyMatch(a->a.name().filter(FEIGN_ANNOTATIONS::contains).isPresent());
+    }
+    private static boolean isConcreteController(SpringSourceEvidence source,EntityIdentity typeId,Map<EntityIdentity,com.evolution.analysis.frontend.TypeDeclarationRecord> typeDeclById){
+        if(!hasControllerAnnotation(source,typeId)||hasFeignAnnotation(source,typeId))return false;
+        var td=typeDeclById.get(typeId);
+        return td==null||(td.kind()!=com.evolution.analysis.frontend.TypeDeclarationRecord.Kind.INTERFACE&&!td.abstractType());
+    }
+    private static Status mapMethodOntoController(SpringSourceEvidence source,EntityIdentity controller,EntityIdentity declaringOwner,
+            EntityIdentity method,SpringSourceEvidence.Annotation localAnn,ConditionEvidence methodEvidence,Map<String,String> properties,
+            int maxRoutes,List<Route> routes,List<ContentDigest> ids,List<UniversalSpringEvidence.Issue> issues,ContentDigest input){
+        try {
+            var bases=source.annotations(controller).stream().filter(WebRouteMapper::mapping).toList();
+            if(bases.isEmpty()&&!controller.equals(declaringOwner)){
+                bases=source.annotations(declaringOwner).stream().filter(WebRouteMapper::mapping).toList();
+            }
+            if(bases.isEmpty()){
+                for(EntityIdentity anc:source.ancestry(controller,Math.max(16,maxRoutes))){
+                    if(anc.equals(controller)||anc.equals(declaringOwner))continue;
+                    var ancBases=source.annotations(anc).stream().filter(WebRouteMapper::mapping).toList();
+                    if(!ancBases.isEmpty()){bases=ancBases;break;}
+                }
+            }
+            if(bases.size()>1)throw new IllegalArgumentException();
+            Mapping base=bases.isEmpty()?new Mapping(List.of(""),List.of(),List.of(),List.of(),List.of(),List.of(),source.evidence(controller)):decode(bases.getFirst(),properties);
+            Mapping local=decode(localAnn,properties);
+            long count=(long)base.paths().size()*local.paths().size();
+            if(count>maxRoutes-routes.size()) {issue(issues,UniversalSpringEvidence.Reason.RESOURCE_LIMIT,method,methodEvidence);return Status.LIMITED;}
+            var methods=union(base.methods(),local.methods());var params=union(base.params(),local.params());var headers=union(base.headers(),local.headers());
+            var consumes=local.consumes().isEmpty()?base.consumes():local.consumes();var produces=local.produces().isEmpty()?base.produces():local.produces();
+            for(String parent:base.paths())for(String child:local.paths()) {
+                String path=combine(parent,child);
+                var proof=new ConditionEvidence.Derived(List.of(input,base.evidence().identity(),local.evidence().identity()),UniversalSpringEvidence.PROVIDER,"http-route:"+controller.value()+":"+method.value()+":"+path);
+                var route=new Route(controller,method,path,methods,params,headers,consumes,produces,methods.contains("GET"),proof);
+                routes.add(route);ids.add(route.identity());
+            }
+            return Status.MAPPED;
+        }catch(IllegalArgumentException invalid){
+            issue(issues,UniversalSpringEvidence.Reason.ROUTE_UNSUPPORTED,method,methodEvidence);
+            return Status.UNKNOWN;
+        }
+    }
+    private static String methodSignatureKey(String canonical){
+        if(canonical==null)return "";
+        final String methodPrefix="java:v1:[\"method\",";
+        if(canonical.startsWith(methodPrefix)){
+            int depth=0;
+            boolean inStr=false;
+            for(int i=methodPrefix.length();i<canonical.length();i++){
+                char c=canonical.charAt(i);
+                if(inStr){if(c=='\\')i++;else if(c=='"')inStr=false;continue;}
+                if(c=='"')inStr=true;
+                else if(c=='[')depth++;
+                else if(c==']'&&--depth==0)return canonical.substring(i+1);
+            }
+        }
+        int hash=canonical.indexOf('#');
+        return hash>=0?canonical.substring(hash+1):canonical;
+    }
+    private static String firstNonEmpty(List<String> primary,List<String> secondary){
+        if(!primary.isEmpty()&&!primary.getFirst().isEmpty())return primary.getFirst();
+        if(!secondary.isEmpty()&&!secondary.getFirst().isEmpty())return secondary.getFirst();
+        return "";
+    }
+    private static String defaultRestResourcePath(String canonicalName){
+        String simple=canonicalName==null?"":canonicalName;
+        int dot=simple.lastIndexOf('.');
+        if(dot>=0)simple=simple.substring(dot+1);
+        if(simple.endsWith("Repository")&&simple.length()>"Repository".length())simple=simple.substring(0,simple.length()-"Repository".length());
+        if(simple.isEmpty())return "items";
+        return Character.toLowerCase(simple.charAt(0))+simple.substring(1)+"s";
+    }
     private WebRouteMapper() {}
 }

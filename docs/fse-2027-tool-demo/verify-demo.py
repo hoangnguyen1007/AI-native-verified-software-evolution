@@ -178,7 +178,7 @@ def verify_live_workbench(base_url: str, *, expect_online: bool = False, local_c
     cap_code, cap_doc = http_json(f"{base}/api/v1")
     cap_data = cap_doc.get("data", cap_doc)
     assert cap_code == 200, f"Unexpected /api/v1 status: {cap_code}"
-    assert cap_data.get("repairRecipeCount") == 22, f"Expected 22 repair recipes: {cap_data.get('repairRecipeCount')}"
+    assert cap_data.get("repairRecipeCount") == 30, f"Expected 30 repair recipes: {cap_data.get('repairRecipeCount')}"
 
     local_blocked_code = None
     if expect_online and local_checkout_probe is not None:
@@ -252,7 +252,7 @@ def parse_mcp_json_text(rpc_doc: dict) -> dict:
 def verify_five_step_walkthrough(base_url: str, *, expect_populated_cache: bool = False) -> dict:
     base = base_url.rstrip("/")
 
-    # Step 1: Health, Capabilities (22 recipes), and MCP 2025-11-25 handshake + origin guard
+    # Step 1: Health, Capabilities (30 recipes), and MCP 2025-11-25 handshake + origin guard
     base_summary = verify_live_workbench(base, expect_online=False)
     sid, tool_names = verify_mcp_core(base)
     assert "spring_truth_regions" in tool_names
@@ -332,13 +332,80 @@ def verify_five_step_walkthrough(base_url: str, *, expect_populated_cache: bool 
     gate_payload = parse_mcp_json_text(gate_doc)
     assert gate_payload.get("decision") == "CONFIG_ONLY_RESOLUTION", f"Unexpected pre_edit_config_gate payload: {gate_payload}"
 
-    # Step 5: Verify Coverage & Repair Studio surface (22 built-in recipes + repair_options tool)
+    # Step 5: Verify Coverage & Repair Studio surface (30 built-in recipes + repair_options tool)
     cov_code, cov_doc = http_json(f"{base}/api/v1/analysis/jobs/{strict_job['id']}/coverage")
     assert cov_code == 200 and "totalGaps" in cov_doc["data"], f"Coverage check failed: {cov_code} {cov_doc}"
 
+    # Step 6: End-to-end ad-hoc AST repair proposal + passive fail-CLOSED verification report
+    graph_code, graph_doc = http_json(f"{base}/api/v1/graphs/{graph_id}")
+    assert graph_code == 200, f"Expected 200 /api/v1/graphs/{graph_id}, got {graph_code}: {graph_doc}"
+    contexts = graph_doc.get("data", {}).get("contexts", [])
+    assert contexts, f"Missing contexts in graph {graph_id}: {graph_doc}"
+    context_id = contexts[0]["identity"]
+
+    prop_code, prop_doc = http_json(
+        f"{base}/api/v1/graphs/{graph_id}/repair-proposal/ad-hoc",
+        method="POST",
+        payload={
+            "context": context_id,
+            "title": "Convert field injection to constructor injection in OrderRoutingService",
+            "targetPaths": ["src/main/java/com/acme/demo/OrderRoutingService.java"],
+            "targetSymbols": ["com.acme.demo.OrderRoutingService"],
+            "strategy": "RECIPE",
+            "recipe": "java.convert-field-injection-to-constructor",
+        },
+    )
+    assert prop_code == 200, f"Ad-hoc repair proposal failed: code={prop_code}, body={prop_doc}"
+    prop_data = prop_doc.get("data", prop_doc)
+    assert prop_data.get("status") == "PROPOSED", f"Expected PROPOSED repair outcome: {prop_data}"
+    proposal_obj = prop_data.get("proposal") or {}
+    proposal_id = proposal_obj.get("identity", "")
+    assert proposal_id, f"Missing proposal identity in repair outcome: {prop_data}"
+    candidate_patch = (proposal_obj.get("candidate") or {}).get("patch", "")
+    assert "AuditReceiptSink" in candidate_patch, f"Expected AuditReceiptSink constructor param in patch: {candidate_patch}"
+    assert "-    @Autowired" in candidate_patch, f"Expected removed @Autowired field annotation in patch: {candidate_patch}"
+
+    ver_post_code, ver_post_doc = http_json(
+        f"{base}/api/v1/repairs/{proposal_id}/verify",
+        method="POST",
+        payload={"graph": graph_id, "runIsolated": False, "closedLoop": False},
+    )
+    assert ver_post_code in (200, 202), f"Repair verify submit failed: code={ver_post_code}, body={ver_post_doc}"
+    repair_job = ver_post_doc.get("data", ver_post_doc)
+    repair_job_id = repair_job["id"]
+
+    repair_deadline = time.monotonic() + 60.0
+    final_repair_job = None
+    while time.monotonic() < repair_deadline:
+        rg_code, rg_doc = http_json(f"{base}/api/v1/repairs/jobs/{repair_job_id}")
+        assert rg_code == 200, f"Repair job poll failed: {rg_code} {rg_doc}"
+        rj = rg_doc.get("data", rg_doc)
+        if rj.get("terminal") or rj.get("stage") in ("REPORT_READY", "FAILED", "CANCELLED"):
+            final_repair_job = rj
+            break
+        time.sleep(0.2)
+    assert final_repair_job is not None, f"Timed out polling repair job {repair_job_id}"
+    assert final_repair_job.get("stage") == "REPORT_READY" and final_repair_job.get("status") == "COMPLETED", (
+        f"Expected REPORT_READY/COMPLETED repair job: {final_repair_job}"
+    )
+
+    rep = final_repair_job.get("report")
+    assert isinstance(rep, dict), f"Missing repair verification report: {final_repair_job}"
+    assert rep.get("verdict") == "UNVERIFIED", f"Expected fail-CLOSED UNVERIFIED without sandbox: {rep}"
+    assert rep.get("trustLabel") == "PASSIVE_REANALYSIS_ONLY", f"Expected PASSIVE_REANALYSIS_ONLY: {rep}"
+    provenance = rep.get("provenance") or {}
+    assert provenance.get("candidateGraph"), f"Missing provenance.candidateGraph: {rep}"
+    assert rep.get("springPreservation") is not None, f"Missing springPreservation: {rep}"
+    assert rep.get("astPurity") is not None, f"Missing astPurity: {rep}"
+    assert rep.get("qmoodDelta") is not None, f"Missing qmoodDelta: {rep}"
+    four_gate = rep.get("fourGateEvaluation")
+    assert isinstance(four_gate, dict) and four_gate.get("allGatesPassed") is False, (
+        f"Expected fourGateEvaluation.allGatesPassed=False without sandbox proof: {rep}"
+    )
+
     return {
         **base_summary,
-        "walkthroughStepsVerified": 5,
+        "walkthroughStepsVerified": 6,
         "analysisMode": "FULL",
         "snapshotDigest": strict_res["snapshot"],
         "strictGraphDigest": strict_res["graph"],
@@ -352,6 +419,15 @@ def verify_five_step_walkthrough(base_url: str, *, expect_populated_cache: bool 
         "preEditConfigGateDecision": gate_payload.get("decision"),
         "coverageCompletion": cov_doc["data"]["completion"],
         "totalGaps": cov_doc["data"]["totalGaps"],
+        "repairProposalStatus": prop_data.get("status"),
+        "repairRecipeId": "java.convert-field-injection-to-constructor",
+        "repairVerdict": rep.get("verdict"),
+        "repairTrustLabel": rep.get("trustLabel"),
+        "repairCandidateGraph": provenance.get("candidateGraph"),
+        "repairHasFourGateEvaluation": rep.get("fourGateEvaluation") is not None,
+        "repairHasAstPurity": rep.get("astPurity") is not None,
+        "repairHasQmoodDelta": rep.get("qmoodDelta") is not None,
+        "repairHasSpringPreservation": rep.get("springPreservation") is not None,
     }
 
 

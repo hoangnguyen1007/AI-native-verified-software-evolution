@@ -127,11 +127,11 @@ class AstRefactoringPurityVerifierTest {
         assertTrue(res.outOfScopeMutations().stream().anyMatch(m -> m.contains("unrelatedFee")));
     }
 
-    // ─── WP4.3: 6 Deterministic OpenRewrite Compound Recipes (Catalog = 22) ───
+    // ─── WP4.3: Deterministic OpenRewrite Compound Recipes (Catalog = 30) ───
 
     @Test
     void executesAllSixDeterministicOpenRewriteCompoundRecipesAndPassesAstPurityGate() {
-        assertEquals(22, CapturedRepair.verifiedRecipeToolActions().size(), "16 DI + 6 OO compound recipes");
+        assertEquals(30, CapturedRepair.verifiedRecipeToolActions().size(), "30 verified repair/refactoring recipes");
 
         // 1. EXTRACT_METHOD_SAFE
         String billingPath = "src/main/java/com/acme/Billing.java";

@@ -2479,20 +2479,74 @@ public final class JavaMethodSlicer {
                     extractIdentifiers(st.code(), usedTokens);
                 }
 
-                // 1. Collect @BeforeEach / @BeforeAll setup methods
+                // 1. Collect @BeforeEach / @BeforeAll setup methods across @Nested owner, enclosing outer classes, and superclasses
                 var setupMethods = new ArrayList<MethodDeclaration>();
-                for (MethodDeclaration md : owner.getMethods()) {
-                    boolean isSetup = md.getAnnotations().stream()
-                            .anyMatch(a -> TEST_SETUP_ANNOTATIONS.contains(a.getName().getIdentifier()));
-                    if (isSetup && md != failingCallable) {
-                        setupMethods.add(md);
-                        int start = md.getBegin().map(p -> p.line).orElse(1);
-                        int end = md.getEnd().map(p -> p.line).orElse(start);
-                        for (int l = start; l <= end; l++) allIncludedTestLines.add(l);
-                        String code = md.toString().strip();
-                        extractIdentifiers(code, usedTokens);
-                        externalDeps.add(new TestExternalDependency(
-                                "SETUP_METHOD", safePath, md.getSignature().asString(), start, end, 1, code));
+                var seenSetupSigs = new HashSet<String>();
+                for (TypeDeclaration<?> curType = owner; curType != null;
+                        curType = curType.findAncestor(TypeDeclaration.class).orElse(null)) {
+                    String depKind = curType == owner ? "SETUP_METHOD" : "OUTER_SETUP_METHOD";
+                    for (MethodDeclaration md : curType.getMethods()) {
+                        boolean isSetup = md.getAnnotations().stream()
+                                .anyMatch(a -> TEST_SETUP_ANNOTATIONS.contains(a.getName().getIdentifier()));
+                        if (isSetup && md != failingCallable && seenSetupSigs.add(md.getSignature().asString())) {
+                            setupMethods.add(md);
+                            int start = md.getBegin().map(p -> p.line).orElse(1);
+                            int end = md.getEnd().map(p -> p.line).orElse(start);
+                            for (int l = start; l <= end; l++) allIncludedTestLines.add(l);
+                            String code = md.toString().strip();
+                            extractIdentifiers(code, usedTokens);
+                            externalDeps.add(new TestExternalDependency(
+                                    depKind, safePath, md.getSignature().asString(), start, end, 1, code));
+                        }
+                    }
+                    if (curType instanceof ClassOrInterfaceDeclaration cid) {
+                        for (var ext : cid.getExtendedTypes()) {
+                            String superName = ext.getNameAsString();
+                            MethodDeclaration sameFileSuper = null;
+                            for (var rawTd : cu.findAll(TypeDeclaration.class)) {
+                                TypeDeclaration<?> td = (TypeDeclaration<?>) rawTd;
+                                if (td != curType && td.getNameAsString().equals(superName)) {
+                                    for (MethodDeclaration smd : td.getMethods()) {
+                                        boolean isSetup = smd.getAnnotations().stream()
+                                                .anyMatch(a -> TEST_SETUP_ANNOTATIONS.contains(a.getName().getIdentifier()));
+                                        if (isSetup && seenSetupSigs.add(smd.getSignature().asString())) {
+                                            sameFileSuper = smd;
+                                            int start = smd.getBegin().map(p -> p.line).orElse(1);
+                                            int end = smd.getEnd().map(p -> p.line).orElse(start);
+                                            for (int l = start; l <= end; l++) allIncludedTestLines.add(l);
+                                            String code = smd.toString().strip();
+                                            extractIdentifiers(code, usedTokens);
+                                            externalDeps.add(new TestExternalDependency(
+                                                    "INHERITED_SETUP_METHOD", safePath, smd.getSignature().asString(), start, end, 1, code));
+                                        }
+                                    }
+                                }
+                            }
+                            if (sameFileSuper == null) {
+                                var extSetupOpt = resolver.resolve(safePath, superName, "<setup>", 0);
+                                if (extSetupOpt.isPresent()) {
+                                    var resolved = extSetupOpt.orElseThrow();
+                                    new JavaParser(cfg).parse(resolved.javaSource()).getResult().ifPresent(superCu -> {
+                                        for (var rawTd : superCu.findAll(TypeDeclaration.class)) {
+                                            TypeDeclaration<?> td = (TypeDeclaration<?>) rawTd;
+                                            for (MethodDeclaration smd : td.getMethods()) {
+                                                boolean isSetup = smd.getAnnotations().stream()
+                                                        .anyMatch(a -> TEST_SETUP_ANNOTATIONS.contains(a.getName().getIdentifier()));
+                                                if (isSetup && seenSetupSigs.add(smd.getSignature().asString())) {
+                                                    int start = smd.getBegin().map(p -> p.line).orElse(1);
+                                                    int end = smd.getEnd().map(p -> p.line).orElse(start);
+                                                    String code = smd.toString().strip();
+                                                    extractIdentifiers(code, usedTokens);
+                                                    externalDeps.add(new TestExternalDependency(
+                                                            "INHERITED_SETUP_METHOD", resolved.path(),
+                                                            smd.getSignature().asString(), start, end, 1, code));
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
 

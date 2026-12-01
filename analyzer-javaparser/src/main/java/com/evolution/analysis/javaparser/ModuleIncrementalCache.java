@@ -40,7 +40,7 @@ public final class ModuleIncrementalCache {
     private static final double SAFETY_CEILING_RATIO = 0.55;
     private static final byte[] MANIFEST_MAGIC = "EVOM3".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] UNIT_MAGIC = "EVOU3".getBytes(StandardCharsets.US_ASCII);
-    private static final int FORMAT_VERSION = 6;
+    private static final int FORMAT_VERSION = 7;
     private static final int IO_BUFFER_BYTES = 32768;
     private static final int PARALLEL_DISK_LOAD_MIN_UNITS = 16;
 
@@ -317,9 +317,12 @@ public final class ModuleIncrementalCache {
             Map<String, String> recoverySignatures,
             long estimatedBytes,
             boolean hasPassiveStubs,
-            Set<String> passiveStubFqns) {
+            Set<String> passiveStubFqns,
+            int passiveStubCount,
+            String passiveStubGenerators) {
         ModuleEntry {
             passiveStubFqns = passiveStubFqns == null ? Set.of() : Set.copyOf(passiveStubFqns);
+            passiveStubGenerators = passiveStubGenerators == null ? "" : passiveStubGenerators;
         }
 
         ModuleEntry(
@@ -329,7 +332,7 @@ public final class ModuleIncrementalCache {
                 Map<SourceDocumentIdentity, ReactorFileAbi> reactorAbis,
                 boolean hasAndroidActivity) {
             this(contextKey, duplicateDeclarations, units, reactorAbis, hasAndroidActivity, Map.of(),
-                    estimate(units), false, Set.of());
+                    estimate(units), false, Set.of(), 0, "");
         }
 
         ModuleEntry(
@@ -341,7 +344,7 @@ public final class ModuleIncrementalCache {
                 Map<String, String> recoverySignatures) {
             this(contextKey, duplicateDeclarations, units, reactorAbis, hasAndroidActivity,
                     recoverySignatures == null ? Map.of() : Collections.unmodifiableMap(new TreeMap<>(recoverySignatures)),
-                    estimate(units), false, Set.of());
+                    estimate(units), false, Set.of(), 0, "");
         }
 
         ModuleEntry(
@@ -355,7 +358,24 @@ public final class ModuleIncrementalCache {
                 Set<String> passiveStubFqns) {
             this(contextKey, duplicateDeclarations, units, reactorAbis, hasAndroidActivity,
                     recoverySignatures == null ? Map.of() : Collections.unmodifiableMap(new TreeMap<>(recoverySignatures)),
-                    estimate(units), hasPassiveStubs, passiveStubFqns);
+                    estimate(units), hasPassiveStubs, passiveStubFqns,
+                    passiveStubFqns == null ? 0 : passiveStubFqns.size(), "");
+        }
+
+        ModuleEntry(
+                ContentDigest contextKey,
+                Set<EntityIdentity> duplicateDeclarations,
+                Map<SourceDocumentIdentity, UnitEntry> units,
+                Map<SourceDocumentIdentity, ReactorFileAbi> reactorAbis,
+                boolean hasAndroidActivity,
+                Map<String, String> recoverySignatures,
+                boolean hasPassiveStubs,
+                Set<String> passiveStubFqns,
+                int passiveStubCount,
+                String passiveStubGenerators) {
+            this(contextKey, duplicateDeclarations, units, reactorAbis, hasAndroidActivity,
+                    recoverySignatures == null ? Map.of() : Collections.unmodifiableMap(new TreeMap<>(recoverySignatures)),
+                    estimate(units), hasPassiveStubs, passiveStubFqns, passiveStubCount, passiveStubGenerators);
         }
 
         private static long estimate(Map<SourceDocumentIdentity, UnitEntry> units) {
@@ -655,6 +675,8 @@ public final class ModuleIncrementalCache {
                 out.writeBoolean(entry.hasAndroidActivity());
                 out.writeBoolean(entry.hasPassiveStubs());
                 writeStringSet(out, entry.passiveStubFqns());
+                out.writeInt(entry.passiveStubCount());
+                writeLongUtf(out, entry.passiveStubGenerators());
                 writeList(out, List.copyOf(entry.duplicateDeclarations()), id -> writeLongUtf(out, id.value()));
                 writeList(out, List.copyOf(entry.reactorAbis().values()), r -> {
                     writeLongUtf(out, r.document().value());
@@ -706,6 +728,8 @@ public final class ModuleIncrementalCache {
                 boolean hasAndroid = in.readBoolean();
                 boolean hasPassiveStubs = in.readBoolean();
                 Set<String> passiveStubFqns = readStringSet(in);
+                int passiveStubCount = in.readInt();
+                String passiveStubGenerators = readLongUtf(in);
                 var dups = new LinkedHashSet<EntityIdentity>(readList(in, () -> new EntityIdentity(readLongUtf(in))));
                 var reactorAbis = new LinkedHashMap<SourceDocumentIdentity, ReactorFileAbi>();
                 for (var r : readList(in, () -> new ReactorFileAbi(
@@ -795,7 +819,9 @@ public final class ModuleIncrementalCache {
                         hasAndroid,
                         Collections.unmodifiableMap(recoverySignatures),
                         hasPassiveStubs,
-                        passiveStubFqns));
+                        passiveStubFqns,
+                        passiveStubCount,
+                        passiveStubGenerators));
             }
         } catch (IOException | RuntimeException | NoSuchAlgorithmException corrupt) {
             deleteQuietly(mPath);

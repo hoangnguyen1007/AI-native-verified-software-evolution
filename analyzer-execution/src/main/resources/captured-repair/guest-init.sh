@@ -64,14 +64,27 @@ if [ "${EVO_BUILD_TOOL}" = "gradle" ]; then
       TEST_EXIT=0
       emit "EVO_TESTS_SKIPPED true"
     else
+      GRADLE_TEST_ARGS="${GRADLE_ARGS} test"
+      if [ -n "${EVO_SELECTED_TESTS:-}" ]; then
+        OLD_IFS="${IFS}"
+        IFS=','
+        set -f
+        for pat in ${EVO_SELECTED_TESTS}; do
+          if [ -n "${pat}" ]; then
+            GRADLE_TEST_ARGS="${GRADLE_TEST_ARGS} --tests ${pat}"
+          fi
+        done
+        set +f
+        IFS="${OLD_IFS}"
+      fi
       set +e
-      gradle ${GRADLE_ARGS} test > /tmp/test.log 2>&1
+      gradle ${GRADLE_TEST_ARGS} > /tmp/test.log 2>&1
       TEST_EXIT=$?
       set -e
     fi
   fi
 else
-  MVN_ARGS="-o -B -ntp -Dmaven.repo.local=/inputs/m2 -Duser.home=/work"
+  MVN_ARGS="-o -B -ntp -T 1C -Dmaven.repo.local=/inputs/m2 -Duser.home=/work"
   if [ -n "${EVO_MVN_PL:-}" ]; then
     case "${EVO_MVN_PL}" in
       *[!A-Za-z0-9._/,-]*|*..*)
@@ -94,8 +107,12 @@ else
       TEST_EXIT=0
       emit "EVO_TESTS_SKIPPED true"
     else
+      MVN_TEST_ARGS="${MVN_ARGS} -DfailIfNoTests=false"
+      if [ -n "${EVO_SELECTED_TESTS:-}" ]; then
+        MVN_TEST_ARGS="${MVN_TEST_ARGS} -Dtest=${EVO_SELECTED_TESTS}"
+      fi
       set +e
-      mvn ${MVN_ARGS} -DfailIfNoTests=false test > /tmp/test.log 2>&1
+      mvn ${MVN_TEST_ARGS} test > /tmp/test.log 2>&1
       TEST_EXIT=$?
       set -e
     fi
@@ -120,17 +137,34 @@ if [ "${EVO_SKIP_TESTS:-false}" != "true" ] && [ "${EVO_BEHAVIORAL_DIFF:-false}"
   BASE_TEST_EXIT=1
   : > /tmp/base-test.log
   if [ "${EVO_BUILD_TOOL}" = "gradle" ]; then
+    BASE_GRADLE_ARGS="--offline --no-daemon -Dgradle.user.home=/inputs/gradle-home -Duser.home=/work test"
+    if [ -n "${EVO_SELECTED_TESTS:-}" ]; then
+      OLD_IFS="${IFS}"
+      IFS=','
+      set -f
+      for pat in ${EVO_SELECTED_TESTS}; do
+        if [ -n "${pat}" ]; then
+          BASE_GRADLE_ARGS="${BASE_GRADLE_ARGS} --tests ${pat}"
+        fi
+      done
+      set +f
+      IFS="${OLD_IFS}"
+    fi
     set +e
-    gradle --offline --no-daemon -Dgradle.user.home=/inputs/gradle-home -Duser.home=/work test > /tmp/base-test.log 2>&1
+    gradle ${BASE_GRADLE_ARGS} > /tmp/base-test.log 2>&1
     BASE_TEST_EXIT=$?
     set -e
   else
-    BASE_MVN_ARGS="-o -B -ntp -Dmaven.repo.local=/inputs/m2 -Duser.home=/work"
+    BASE_MVN_ARGS="-o -B -ntp -T 1C -Dmaven.repo.local=/inputs/m2 -Duser.home=/work"
     if [ -n "${EVO_MVN_PL:-}" ]; then
       BASE_MVN_ARGS="${BASE_MVN_ARGS} -pl ${EVO_MVN_PL} -am"
     fi
+    BASE_MVN_TEST_ARGS="${BASE_MVN_ARGS} -DfailIfNoTests=false"
+    if [ -n "${EVO_SELECTED_TESTS:-}" ]; then
+      BASE_MVN_TEST_ARGS="${BASE_MVN_TEST_ARGS} -Dtest=${EVO_SELECTED_TESTS}"
+    fi
     set +e
-    mvn ${BASE_MVN_ARGS} -DfailIfNoTests=false test > /tmp/base-test.log 2>&1
+    mvn ${BASE_MVN_TEST_ARGS} test > /tmp/base-test.log 2>&1
     BASE_TEST_EXIT=$?
     set -e
   fi

@@ -13,6 +13,7 @@ import com.evolution.analysis.frontend.BinaryInput;
 import com.evolution.analysis.frontend.SourceInput;
 import com.evolution.analysis.graph.*;
 import com.evolution.analysis.ingestion.RepositoryInputs;
+import com.evolution.analysis.spring.condition.ConditionEvidence;
 import com.evolution.analysis.spring.condition.ConeOfInfluenceSlicer;
 import com.evolution.analysis.spring.condition.ConfigDataIngestion;
 import com.evolution.analysis.spring.condition.StarterAutoConfigSatReasoner;
@@ -63,12 +64,15 @@ import org.springframework.context.ConfigurableApplicationContext;
 import org.springframework.context.LifecycleProcessor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.context.annotation.DeferredImportSelector;
+import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Profile;
 import org.springframework.context.support.DefaultLifecycleProcessor;
 import org.springframework.context.support.PropertySourcesPlaceholderConfigurer;
 import org.springframework.core.annotation.AliasFor;
 import org.springframework.core.annotation.AnnotatedElementUtils;
 import org.springframework.core.annotation.Order;
+import org.springframework.core.type.AnnotationMetadata;
 import org.springframework.jmx.export.MBeanExporter;
 import org.springframework.jmx.export.naming.ObjectNamingStrategy;
 import org.springframework.scheduling.annotation.EnableScheduling;
@@ -419,6 +423,309 @@ class SpringDifferentialOracleTest {
         assertEquals(0, overApproxMay, "Expected zero unnecessary MAY over-approximations on real Boot cases");
         assertTrue(safeUnknown >= 5,
                 "Expected honest fail-closed UNKNOWN on real custom SpringBootCondition classes (ProjectInfo/MessageSource/NotReactiveWeb), got " + safeUnknown);
+    }
+
+    @Test
+    void broadRealSpringBootAutoconfigureDifferentialOracle100PlusConfigs() throws Exception {
+        Path bootJar = locateRuntimeBootAutoconfigureJar();
+        var dep = new BinaryInput(
+                new ClasspathEntry(ClasspathEntryKind.DEPENDENCY,
+                        "org.springframework.boot:spring-boot-autoconfigure:runtime",
+                        ContentDigest.sha256(Files.readAllBytes(bootJar))),
+                bootJar);
+        var fullScan = BytecodeAutoConfigScanner.scan(
+                List.of(dep), FrameworkGeneration.MetadataPolicy.IMPORTS, BytecodeAutoConfigScanner.Limits.defaults());
+
+        // C4: Benchmark warm COI slicing on full Boot auto-configuration graph (< 50 ms)
+        for (int w = 0; w < 3; w++) {
+            var warmup = ConeOfInfluenceSlicer.sliceStarterGraph(
+                    fullScan,
+                    BytecodeAutoConfigScanner.UserSpringSummary.empty(),
+                    ConeOfInfluenceSlicer.MAX_COMPONENT_VARS,
+                    fullScan.supertypesByType());
+            assertTrue(warmup.totalTargets() > 0);
+        }
+        double[] coiSamples = new double[10];
+        ConeOfInfluenceSlicer.StarterSlicingResult lastCoi = null;
+        for (int r = 0; r < 10; r++) {
+            long t0 = System.nanoTime();
+            lastCoi = ConeOfInfluenceSlicer.sliceStarterGraph(
+                    fullScan,
+                    BytecodeAutoConfigScanner.UserSpringSummary.empty(),
+                    ConeOfInfluenceSlicer.MAX_COMPONENT_VARS,
+                    fullScan.supertypesByType());
+            coiSamples[r] = (System.nanoTime() - t0) / 1_000_000.0;
+        }
+        double[] coiStats = timingStats(coiSamples);
+        for (int w = 0; w < 3; w++) {
+            var warmupDetailed = ConeOfInfluenceSlicer.computeDetailedSlices(
+                    fullScan, BytecodeAutoConfigScanner.UserSpringSummary.empty(), Map.of());
+            assertTrue(warmupDetailed.size() > 0);
+        }
+        double[] detailedSamples = new double[10];
+        for (int r = 0; r < 10; r++) {
+            long t0 = System.nanoTime();
+            var detailed = ConeOfInfluenceSlicer.computeDetailedSlices(
+                    fullScan, BytecodeAutoConfigScanner.UserSpringSummary.empty(), Map.of());
+            detailedSamples[r] = (System.nanoTime() - t0) / 1_000_000.0;
+            assertTrue(detailed.size() > 0);
+        }
+        double[] detailedStats = timingStats(detailedSamples);
+        System.out.printf(Locale.ROOT,
+                "[C4-COI-WARM-BENCH] targets=%d sliceMedianMs=%.2f p95Ms=%.2f detailedMedianMs=%.2f exceeding64=%d%n",
+                lastCoi.totalTargets(), coiStats[0], coiStats[1], detailedStats[0], lastCoi.slicesExceedingBudget());
+        assertTrue(detailedStats[0] < 50.0,
+                () -> "Expected warm computeDetailedSlices median < 50 ms on Boot 3.4 JAR, got " + detailedStats[0] + " ms");
+        assertTrue(coiStats[0] < 120.0,
+                () -> "Expected warm sliceStarterGraph median < 120 ms on Boot 3.4 JAR, got " + coiStats[0] + " ms");
+
+        Set<String> basePassiveClasspath = passiveRuntimeClasspathIndex();
+        Set<String> basePassiveResources = passiveRuntimeResourcesIndex();
+        var configByFqn = new LinkedHashMap<String, BytecodeAutoConfigScanner.StarterConfiguration>();
+        for (var cfg : fullScan.configurations()) {
+            configByFqn.put(cfg.classFqn(), cfg);
+        }
+        List<String> topLevelFqns = fullScan.configurations().stream()
+                .filter(cfg -> cfg.autoConfiguration() && !cfg.classFqn().contains("$"))
+                .map(BytecodeAutoConfigScanner.StarterConfiguration::classFqn)
+                .distinct()
+                .sorted()
+                .toList();
+
+        int testedConfigs = 0;
+        int startupFailedConfigs = 0;
+        int checkedBeans = 0;
+        int exactMatches = 0;
+        int safeUnknown = 0;
+        int overApproxMay = 0;
+        int falseMust = 0;
+        int falseNever = 0;
+        var soundnessFailures = new ArrayList<String>();
+        int targetFeatureVersion = Runtime.version().feature();
+
+        for (String cfgFqn : topLevelFqns) {
+            List<String> beanNames = collectTransitiveStarterBeanNames(cfgFqn, configByFqn);
+            final boolean[] started = {false};
+            final Map<String, Boolean> actualByBean = new LinkedHashMap<>();
+
+            activeDeferredAutoConfigFqn = cfgFqn;
+            try {
+                new ApplicationContextRunner()
+                        .withUserConfiguration(SingleAutoConfigDeferredDriver.class)
+                        .run(ctx -> {
+                            if (ctx.getStartupFailure() != null) {
+                                return;
+                            }
+                            started[0] = true;
+                            var sourceCtx = ctx.getSourceApplicationContext();
+                            for (String b : beanNames) {
+                                actualByBean.put(b, sourceCtx.containsBeanDefinition(b) || sourceCtx.containsBean(b));
+                            }
+                        });
+            } catch (Throwable ignored) {
+                startupFailedConfigs++;
+                continue;
+            } finally {
+                activeDeferredAutoConfigFqn = null;
+            }
+
+            if (!started[0]) {
+                startupFailedConfigs++;
+                continue;
+            }
+            testedConfigs++;
+            if (beanNames.isEmpty()) {
+                continue;
+            }
+
+            var eval = StarterAutoConfigSatReasoner.evaluateAutoConfigCohort(
+                    fullScan,
+                    List.of(cfgFqn),
+                    List.of(),
+                    basePassiveClasspath,
+                    basePassiveResources,
+                    targetFeatureVersion,
+                    StarterAutoConfigSatReasoner.UserBeanInventory.empty(),
+                    fullScan.supertypesByType(),
+                    beanNames);
+
+            for (String b : beanNames) {
+                String evo = eval.beanClassifications().get(b);
+                if (evo == null) {
+                    continue;
+                }
+                boolean actual = Boolean.TRUE.equals(actualByBean.get(b));
+                checkedBeans++;
+                if (("MUST".equals(evo) && actual) || ("NEVER".equals(evo) && !actual)) {
+                    exactMatches++;
+                } else if ("UNKNOWN".equals(evo)) {
+                    safeUnknown++;
+                } else if ("MAY".equals(evo)) {
+                    overApproxMay++;
+                } else if ("MUST".equals(evo)) {
+                    falseMust++;
+                    soundnessFailures.add("False-MUST " + cfgFqn + "#" + b + " (evo=MUST, actual=false)");
+                } else if ("NEVER".equals(evo)) {
+                    falseNever++;
+                    soundnessFailures.add("False-NEVER " + cfgFqn + "#" + b + " (evo=NEVER, actual=true)");
+                }
+            }
+        }
+
+        System.out.printf(Locale.ROOT,
+                "[C4-BROAD-BOOT-ORACLE] scannedTopLevel=%d testedConfigs=%d startupFailed=%d checkedBeans=%d exactMatches=%d safeUnknown=%d overApproxMay=%d falseMust=%d falseNever=%d%n",
+                topLevelFqns.size(), testedConfigs, startupFailedConfigs,
+                checkedBeans, exactMatches, safeUnknown, overApproxMay, falseMust, falseNever);
+
+        final int finalTestedConfigs = testedConfigs;
+        assertTrue(finalTestedConfigs >= 100,
+                () -> "Expected >= 100 real Spring Boot AutoConfigurations verified against runtime, got " + finalTestedConfigs);
+        assertEquals(0, falseMust, () -> "Unsound False-MUST in broad Boot 3.4 oracle: " + soundnessFailures);
+        assertEquals(0, falseNever, () -> "Unsound False-NEVER in broad Boot 3.4 oracle: " + soundnessFailures);
+    }
+
+    @Test
+    void conditionalOnJavaAndResourceLoweringMatchesRuntimeSemantics() throws Exception {
+        var digest = ContentDigest.sha256Utf8("c4-java-resource-test");
+        var artifact = new ConditionEvidence.Artifact(digest, digest, "SyntheticBootConditionConfig");
+        String cfgFqn = "com.evolution.test.SyntheticBootConditionConfig";
+
+        var beanJavaGe21 = new BytecodeAutoConfigScanner.StarterBean(
+                cfgFqn, "javaGe21Bean", "()Ljava/lang/String;", "java.lang.String",
+                List.of("javaGe21Bean"), List.of(), false, false, false,
+                List.of(new BytecodeAutoConfigScanner.ConditionAnnotation(
+                        "org.springframework.boot.autoconfigure.condition.ConditionalOnJava",
+                        Map.of(
+                                "value", List.of("org.springframework.boot.system.JavaVersion.TWENTY_ONE"),
+                                "range", List.of("org.springframework.boot.autoconfigure.condition.ConditionalOnJava$Range.EQUAL_OR_NEWER")),
+                        false)),
+                artifact);
+        var beanJavaLt21 = new BytecodeAutoConfigScanner.StarterBean(
+                cfgFqn, "javaLt21Bean", "()Ljava/lang/String;", "java.lang.String",
+                List.of("javaLt21Bean"), List.of(), false, false, false,
+                List.of(new BytecodeAutoConfigScanner.ConditionAnnotation(
+                        "org.springframework.boot.autoconfigure.condition.ConditionalOnJava",
+                        Map.of(
+                                "value", List.of("org.springframework.boot.system.JavaVersion.TWENTY_ONE"),
+                                "range", List.of("org.springframework.boot.autoconfigure.condition.ConditionalOnJava$Range.OLDER_THAN")),
+                        false)),
+                artifact);
+        var beanResPresent = new BytecodeAutoConfigScanner.StarterBean(
+                cfgFqn, "resPresentBean", "()Ljava/lang/String;", "java.lang.String",
+                List.of("resPresentBean"), List.of(), false, false, false,
+                List.of(new BytecodeAutoConfigScanner.ConditionAnnotation(
+                        "org.springframework.boot.autoconfigure.condition.ConditionalOnResource",
+                        Map.of("resources", List.of("classpath:META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports")),
+                        false)),
+                artifact);
+        var beanResMissing = new BytecodeAutoConfigScanner.StarterBean(
+                cfgFqn, "resMissingBean", "()Ljava/lang/String;", "java.lang.String",
+                List.of("resMissingBean"), List.of(), false, false, false,
+                List.of(new BytecodeAutoConfigScanner.ConditionAnnotation(
+                        "org.springframework.boot.autoconfigure.condition.ConditionalOnResource",
+                        Map.of("resources", List.of("classpath:evo/nonexistent/missing.properties")),
+                        false)),
+                artifact);
+        var beanResDynamic = new BytecodeAutoConfigScanner.StarterBean(
+                cfgFqn, "resDynamicBean", "()Ljava/lang/String;", "java.lang.String",
+                List.of("resDynamicBean"), List.of(), false, false, false,
+                List.of(new BytecodeAutoConfigScanner.ConditionAnnotation(
+                        "org.springframework.boot.autoconfigure.condition.ConditionalOnResource",
+                        Map.of("resources", List.of("classpath:${dynamic.path}")),
+                        false)),
+                artifact);
+
+        var cfg = new BytecodeAutoConfigScanner.StarterConfiguration(
+                cfgFqn, "synthetic-test", digest, "TEST", true, true, false,
+                List.of(), List.of(), List.of(), List.of(), List.of(),
+                List.of(beanJavaGe21, beanJavaLt21, beanResPresent, beanResMissing, beanResDynamic),
+                artifact);
+        var scan = new BytecodeAutoConfigScanner.ScanResult(
+                digest, 1, 0, 1, List.of(cfg), List.of(), Map.of(), Set.of(cfgFqn), 0L);
+
+        Set<String> cp = passiveRuntimeClasspathIndex();
+        Set<String> res = passiveRuntimeResourcesIndex();
+        List<String> targetBeans = List.of("javaGe21Bean", "javaLt21Bean", "resPresentBean", "resMissingBean", "resDynamicBean");
+
+        var onJava21 = StarterAutoConfigSatReasoner.evaluateAutoConfigCohort(
+                scan, List.of(cfgFqn), List.of(), cp, res, 21,
+                StarterAutoConfigSatReasoner.UserBeanInventory.empty(), Map.of(), targetBeans).beanClassifications();
+        assertEquals("MUST", onJava21.get("javaGe21Bean"));
+        assertEquals("NEVER", onJava21.get("javaLt21Bean"));
+        assertEquals("MUST", onJava21.get("resPresentBean"));
+        assertEquals("NEVER", onJava21.get("resMissingBean"));
+        assertEquals("UNKNOWN", onJava21.get("resDynamicBean"));
+
+        var onJava17 = StarterAutoConfigSatReasoner.evaluateAutoConfigCohort(
+                scan, List.of(cfgFqn), List.of(), cp, res, 17,
+                StarterAutoConfigSatReasoner.UserBeanInventory.empty(), Map.of(), targetBeans).beanClassifications();
+        assertEquals("NEVER", onJava17.get("javaGe21Bean"));
+        assertEquals("MUST", onJava17.get("javaLt21Bean"));
+
+        var withoutResourceIndex = StarterAutoConfigSatReasoner.evaluateAutoConfigCohort(
+                scan, List.of(cfgFqn), List.of(), cp, null, 21,
+                StarterAutoConfigSatReasoner.UserBeanInventory.empty(), Map.of(), targetBeans).beanClassifications();
+        assertEquals("UNKNOWN", withoutResourceIndex.get("resPresentBean"));
+        assertEquals("UNKNOWN", withoutResourceIndex.get("resMissingBean"));
+        assertEquals("UNKNOWN", withoutResourceIndex.get("resDynamicBean"));
+    }
+
+    private static volatile String activeDeferredAutoConfigFqn;
+
+    @Configuration(proxyBeanMethods = false)
+    @Import(SingleAutoConfigDeferredSelector.class)
+    static class SingleAutoConfigDeferredDriver {}
+
+    static final class SingleAutoConfigDeferredSelector implements DeferredImportSelector {
+        @Override
+        public String[] selectImports(AnnotationMetadata importingClassMetadata) {
+            String fqn = activeDeferredAutoConfigFqn;
+            return fqn == null ? new String[0] : new String[]{fqn};
+        }
+    }
+
+    private static Set<String> passiveRuntimeResourcesIndex() throws IOException {
+        String cp = System.getProperty("java.class.path", "");
+        var entries = new ArrayList<Path>();
+        for (String part : cp.split(java.util.regex.Pattern.quote(File.pathSeparator))) {
+            if (!part.isBlank()) {
+                entries.add(Path.of(part));
+            }
+        }
+        return StarterAutoConfigSatReasoner.indexClasspathResourcesPassively(entries);
+    }
+
+    private static List<String> collectTransitiveStarterBeanNames(
+            String rootFqn,
+            Map<String, BytecodeAutoConfigScanner.StarterConfiguration> configByFqn) {
+        var names = new LinkedHashSet<String>();
+        var visited = new HashSet<String>();
+        var queue = new ArrayDeque<String>();
+        queue.add(rootFqn);
+        while (!queue.isEmpty()) {
+            String fqn = queue.poll();
+            if (!visited.add(fqn)) {
+                continue;
+            }
+            var cfg = configByFqn.get(fqn);
+            if (cfg == null) {
+                continue;
+            }
+            for (var bean : cfg.beans()) {
+                names.addAll(bean.beanNames());
+            }
+            for (String imp : cfg.importedClasses()) {
+                if (configByFqn.containsKey(imp)) {
+                    queue.add(imp);
+                }
+            }
+            for (String nested : cfg.nestedConfigurationClasses()) {
+                if (configByFqn.containsKey(nested)) {
+                    queue.add(nested);
+                }
+            }
+        }
+        return List.copyOf(names);
     }
 
     // =========================================================================

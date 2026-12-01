@@ -174,6 +174,56 @@ class DualSlicingAndSkeletonTest {
                 .anyMatch(d -> d.symbolName().contains("unusedField")));
     }
 
+    @Test
+    void sliceFailingTestCollectsOuterNestedAndInheritedParentSetupHooks() {
+        String parentSource = """
+                package com.acme;
+                import org.junit.jupiter.api.BeforeAll;
+                public class BaseOrderTest {
+                    @BeforeAll
+                    static void initContainer() {
+                        System.setProperty("env", "test");
+                    }
+                }
+                """;
+        String nestedSource = """
+                package com.acme;
+                import org.junit.jupiter.api.BeforeEach;
+                import org.junit.jupiter.api.Nested;
+                import org.junit.jupiter.api.Test;
+                class NestedOrderTest extends BaseOrderTest {
+                    @BeforeEach
+                    void outerSetup() {
+                        int x = 1;
+                    }
+                    @Nested
+                    class WhenInvalid {
+                        @Test
+                        void rejectsZero() {
+                            int v = 0;
+                            assertEquals(1, v);
+                        }
+                    }
+                }
+                """;
+        int failingLine = findLine(nestedSource, "assertEquals(1, v);");
+        JavaMethodSlicer.TestHelperResolver resolver = (callerPath, receiverHint, methodName, arity) -> {
+            if ("<setup>".equals(methodName) && "BaseOrderTest".equals(receiverHint)) {
+                return Optional.of(new JavaMethodSlicer.ResolvedHelperSource(
+                        "src/test/java/com/acme/BaseOrderTest.java", parentSource, "", 1));
+            }
+            return Optional.empty();
+        };
+        var res = JavaMethodSlicer.sliceFailingTest(
+                "src/test/java/com/acme/NestedOrderTest.java", nestedSource, failingLine, resolver);
+        assertTrue(res.externalDependencies().stream()
+                .anyMatch(d -> "OUTER_SETUP_METHOD".equals(d.kind()) && d.symbolName().contains("outerSetup")),
+                "Expected enclosing outer @BeforeEach from @Nested hierarchy: " + res.externalDependencies());
+        assertTrue(res.externalDependencies().stream()
+                .anyMatch(d -> "INHERITED_SETUP_METHOD".equals(d.kind()) && d.symbolName().contains("initContainer")),
+                "Expected inherited @BeforeAll from superclass: " + res.externalDependencies());
+    }
+
     private static int findLine(String src, String needle) {
         String[] lines = src.split("\\R", -1);
         for (int i = 0; i < lines.length; i++) {

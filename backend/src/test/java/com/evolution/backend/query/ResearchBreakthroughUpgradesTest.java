@@ -118,7 +118,7 @@ class ResearchBreakthroughUpgradesTest {
         assertEquals(14, selected.totalTestClasses());
         assertTrue(selected.reductionPercent() >= 80.0,
                 () -> "Expected >= 80% test reduction, got " + selected.reductionPercent());
-        assertEquals(Optional.of("ServiceCoreTest,FacadeTest"), selected.mavenTestFilter());
+        assertEquals(Optional.of("com.acme.ServiceCoreTest,com.acme.FacadeTest"), selected.mavenTestFilter());
         System.out.printf(Locale.ROOT,
                 "[R3-RTS] selected=%d total=%d reduction=%.2f%% filter=%s%n",
                 selected.selectedTests().size(), selected.totalTestClasses(),
@@ -146,7 +146,7 @@ class ResearchBreakthroughUpgradesTest {
                 cfg, false, Optional.empty(), selected.mavenTestFilter());
         int idx = cmd.indexOf("--selected-tests");
         assertTrue(idx > 0);
-        assertEquals("ServiceCoreTest,FacadeTest", cmd.get(idx + 1));
+        assertEquals("com.acme.ServiceCoreTest,com.acme.FacadeTest", cmd.get(idx + 1));
 
         assertThrows(IllegalArgumentException.class, () -> CapturedRepairRunner.buildCommand(
                 Path.of("run.py"), Path.of("repo"), Path.of("p.json"), Path.of("v.json"), Path.of("out"),
@@ -207,7 +207,7 @@ class ResearchBreakthroughUpgradesTest {
         assertEquals(2, fromProd.totalTestClasses(), "Non-test helpers under src/test/java must not inflate totalTestClasses");
         assertEquals(List.of("ClinicServiceTests"),
                 fromProd.selectedTests().stream().map(AffectedTestSelector.SelectedTest::testClass).toList());
-        assertEquals(Optional.of("ClinicServiceTests"), fromProd.mavenTestFilter());
+        assertEquals(Optional.of("com.acme.ClinicServiceTests"), fromProd.mavenTestFilter());
 
         // 2. Editing test helper EntityUtils.java directly must traverse reverse BFS to ClinicServiceTests
         //    rather than passing non-runnable -Dtest=EntityUtils to Surefire.
@@ -215,7 +215,7 @@ class ResearchBreakthroughUpgradesTest {
         assertEquals(AffectedTestSelector.SelectionMode.SELECTED_TESTS, fromHelper.mode());
         assertEquals(List.of("ClinicServiceTests"),
                 fromHelper.selectedTests().stream().map(AffectedTestSelector.SelectedTest::testClass).toList());
-        assertEquals(Optional.of("ClinicServiceTests"), fromHelper.mavenTestFilter());
+        assertEquals(Optional.of("com.acme.ClinicServiceTests"), fromHelper.mavenTestFilter());
 
         // 3. Editing production Visit.java (ends in lowercase "it") must NEVER be misclassified as a test file
         //    nor emit -Dtest=Visit; it must traverse to ClinicServiceTests, and Init.java under src/test/ must be excluded.
@@ -224,7 +224,7 @@ class ResearchBreakthroughUpgradesTest {
         assertEquals(2, fromVisit.totalTestClasses(), "Neither Visit.java nor Init.java may count as runnable tests");
         assertEquals(List.of("ClinicServiceTests"),
                 fromVisit.selectedTests().stream().map(AffectedTestSelector.SelectedTest::testClass).toList());
-        assertEquals(Optional.of("ClinicServiceTests"), fromVisit.mavenTestFilter());
+        assertEquals(Optional.of("com.acme.ClinicServiceTests"), fromVisit.mavenTestFilter());
     }
 
     @Test
@@ -297,7 +297,7 @@ class ResearchBreakthroughUpgradesTest {
         assertEquals(2, res.totalTestClasses());
         assertEquals(List.of("IntegrationWorkflowTest"),
                 res.selectedTests().stream().map(AffectedTestSelector.SelectedTest::testClass).toList());
-        assertEquals(Optional.of("IntegrationWorkflowTest"), res.mavenTestFilter());
+        assertEquals(Optional.of("com.acme.IntegrationWorkflowTest"), res.mavenTestFilter());
     }
 
     @Test

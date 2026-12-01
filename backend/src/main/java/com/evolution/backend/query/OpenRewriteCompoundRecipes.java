@@ -23,20 +23,25 @@ import org.openrewrite.marker.Markers;
 import org.openrewrite.tree.ParseError;
 
 import java.util.*;
+import java.util.stream.Collectors;
 
 /**
- * Six deterministic OO & cross-file architectural compound refactoring recipes (WP4.3 — SWE-Refactor)
+ * Deterministic OO, Spring AOP &amp; cross-file architectural compound refactoring recipes (WP4.3 / Wave D2)
  * backed by JavaParser AST analysis and OpenRewrite {@code rewrite-java:8.87.7} Lossless Semantic Tree
  * (LST) parse verification.
  *
- * <p>Recipes:
+ * <p>Compound &amp; architectural recipes supported by {@link #apply}:
  * <ol>
- *   <li>{@code EXTRACT_METHOD_SAFE} — checks escape variables & single-exit semantics, extracts block cleanly.</li>
+ *   <li>{@code EXTRACT_METHOD_SAFE} — checks escape variables &amp; single-exit semantics, extracts block cleanly.</li>
  *   <li>{@code MOVE_INSTANCE_METHOD} — moves instance method preserving OO receiver (never forces {@code public static}).</li>
  *   <li>{@code EXTRACT_AND_MOVE_METHOD} — atomic 2-step compound extraction directly into collaborator target class.</li>
  *   <li>{@code MOVE_AND_RENAME_METHOD} — moves + renames method and deterministically updates all call sites.</li>
  *   <li>{@code EXTRACT_CLASS_GOD_DECOMPOSE} — extracts cohesive field+method cluster into new collaborator class.</li>
  *   <li>{@code BREAK_PACKAGE_SCC_CYCLE} — extracts interface in caller package and rewires concrete cyclic reference.</li>
+ *   <li>{@code INLINE_METHOD} — inlines single-caller private helper into its call site.</li>
+ *   <li>{@code MOVE_AND_INLINE_METHOD} — moves &amp; inlines a collaborator helper method into caller class.</li>
+ *   <li>{@code SPRING_FIX_SELF_INVOCATION_AOP} — extracts self-called {@code @Transactional}/{@code @Cacheable}/{@code @Async} method into delegate bean.</li>
+ *   <li>{@code INTRODUCE_PARAMETER_OBJECT} — wraps long parameter lists into a Java {@code record} parameter object.</li>
  * </ol>
  */
 public final class OpenRewriteCompoundRecipes {
@@ -97,6 +102,10 @@ public final class OpenRewriteCompoundRecipes {
             case MOVE_AND_RENAME_METHOD -> applyMoveAndRenameMethod(req, normFiles);
             case EXTRACT_CLASS_GOD_DECOMPOSE -> applyExtractClassGodDecompose(req, normFiles);
             case BREAK_PACKAGE_SCC_CYCLE -> applyBreakPackageSccCycle(req, normFiles);
+            case INLINE_METHOD -> applyInlineMethod(req, normFiles);
+            case MOVE_AND_INLINE_METHOD -> applyMoveAndInlineMethod(req, normFiles);
+            case SPRING_FIX_SELF_INVOCATION_AOP -> applySpringFixSelfInvocationAop(req, normFiles);
+            case INTRODUCE_PARAMETER_OBJECT -> applyIntroduceParameterObject(req, normFiles);
             default -> new CompoundOutcome(false, req.recipe(), List.of(), false, "NOT_A_COMPOUND_RECIPE");
         };
         if (!raw.applied() || raw.changes().isEmpty()) {
@@ -262,7 +271,11 @@ public final class OpenRewriteCompoundRecipes {
                 JavaRepairRecipes.Recipe.EXTRACT_AND_MOVE_METHOD,
                 JavaRepairRecipes.Recipe.MOVE_AND_RENAME_METHOD,
                 JavaRepairRecipes.Recipe.EXTRACT_CLASS_GOD_DECOMPOSE,
-                JavaRepairRecipes.Recipe.BREAK_PACKAGE_SCC_CYCLE)) {
+                JavaRepairRecipes.Recipe.BREAK_PACKAGE_SCC_CYCLE,
+                JavaRepairRecipes.Recipe.INLINE_METHOD,
+                JavaRepairRecipes.Recipe.MOVE_AND_INLINE_METHOD,
+                JavaRepairRecipes.Recipe.SPRING_FIX_SELF_INVOCATION_AOP,
+                JavaRepairRecipes.Recipe.INTRODUCE_PARAMETER_OBJECT)) {
             if (r.name().equals(norm) || r.id().equalsIgnoreCase(raw.trim())) {
                 return r;
             }
@@ -514,7 +527,7 @@ public final class OpenRewriteCompoundRecipes {
                 String orig = e.getValue();
                 String replaced = rewriteCallSitesWithOpenRewriteLst(
                         orig, stripMethodSignature(req.sourceMethodName()), targetMethodName,
-                        expectedArity, allowedReceiverTypes);
+                        expectedArity, allowedReceiverTypes, files.values());
                 if (!replaced.equals(orig)) {
                     changes.add(new JavaRepairRecipes.FileChange(p, orig, replaced, false));
                 }
@@ -664,10 +677,17 @@ public final class OpenRewriteCompoundRecipes {
                 : req.collaboratorFieldName();
 
         var movedFieldDecls = new ArrayList<FieldDeclaration>();
+        var movedFieldTypes = new LinkedHashMap<String, String>();
         var movedMethodDecls = new ArrayList<MethodDeclaration>();
         for (FieldDeclaration fd : owner.getFields()) {
-            if (fd.getVariables().stream().anyMatch(v -> req.clusterFields().contains(v.getNameAsString()))) {
+            boolean matched = fd.getVariables().stream().anyMatch(v -> req.clusterFields().contains(v.getNameAsString()));
+            if (matched) {
                 movedFieldDecls.add(fd);
+                for (var v : fd.getVariables()) {
+                    if (req.clusterFields().contains(v.getNameAsString())) {
+                        movedFieldTypes.put(v.getNameAsString(), fd.getCommonType().asString());
+                    }
+                }
             }
         }
         for (MethodDeclaration md : owner.getMethods()) {
@@ -677,37 +697,113 @@ public final class OpenRewriteCompoundRecipes {
         }
         if (movedMethodDecls.isEmpty()) return fail(req.recipe(), "NO_MATCHING_CLUSTER_METHODS");
 
+        boolean springOrCtorInjected = hasSpringOrCtorInjection(owner, req.clusterFields());
+        // Track moved fields still referenced by remaining (unmoved) methods in owner
+        var getterNeeded = new LinkedHashMap<String, String>();
+        for (MethodDeclaration md : owner.getMethods()) {
+            if (req.clusterMethods().contains(md.getNameAsString()) || md.getBody().isEmpty()) continue;
+            var localShadow = new HashSet<String>();
+            md.getParameters().forEach(p -> localShadow.add(p.getNameAsString()));
+            md.getBody().get().findAll(VariableDeclarator.class).forEach(v -> localShadow.add(v.getNameAsString()));
+            for (String mf : movedFieldTypes.keySet()) {
+                if (localShadow.contains(mf)) continue;
+                boolean read = md.getBody().get().findAll(NameExpr.class).stream()
+                        .anyMatch(ne -> ne.getNameAsString().equals(mf)
+                                && !(ne.getParentNode().orElse(null) instanceof AssignExpr ae && ae.getTarget() == ne))
+                        || md.getBody().get().findAll(FieldAccessExpr.class).stream()
+                        .anyMatch(fa -> fa.getScope() instanceof ThisExpr && fa.getNameAsString().equals(mf));
+                if (read) {
+                    getterNeeded.put(mf, movedFieldTypes.get(mf));
+                }
+            }
+        }
+
         // Build new collaborator class
         var newCls = new StringBuilder();
         if (!pkg.isEmpty()) {
             newCls.append("package ").append(pkg).append(";").append(nl).append(nl);
         }
+        boolean hasServiceImport = cu.getImports().stream()
+                .anyMatch(i -> "org.springframework.stereotype.Service".equals(i.getNameAsString()));
         for (var imp : cu.getImports()) {
             newCls.append(imp.toString().strip()).append(nl);
         }
-        if (!cu.getImports().isEmpty()) newCls.append(nl);
+        if (springOrCtorInjected && !hasServiceImport) {
+            newCls.append("import org.springframework.stereotype.Service;").append(nl);
+        }
+        if (!cu.getImports().isEmpty() || springOrCtorInjected) newCls.append(nl);
+        if (springOrCtorInjected) {
+            newCls.append("@Service").append(nl);
+        }
         newCls.append("public class ").append(newClassName).append(" {").append(nl);
+        var ctorInitFields = new LinkedHashMap<String, String>();
         for (FieldDeclaration fd : movedFieldDecls) {
             newCls.append("    ").append(fd.toString().strip()).append(nl);
+            for (var v : fd.getVariables()) {
+                if (v.getInitializer().isEmpty() && (fd.isFinal() || springOrCtorInjected)) {
+                    ctorInitFields.put(v.getNameAsString(), fd.getCommonType().asString());
+                }
+            }
         }
         if (!movedFieldDecls.isEmpty()) newCls.append(nl);
+        if (!ctorInitFields.isEmpty()) {
+            String params = ctorInitFields.entrySet().stream()
+                    .map(e -> e.getValue() + " " + e.getKey())
+                    .collect(Collectors.joining(", "));
+            newCls.append("    public ").append(newClassName).append("(").append(params).append(") {").append(nl);
+            for (String fn : ctorInitFields.keySet()) {
+                newCls.append("        this.").append(fn).append(" = ").append(fn).append(";").append(nl);
+            }
+            newCls.append("    }").append(nl).append(nl);
+        }
         for (MethodDeclaration md : movedMethodDecls) {
             MethodDeclaration copy = md.clone();
             copy.setPrivate(false);
             copy.setPublic(true);
             newCls.append("    ").append(copy.toString().replace("\n", nl + "    ")).append(nl).append(nl);
         }
+        for (var entry : getterNeeded.entrySet()) {
+            String fn = entry.getKey();
+            String ft = entry.getValue();
+            String getterName = getterMethodName(fn, ft);
+            boolean existsInMoved = movedMethodDecls.stream().anyMatch(m -> m.getNameAsString().equals(getterName));
+            if (!existsInMoved) {
+                newCls.append("    public ").append(ft).append(" ").append(getterName).append("() { return ")
+                        .append(fn).append("; }").append(nl).append(nl);
+            }
+        }
         newCls.append("}").append(nl);
 
         // Update original God Class using LexicalPreservingPrinter and wire constructor DI when Spring/ctor-injected
         LexicalPreservingPrinter.setup(cu);
-        boolean springOrCtorInjected = hasSpringOrCtorInjection(owner, req.clusterFields());
         for (FieldDeclaration fd : new ArrayList<>(owner.getFields())) {
             if (fd.getVariables().stream().anyMatch(v -> req.clusterFields().contains(v.getNameAsString()))) {
                 fd.remove();
             }
         }
         if (springOrCtorInjected) {
+            for (ConstructorDeclaration ctor : owner.getConstructors()) {
+                if (ctor.getBody() != null) {
+                    for (Statement st : new ArrayList<>(ctor.getBody().getStatements())) {
+                        if (st instanceof ExpressionStmt es && es.getExpression() instanceof AssignExpr ae) {
+                            String targetField = null;
+                            if (ae.getTarget() instanceof FieldAccessExpr fa && fa.getScope() instanceof ThisExpr) {
+                                targetField = fa.getNameAsString();
+                            } else if (ae.getTarget() instanceof NameExpr ne) {
+                                targetField = ne.getNameAsString();
+                            }
+                            if (targetField != null && movedFieldTypes.containsKey(targetField)) {
+                                st.remove();
+                            }
+                        }
+                    }
+                }
+                for (Parameter p : new ArrayList<>(ctor.getParameters())) {
+                    if (movedFieldTypes.containsKey(p.getNameAsString())) {
+                        p.remove();
+                    }
+                }
+            }
             owner.addField(newClassName, delegateField, Modifier.Keyword.PRIVATE, Modifier.Keyword.FINAL);
             ConstructorDeclaration ctor = owner.getConstructors().stream().findFirst().orElse(null);
             if (ctor == null) {
@@ -732,6 +828,26 @@ public final class OpenRewriteCompoundRecipes {
                 BlockStmt delegBody = new BlockStmt();
                 delegBody.addStatement(ret + delegateField + "." + md.getNameAsString() + "(" + args + ");");
                 md.setBody(delegBody);
+            } else if (!getterNeeded.isEmpty() && md.getBody().isPresent()) {
+                var localShadow = new HashSet<String>();
+                md.getParameters().forEach(p -> localShadow.add(p.getNameAsString()));
+                md.getBody().get().findAll(VariableDeclarator.class).forEach(v -> localShadow.add(v.getNameAsString()));
+                for (FieldAccessExpr fa : new ArrayList<>(md.getBody().get().findAll(FieldAccessExpr.class))) {
+                    String fn = fa.getNameAsString();
+                    if (fa.getScope() instanceof ThisExpr && getterNeeded.containsKey(fn)) {
+                        String gName = getterMethodName(fn, getterNeeded.get(fn));
+                        fa.replace(StaticJavaParser.parseExpression(delegateField + "." + gName + "()"));
+                    }
+                }
+                for (NameExpr ne : new ArrayList<>(md.getBody().get().findAll(NameExpr.class))) {
+                    String fn = ne.getNameAsString();
+                    if (!localShadow.contains(fn) && getterNeeded.containsKey(fn)
+                            && !(ne.getParentNode().orElse(null) instanceof AssignExpr ae && ae.getTarget() == ne)
+                            && !(ne.getParentNode().orElse(null) instanceof FieldAccessExpr)) {
+                        String gName = getterMethodName(fn, getterNeeded.get(fn));
+                        ne.replace(StaticJavaParser.parseExpression(delegateField + "." + gName + "()"));
+                    }
+                }
             }
         }
 
@@ -740,6 +856,11 @@ public final class OpenRewriteCompoundRecipes {
                         new JavaRepairRecipes.FileChange(req.sourcePath(), srcText, printAstPreserving(cu), false),
                         new JavaRepairRecipes.FileChange(newClassPath, "", newCls.toString(), true)),
                 true, "EXTRACTED_CLASS:" + newClassName);
+    }
+
+    private static String getterMethodName(String fieldName, String fieldType) {
+        String cap = Character.toUpperCase(fieldName.charAt(0)) + fieldName.substring(1);
+        return "boolean".equals(fieldType) ? ("is" + cap) : ("get" + cap);
     }
 
     // ─── 6. BREAK_PACKAGE_SCC_CYCLE ───
@@ -766,12 +887,28 @@ public final class OpenRewriteCompoundRecipes {
         String ifaceFqn = callerPkg.isEmpty() ? ifaceName : callerPkg + "." + ifaceName;
         String ifacePath = siblingPath(req.sourcePath(), ifaceName + ".java");
 
-        // Build interface containing public non-static methods of targetClass + referenced imports
+        // Build interface containing public non-static methods of targetClass (preserving type params & throws) + imports
         var sigBuilder = new StringBuilder();
         for (MethodDeclaration md : targetCls.getMethods()) {
             if (md.isPublic() && !md.isStatic()) {
-                sigBuilder.append("    ").append(md.getTypeAsString()).append(" ")
-                        .append(md.getSignature().asString()).append(";").append(nl);
+                sigBuilder.append("    ");
+                if (!md.getTypeParameters().isEmpty()) {
+                    sigBuilder.append(md.getTypeParameters().stream()
+                            .map(Object::toString)
+                            .collect(Collectors.joining(", ", "<", "> ")));
+                }
+                String paramsStr = md.getParameters().stream()
+                        .map(Node::toString)
+                        .collect(Collectors.joining(", "));
+                sigBuilder.append(md.getTypeAsString()).append(" ")
+                        .append(md.getNameAsString()).append("(").append(paramsStr).append(")");
+                if (!md.getThrownExceptions().isEmpty()) {
+                    sigBuilder.append(" throws ")
+                            .append(md.getThrownExceptions().stream()
+                                    .map(ReferenceType::asString)
+                                    .collect(Collectors.joining(", ")));
+                }
+                sigBuilder.append(";").append(nl);
             }
         }
         String sigBlock = sigBuilder.toString();
@@ -794,7 +931,7 @@ public final class OpenRewriteCompoundRecipes {
 
         // Update caller via OpenRewrite 8.87.7 JavaIsoVisitor LST rewrite:
         // replaces type references to targetSimple with ifaceName without corrupting comments, strings, or `new Target()`!
-        String callerAfter = rewriteSccCallerWithOpenRewriteLst(callerText, targetFqn, targetSimple, ifaceName);
+        String callerAfter = rewriteSccCallerWithOpenRewriteLst(callerText, targetFqn, targetSimple, ifaceName, files.values());
 
         // Update target class via JavaParser AST + OpenRewrite LST: import callerPkg.ifaceName (if cross-package)
         // and add `implements ifaceName` strictly on the actual class declaration
@@ -808,7 +945,7 @@ public final class OpenRewriteCompoundRecipes {
                 targetAfter = printAstPreserving(targetCu);
             }
         }
-        targetAfter = addImplementsToClassWithOpenRewriteLst(targetAfter, targetSimple, ifaceName);
+        targetAfter = addImplementsToClassWithOpenRewriteLst(targetAfter, targetSimple, ifaceName, files.values());
 
         return new CompoundOutcome(true, req.recipe(),
                 List.of(
@@ -818,7 +955,424 @@ public final class OpenRewriteCompoundRecipes {
                 true, "BROKE_SCC_CYCLE:" + ifaceName);
     }
 
+    // ─── 7. INLINE_METHOD ───
+
+    private static CompoundOutcome applyInlineMethod(CompoundRequest req, Map<String, String> files) {
+        String srcText = files.get(req.sourcePath());
+        if (srcText == null || srcText.isBlank()) return fail(req.recipe(), "SOURCE_FILE_NOT_FOUND");
+        Optional<CompilationUnit> cuOpt = parse(srcText);
+        if (cuOpt.isEmpty()) return fail(req.recipe(), "SOURCE_PARSE_FAILED");
+        CompilationUnit cu = cuOpt.get();
+        LexicalPreservingPrinter.setup(cu);
+
+        MethodLookup helperLookup = resolveMethodUnique(cu, req.sourceMethodName(), "INLINE_METHOD_NOT_FOUND");
+        if (helperLookup.method() == null || helperLookup.method().getBody().isEmpty()) {
+            return fail(req.recipe(), helperLookup.error());
+        }
+        MethodDeclaration helper = helperLookup.method();
+        ClassOrInterfaceDeclaration owner = helper.findAncestor(ClassOrInterfaceDeclaration.class).orElse(null);
+        if (owner == null) return fail(req.recipe(), "OWNER_CLASS_NOT_FOUND");
+        String helperName = helper.getNameAsString();
+        BlockStmt helperBody = helper.getBody().get();
+
+        boolean recursive = helperBody.findAll(MethodCallExpr.class).stream()
+                .anyMatch(mc -> mc.getNameAsString().equals(helperName)
+                        && mc.getArguments().size() == helper.getParameters().size()
+                        && (mc.getScope().isEmpty() || mc.getScope().get() instanceof ThisExpr));
+        if (recursive) return fail(req.recipe(), "RECURSIVE_INLINE_UNSUPPORTED");
+
+        int callCount = 0;
+        for (MethodDeclaration caller : owner.getMethods()) {
+            if (caller == helper || caller.getBody().isEmpty()) continue;
+            for (MethodCallExpr mc : new ArrayList<>(caller.getBody().get().findAll(MethodCallExpr.class))) {
+                if (mc.getNameAsString().equals(helperName)
+                        && mc.getArguments().size() == helper.getParameters().size()
+                        && (mc.getScope().isEmpty() || mc.getScope().get() instanceof ThisExpr)) {
+                    if (inlineMethodCallSite(mc, helper)) {
+                        callCount++;
+                    } else {
+                        return fail(req.recipe(), "COMPLEX_INLINE_CALL_UNSUPPORTED");
+                    }
+                }
+            }
+        }
+        if (callCount == 0) return fail(req.recipe(), "INLINE_CALL_SITE_NOT_FOUND");
+        helper.remove();
+        String after = printAstPreserving(cu);
+        return new CompoundOutcome(true, req.recipe(),
+                List.of(new JavaRepairRecipes.FileChange(req.sourcePath(), srcText, after, false)),
+                true, "INLINED_METHOD:" + helperName);
+    }
+
+    // ─── 8. MOVE_AND_INLINE_METHOD ───
+
+    private static CompoundOutcome applyMoveAndInlineMethod(CompoundRequest req, Map<String, String> files) {
+        String callerText = files.get(req.sourcePath());
+        String tgtText = files.get(req.targetPath());
+        if (callerText == null || tgtText == null) return fail(req.recipe(), "SOURCE_OR_TARGET_FILE_NOT_FOUND");
+        Optional<CompilationUnit> callerCuOpt = parse(callerText);
+        Optional<CompilationUnit> tgtCuOpt = parse(tgtText);
+        if (callerCuOpt.isEmpty() || tgtCuOpt.isEmpty()) return fail(req.recipe(), "PARSE_FAILED");
+
+        CompilationUnit callerCu = callerCuOpt.get();
+        CompilationUnit tgtCu = tgtCuOpt.get();
+        MethodLookup helperLookup = resolveMethodUnique(tgtCu, req.sourceMethodName(), "TARGET_METHOD_NOT_FOUND");
+        ClassOrInterfaceDeclaration tgtClass = tgtCu.findFirst(ClassOrInterfaceDeclaration.class).orElse(null);
+        if (helperLookup.method() == null || helperLookup.method().getBody().isEmpty() || tgtClass == null) {
+            return fail(req.recipe(), helperLookup.error().isEmpty() ? "TARGET_METHOD_NOT_FOUND" : helperLookup.error());
+        }
+        MethodDeclaration helper = helperLookup.method();
+        String helperName = helper.getNameAsString();
+        String collabField = resolveCollaboratorFieldName(callerCu, tgtClass.getNameAsString(), req.collaboratorFieldName());
+        if (collabField.isEmpty()) return fail(req.recipe(), "COLLABORATOR_FIELD_NOT_FOUND:" + tgtClass.getNameAsString());
+
+        LexicalPreservingPrinter.setup(callerCu);
+        int inlined = 0;
+        for (MethodDeclaration caller : callerCu.findAll(MethodDeclaration.class)) {
+            if (caller.getBody().isEmpty()) continue;
+            for (MethodCallExpr mc : new ArrayList<>(caller.getBody().get().findAll(MethodCallExpr.class))) {
+                if (mc.getNameAsString().equals(helperName)
+                        && mc.getArguments().size() == helper.getParameters().size()
+                        && mc.getScope().isPresent()
+                        && matchesCollaboratorScope(mc.getScope().get(), collabField)) {
+                    if (inlineMethodCallSite(mc, helper)) {
+                        inlined++;
+                    } else {
+                        return fail(req.recipe(), "COMPLEX_MOVE_INLINE_UNSUPPORTED");
+                    }
+                }
+            }
+        }
+        if (inlined == 0) return fail(req.recipe(), "NO_COLLABORATOR_CALL_SITE_FOUND");
+
+        var changes = new ArrayList<JavaRepairRecipes.FileChange>();
+        changes.add(new JavaRepairRecipes.FileChange(req.sourcePath(), callerText, printAstPreserving(callerCu), false));
+
+        // Remove helper from target only if no remaining file references helperName
+        boolean referencedElsewhere = false;
+        for (var e : files.entrySet()) {
+            if (e.getKey().equals(req.sourcePath()) || e.getKey().equals(req.targetPath()) || !e.getKey().endsWith(".java")) {
+                continue;
+            }
+            if (e.getValue().contains(helperName + "(")) {
+                referencedElsewhere = true;
+                break;
+            }
+        }
+        if (!referencedElsewhere) {
+            LexicalPreservingPrinter.setup(tgtCu);
+            helper.remove();
+            changes.add(new JavaRepairRecipes.FileChange(req.targetPath(), tgtText, printAstPreserving(tgtCu), false));
+        }
+        return new CompoundOutcome(true, req.recipe(), changes, true, "MOVED_AND_INLINED:" + helperName);
+    }
+
+    // ─── 9. SPRING_FIX_SELF_INVOCATION_AOP ───
+
+    private static CompoundOutcome applySpringFixSelfInvocationAop(CompoundRequest req, Map<String, String> files) {
+        String srcText = files.get(req.sourcePath());
+        if (srcText == null || srcText.isBlank()) return fail(req.recipe(), "SOURCE_FILE_NOT_FOUND");
+        Optional<CompilationUnit> cuOpt = parse(srcText);
+        if (cuOpt.isEmpty()) return fail(req.recipe(), "SOURCE_PARSE_FAILED");
+        CompilationUnit cu = cuOpt.get();
+        ClassOrInterfaceDeclaration owner = cu.findFirst(ClassOrInterfaceDeclaration.class).orElse(null);
+        if (owner == null) return fail(req.recipe(), "OWNER_CLASS_NOT_FOUND");
+
+        MethodDeclaration targetMethod = null;
+        if (!req.sourceMethodName().isEmpty()) {
+            targetMethod = resolveMethodUnique(cu, req.sourceMethodName(), "TARGET_METHOD_NOT_FOUND").method();
+        } else {
+            for (MethodDeclaration md : owner.getMethods()) {
+                if (hasSpringAopMethodAnnotation(md) && isSelfInvokedIn(owner, md)) {
+                    targetMethod = md;
+                    break;
+                }
+            }
+        }
+        if (targetMethod == null || targetMethod.getBody().isEmpty()) {
+            return fail(req.recipe(), "SELF_INVOKED_AOP_METHOD_NOT_FOUND");
+        }
+        if (!isSelfInvokedIn(owner, targetMethod)) {
+            return fail(req.recipe(), "METHOD_NOT_SELF_INVOKED");
+        }
+
+        String nl = srcText.contains("\r\n") ? "\r\n" : "\n";
+        String pkg = cu.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
+        String delegateName = req.targetClassName().isEmpty()
+                ? (owner.getNameAsString() + "AopDelegate") : req.targetClassName();
+        String delegatePath = req.targetPath().isEmpty()
+                ? siblingPath(req.sourcePath(), delegateName + ".java") : req.targetPath();
+        String delegateField = req.collaboratorFieldName().isEmpty()
+                ? Character.toLowerCase(delegateName.charAt(0)) + delegateName.substring(1) : req.collaboratorFieldName();
+        String methodName = targetMethod.getNameAsString();
+
+        var newCls = new StringBuilder();
+        if (!pkg.isEmpty()) newCls.append("package ").append(pkg).append(";").append(nl).append(nl);
+        boolean hasServiceImport = cu.getImports().stream()
+                .anyMatch(i -> "org.springframework.stereotype.Service".equals(i.getNameAsString()));
+        for (var imp : cu.getImports()) {
+            newCls.append(imp.toString().strip()).append(nl);
+        }
+        if (!hasServiceImport) newCls.append("import org.springframework.stereotype.Service;").append(nl);
+        newCls.append(nl).append("@Service").append(nl);
+        newCls.append("public class ").append(delegateName).append(" {").append(nl);
+        MethodDeclaration moved = targetMethod.clone();
+        moved.setPrivate(false);
+        moved.setPublic(true);
+        newCls.append("    ").append(moved.toString().replace("\n", nl + "    ")).append(nl);
+        newCls.append("}").append(nl);
+
+        LexicalPreservingPrinter.setup(cu);
+        int arity = targetMethod.getParameters().size();
+        for (MethodDeclaration caller : owner.getMethods()) {
+            if (caller == targetMethod || caller.getBody().isEmpty()) continue;
+            for (MethodCallExpr mc : caller.getBody().get().findAll(MethodCallExpr.class)) {
+                if (mc.getNameAsString().equals(methodName) && mc.getArguments().size() == arity
+                        && (mc.getScope().isEmpty() || mc.getScope().get() instanceof ThisExpr)) {
+                    mc.setScope(new NameExpr(delegateField));
+                }
+            }
+        }
+        owner.addField(delegateName, delegateField, Modifier.Keyword.PRIVATE, Modifier.Keyword.FINAL);
+        ConstructorDeclaration ctor = owner.getConstructors().stream().findFirst().orElse(null);
+        if (ctor == null) {
+            ctor = owner.addConstructor(Modifier.Keyword.PUBLIC);
+        }
+        if (ctor.getParameters().stream().noneMatch(p -> p.getNameAsString().equals(delegateField))) {
+            ctor.addParameter(delegateName, delegateField);
+            ctor.getBody().addStatement("this." + delegateField + " = " + delegateField + ";");
+        }
+        targetMethod.remove();
+
+        return new CompoundOutcome(true, req.recipe(),
+                List.of(
+                        new JavaRepairRecipes.FileChange(req.sourcePath(), srcText, printAstPreserving(cu), false),
+                        new JavaRepairRecipes.FileChange(delegatePath, "", newCls.toString(), true)),
+                true, "EXTRACTED_AOP_DELEGATE:" + delegateName);
+    }
+
+    // ─── 10. INTRODUCE_PARAMETER_OBJECT ───
+
+    private static CompoundOutcome applyIntroduceParameterObject(CompoundRequest req, Map<String, String> files) {
+        String srcText = files.get(req.sourcePath());
+        if (srcText == null || srcText.isBlank()) return fail(req.recipe(), "SOURCE_FILE_NOT_FOUND");
+        Optional<CompilationUnit> cuOpt = parse(srcText);
+        if (cuOpt.isEmpty()) return fail(req.recipe(), "SOURCE_PARSE_FAILED");
+        CompilationUnit cu = cuOpt.get();
+        ClassOrInterfaceDeclaration owner = cu.findFirst(ClassOrInterfaceDeclaration.class).orElse(null);
+        if (owner == null) return fail(req.recipe(), "OWNER_CLASS_NOT_FOUND");
+
+        MethodDeclaration target = null;
+        if (!req.sourceMethodName().isEmpty()) {
+            target = resolveMethodUnique(cu, req.sourceMethodName(), "TARGET_METHOD_NOT_FOUND").method();
+        } else {
+            for (MethodDeclaration md : owner.getMethods()) {
+                if (md.getParameters().size() >= 4 && md.getBody().isPresent()) {
+                    target = md;
+                    break;
+                }
+            }
+        }
+        if (target == null || target.getBody().isEmpty() || target.getParameters().size() < 2) {
+            return fail(req.recipe(), "ELIGIBLE_PARAMETER_LIST_NOT_FOUND");
+        }
+        if (req.sourceMethodName().isEmpty() && target.getParameters().size() < 4) {
+            return fail(req.recipe(), "PARAMETER_COUNT_BELOW_THRESHOLD");
+        }
+
+        String methodName = target.getNameAsString();
+        String capMethod = Character.toUpperCase(methodName.charAt(0)) + methodName.substring(1);
+        String recordName = req.targetClassName().isEmpty() ? (capMethod + "Request") : req.targetClassName();
+        String paramVar = req.collaboratorFieldName().isEmpty() ? "request" : req.collaboratorFieldName();
+        List<Parameter> origParams = List.copyOf(target.getParameters());
+        int arity = origParams.size();
+        Set<String> paramNames = origParams.stream().map(Parameter::getNameAsString).collect(Collectors.toCollection(LinkedHashSet::new));
+
+        String recordComponents = origParams.stream()
+                .map(p -> p.getTypeAsString() + " " + p.getNameAsString())
+                .collect(Collectors.joining(", "));
+        String nl = srcText.contains("\r\n") ? "\r\n" : "\n";
+        String pkg = cu.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
+
+        LexicalPreservingPrinter.setup(cu);
+        if (req.targetPath().isEmpty()) {
+            var recRes = new JavaParser(new ParserConfiguration()
+                    .setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21))
+                    .parseBodyDeclaration("public record " + recordName + "(" + recordComponents + ") {}");
+            if (recRes.isSuccessful() && recRes.getResult().isPresent()) {
+                owner.addMember(recRes.getResult().get());
+            } else {
+                return fail(req.recipe(), "RECORD_DECLARATION_PARSE_FAILED");
+            }
+        }
+
+        // Rewrite parameter reads inside target body to paramVar.<param>()
+        for (NameExpr ne : new ArrayList<>(target.getBody().get().findAll(NameExpr.class))) {
+            String pn = ne.getNameAsString();
+            if (paramNames.contains(pn)
+                    && !(ne.getParentNode().orElse(null) instanceof FieldAccessExpr)
+                    && !(ne.getParentNode().orElse(null) instanceof AssignExpr ae && ae.getTarget() == ne)) {
+                ne.replace(StaticJavaParser.parseExpression(paramVar + "." + pn + "()"));
+            }
+        }
+        for (Parameter p : new ArrayList<>(target.getParameters())) {
+            p.remove();
+        }
+        target.addParameter(recordName, paramVar);
+
+        // Update matching calls within same CU to wrap args into new <RecordName>(...)
+        for (MethodDeclaration caller : owner.getMethods()) {
+            if (caller == target || caller.getBody().isEmpty()) continue;
+            for (MethodCallExpr mc : new ArrayList<>(caller.getBody().get().findAll(MethodCallExpr.class))) {
+                if (mc.getNameAsString().equals(methodName) && mc.getArguments().size() == arity) {
+                    String argsJoined = mc.getArguments().stream().map(Node::toString).collect(Collectors.joining(", "));
+                    mc.setArguments(new com.github.javaparser.ast.NodeList<>(
+                            StaticJavaParser.parseExpression("new " + recordName + "(" + argsJoined + ")")));
+                }
+            }
+        }
+
+        var changes = new ArrayList<JavaRepairRecipes.FileChange>();
+        changes.add(new JavaRepairRecipes.FileChange(req.sourcePath(), srcText, printAstPreserving(cu), false));
+        if (!req.targetPath().isEmpty()) {
+            var recSrc = new StringBuilder();
+            if (!pkg.isEmpty()) recSrc.append("package ").append(pkg).append(";").append(nl).append(nl);
+            recSrc.append("public record ").append(recordName).append("(").append(recordComponents).append(") {}").append(nl);
+            changes.add(new JavaRepairRecipes.FileChange(req.targetPath(), "", recSrc.toString(), true));
+        }
+        return new CompoundOutcome(true, req.recipe(), changes, true, "INTRODUCED_PARAMETER_OBJECT:" + recordName);
+    }
+
+    private static boolean hasSpringAopMethodAnnotation(MethodDeclaration md) {
+        for (var ann : md.getAnnotations()) {
+            String n = ann.getNameAsString();
+            if (n.endsWith("Transactional") || n.endsWith("Cacheable") || n.endsWith("Async") || n.endsWith("Retryable")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSelfInvokedIn(ClassOrInterfaceDeclaration owner, MethodDeclaration target) {
+        String name = target.getNameAsString();
+        int arity = target.getParameters().size();
+        for (MethodDeclaration md : owner.getMethods()) {
+            if (md == target || md.getBody().isEmpty()) continue;
+            for (MethodCallExpr mc : md.getBody().get().findAll(MethodCallExpr.class)) {
+                if (mc.getNameAsString().equals(name) && mc.getArguments().size() == arity
+                        && (mc.getScope().isEmpty() || mc.getScope().get() instanceof ThisExpr)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean inlineMethodCallSite(MethodCallExpr call, MethodDeclaration helper) {
+        BlockStmt body = helper.getBody().orElse(null);
+        if (body == null || body.getStatements().isEmpty()) return false;
+        var stmts = body.getStatements();
+        if (call.getArguments().size() != helper.getParameters().size()) return false;
+        var argByParam = new LinkedHashMap<String, Expression>();
+        for (int i = 0; i < helper.getParameters().size(); i++) {
+            argByParam.put(helper.getParameters().get(i).getNameAsString(), call.getArguments().get(i));
+        }
+        if (stmts.size() == 1 && stmts.get(0) instanceof ReturnStmt rs && rs.getExpression().isPresent()) {
+            Expression exprCopy = rs.getExpression().get().clone();
+            substituteParamExprs(exprCopy, argByParam);
+            Node callParent = call.getParentNode().orElse(null);
+            if (exprCopy instanceof BinaryExpr && (callParent instanceof BinaryExpr || callParent instanceof UnaryExpr)) {
+                call.replace(new EnclosedExpr(exprCopy));
+            } else {
+                call.replace(exprCopy);
+            }
+            return true;
+        }
+        // Multi-statement void helper directly inside ExpressionStmt
+        Optional<Node> parent = call.getParentNode();
+        if ("void".equals(helper.getTypeAsString())
+                && parent.isPresent() && parent.get() instanceof ExpressionStmt es
+                && es.getParentNode().orElse(null) instanceof BlockStmt callerBlock) {
+            int idx = callerBlock.getStatements().indexOf(es);
+            if (idx < 0) return false;
+            var replacements = new ArrayList<Statement>();
+            for (Statement st : stmts) {
+                Statement copy = st.clone();
+                substituteParamExprs(copy, argByParam);
+                replacements.add(copy);
+            }
+            callerBlock.getStatements().remove(idx);
+            for (int i = replacements.size() - 1; i >= 0; i--) {
+                callerBlock.getStatements().add(idx, replacements.get(i));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static void substituteParamExprs(Node root, Map<String, Expression> argByParam) {
+        for (NameExpr ne : new ArrayList<>(root.findAll(NameExpr.class))) {
+            Expression replacement = argByParam.get(ne.getNameAsString());
+            if (replacement != null
+                    && !(ne.getParentNode().orElse(null) instanceof FieldAccessExpr)) {
+                Expression copy = replacement.clone();
+                if (copy instanceof BinaryExpr && ne.getParentNode().orElse(null) instanceof BinaryExpr) {
+                    copy = new EnclosedExpr(copy);
+                }
+                ne.replace(copy);
+            }
+        }
+    }
+
     // ─── Helpers & OpenRewrite 8.87.7 LST Verifier ───
+
+    private static volatile List<java.nio.file.Path> cachedRuntimeClasspath;
+
+    private static org.openrewrite.java.JavaParser createOpenRewriteParser() {
+        try {
+            List<java.nio.file.Path> cp = cachedRuntimeClasspath;
+            if (cp == null) {
+                cp = List.copyOf(org.openrewrite.java.JavaParser.runtimeClasspath());
+                cachedRuntimeClasspath = cp;
+            }
+            if (!cp.isEmpty()) {
+                return org.openrewrite.java.JavaParser.fromJavaVersion().classpath(cp).build();
+            }
+        } catch (RuntimeException | LinkageError ignored) {
+            cachedRuntimeClasspath = List.of();
+        }
+        return org.openrewrite.java.JavaParser.fromJavaVersion().build();
+    }
+
+    private static Optional<J.CompilationUnit> parsePrimaryWithContext(
+            String primarySource, String primarySimpleClassName, Collection<String> contextSources, ExecutionContext ctx) {
+        var allSources = new ArrayList<String>();
+        allSources.add(primarySource);
+        if (contextSources != null) {
+            for (String s : contextSources) {
+                if (s != null && !s.isBlank() && !s.equals(primarySource)) {
+                    if (primarySimpleClassName != null && !primarySimpleClassName.isBlank()
+                            && s.contains("class " + primarySimpleClassName)) {
+                        continue;
+                    }
+                    allSources.add(s);
+                    if (allSources.size() >= 17) break;
+                }
+            }
+        }
+        org.openrewrite.java.JavaParser parser = createOpenRewriteParser();
+        List<SourceFile> parsed = parser.parse(ctx, allSources.toArray(String[]::new)).toList();
+        for (SourceFile sf : parsed) {
+            if (sf instanceof J.CompilationUnit cu) {
+                if (primarySimpleClassName == null || primarySimpleClassName.isBlank()
+                        || cu.getClasses().stream().anyMatch(cd -> primarySimpleClassName.equals(cd.getSimpleName()))) {
+                    return Optional.of(cu);
+                }
+            }
+        }
+        return parsed.isEmpty() || !(parsed.getFirst() instanceof J.CompilationUnit cu)
+                ? Optional.empty() : Optional.of(cu);
+    }
 
     private static boolean verifyOpenRewriteLst(List<JavaRepairRecipes.FileChange> changes) {
         var sources = new ArrayList<String>();
@@ -829,7 +1383,7 @@ public final class OpenRewriteCompoundRecipes {
         }
         if (sources.isEmpty()) return true;
         try {
-            org.openrewrite.java.JavaParser parser = org.openrewrite.java.JavaParser.fromJavaVersion().build();
+            org.openrewrite.java.JavaParser parser = createOpenRewriteParser();
             ExecutionContext ctx = new InMemoryExecutionContext(t -> {});
             List<SourceFile> parsed = parser.parse(ctx, sources.toArray(String[]::new)).toList();
             if (parsed.size() != sources.size()) return false;
@@ -1064,14 +1618,19 @@ public final class OpenRewriteCompoundRecipes {
             String oldMethodName,
             String newMethodName,
             int expectedArity,
-            Set<String> allowedReceiverTypes) {
+            Set<String> allowedReceiverTypes,
+            Collection<String> contextSources) {
         try {
-            org.openrewrite.java.JavaParser parser = org.openrewrite.java.JavaParser.fromJavaVersion().build();
             ExecutionContext ctx = new InMemoryExecutionContext(t -> {});
-            List<SourceFile> parsed = parser.parse(ctx, javaSource).toList();
-            if (parsed.size() != 1 || !(parsed.getFirst() instanceof J.CompilationUnit cu)) {
+            String primarySimple = parse(javaSource)
+                    .flatMap(u -> u.findFirst(ClassOrInterfaceDeclaration.class))
+                    .map(ClassOrInterfaceDeclaration::getNameAsString)
+                    .orElse("");
+            Optional<J.CompilationUnit> cuOpt = parsePrimaryWithContext(javaSource, primarySimple, contextSources, ctx);
+            if (cuOpt.isEmpty()) {
                 return javaSource;
             }
+            J.CompilationUnit cu = cuOpt.get();
             // Collect declared variable/field/parameter simple types inside this compilation unit
             var varSimpleTypes = new HashMap<String, String>();
             new JavaIsoVisitor<ExecutionContext>() {
@@ -1116,14 +1675,18 @@ public final class OpenRewriteCompoundRecipes {
      * {@link JavaIsoVisitor}, preserving comments, strings, and {@code new targetSimple(...)} constructor sites.
      */
     private static String rewriteSccCallerWithOpenRewriteLst(
-            String callerSource, String targetFqn, String targetSimple, String ifaceName) {
+            String callerSource, String targetFqn, String targetSimple, String ifaceName, Collection<String> contextSources) {
         try {
-            org.openrewrite.java.JavaParser parser = org.openrewrite.java.JavaParser.fromJavaVersion().build();
             ExecutionContext ctx = new InMemoryExecutionContext(t -> {});
-            List<SourceFile> parsed = parser.parse(ctx, callerSource).toList();
-            if (parsed.size() != 1 || !(parsed.getFirst() instanceof J.CompilationUnit cu)) {
+            String callerSimple = parse(callerSource)
+                    .flatMap(u -> u.findFirst(ClassOrInterfaceDeclaration.class))
+                    .map(ClassOrInterfaceDeclaration::getNameAsString)
+                    .orElse("");
+            Optional<J.CompilationUnit> cuOpt = parsePrimaryWithContext(callerSource, callerSimple, contextSources, ctx);
+            if (cuOpt.isEmpty()) {
                 return callerSource;
             }
+            J.CompilationUnit cu = cuOpt.get();
             boolean[] retainedConcreteNew = new boolean[]{false};
             J rewritten = new JavaIsoVisitor<ExecutionContext>() {
                 @Override
@@ -1190,14 +1753,14 @@ public final class OpenRewriteCompoundRecipes {
 
     /** Adds {@code implements ifaceName} cleanly on the target {@code J.ClassDeclaration} via OpenRewrite LST. */
     private static String addImplementsToClassWithOpenRewriteLst(
-            String targetSource, String targetSimple, String ifaceName) {
+            String targetSource, String targetSimple, String ifaceName, Collection<String> contextSources) {
         try {
-            org.openrewrite.java.JavaParser parser = org.openrewrite.java.JavaParser.fromJavaVersion().build();
             ExecutionContext ctx = new InMemoryExecutionContext(t -> {});
-            List<SourceFile> parsed = parser.parse(ctx, targetSource).toList();
-            if (parsed.size() != 1 || !(parsed.getFirst() instanceof J.CompilationUnit cu)) {
+            Optional<J.CompilationUnit> cuOpt = parsePrimaryWithContext(targetSource, targetSimple, contextSources, ctx);
+            if (cuOpt.isEmpty()) {
                 return targetSource;
             }
+            J.CompilationUnit cu = cuOpt.get();
             J rewritten = new JavaIsoVisitor<ExecutionContext>() {
                 @Override
                 public J.ClassDeclaration visitClassDeclaration(J.ClassDeclaration cd, ExecutionContext c) {

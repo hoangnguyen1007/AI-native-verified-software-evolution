@@ -48,7 +48,8 @@ public final class AstRefactoringPurityVerifier {
         MOVE_AND_RENAME_METHOD,
         MOVE_AND_INLINE_METHOD,
         EXTRACT_CLASS,
-        BREAK_SCC_CYCLE
+        BREAK_SCC_CYCLE,
+        GENERAL_PATCH
     }
 
     /** Specification of the intended refactoring scope for Dual-Gate verification. */
@@ -126,6 +127,183 @@ public final class AstRefactoringPurityVerifier {
                     ? CanonicalJson.sha256(List.of(VERSION, passed, intentPassed, purityPassed,
                     openRewriteLstValid, hollowStubDetected, kind.name(), violations, outOfScopeMutations))
                     : digest;
+        }
+    }
+
+    /**
+     * Verifies a general (non-refactoring-spec) Java patch for AST parsability, non-empty semantic change,
+     * zero newly introduced hollow/stub methods, and OpenRewrite 8.87.7 LST parse validity.
+     */
+    public static VerificationResult verifyGeneralPatch(
+            Map<String, String> beforeFiles,
+            Map<String, String> afterFiles) {
+        var normBefore = normalizeMap(beforeFiles);
+        var normAfter = normalizeMap(afterFiles);
+
+        var violations = new ArrayList<String>();
+        var beforeCus = new TreeMap<String, CompilationUnit>();
+        var afterCus = new TreeMap<String, CompilationUnit>();
+        for (var e : normBefore.entrySet()) {
+            if (!e.getKey().endsWith(".java")) continue;
+            parseJava(e.getValue()).ifPresentOrElse(
+                    cu -> beforeCus.put(e.getKey(), cu),
+                    () -> violations.add("BEFORE_PARSE_ERROR:" + e.getKey()));
+        }
+        for (var e : normAfter.entrySet()) {
+            if (!e.getKey().endsWith(".java")) continue;
+            parseJava(e.getValue()).ifPresentOrElse(
+                    cu -> afterCus.put(e.getKey(), cu),
+                    () -> violations.add("AFTER_PARSE_ERROR:" + e.getKey()));
+        }
+
+        boolean lstValid = validateOpenRewriteLst(normAfter, violations);
+        boolean[] hollowFlag = new boolean[]{false};
+        boolean anyChange = false;
+
+        var allPaths = new TreeSet<String>();
+        allPaths.addAll(beforeCus.keySet());
+        allPaths.addAll(afterCus.keySet());
+        for (String path : allPaths) {
+            CompilationUnit before = beforeCus.get(path);
+            CompilationUnit after = afterCus.get(path);
+            if (after == null) continue;
+            if (before == null) {
+                anyChange = true;
+            } else if (!before.toString().equals(after.toString())) {
+                anyChange = true;
+            }
+            var beforeHollowKeys = new HashSet<String>();
+            if (before != null) {
+                for (MethodDeclaration bmd : before.findAll(MethodDeclaration.class)) {
+                    if (isHollowStubMethod(bmd)) {
+                        beforeHollowKeys.add(enclosingTypeKey(bmd) + "#" + bmd.getSignature().asString());
+                    }
+                }
+            }
+            for (MethodDeclaration amd : after.findAll(MethodDeclaration.class)) {
+                String mKey = enclosingTypeKey(amd) + "#" + amd.getSignature().asString();
+                if (!beforeHollowKeys.contains(mKey) && isHollowStubMethod(amd)) {
+                    String beforeNorm = before == null ? null : indexNormalizedMethods(before).get(mKey);
+                    if (!Objects.equals(beforeNorm, normalizedMethodEntry(amd))) {
+                        hollowFlag[0] = true;
+                        violations.add("HOLLOW_STUB_DETECTED:" + path + "#" + amd.getNameAsString());
+                    }
+                }
+            }
+        }
+        if (allPaths.isEmpty()) {
+            violations.add("AST_PURITY_NO_JAVA_FILES");
+        } else if (!anyChange) {
+            violations.add("AST_NO_EFFECTIVE_CHANGE");
+        }
+
+        boolean intentPassed = violations.stream().noneMatch(v ->
+                v.startsWith("BEFORE_PARSE_ERROR") || v.startsWith("AFTER_PARSE_ERROR")
+                        || v.startsWith("HOLLOW_STUB") || v.equals("AST_PURITY_NO_JAVA_FILES")
+                        || v.equals("AST_NO_EFFECTIVE_CHANGE"));
+        boolean purityPassed = intentPassed;
+        boolean passed = intentPassed && purityPassed && lstValid && !hollowFlag[0];
+        return new VerificationResult(
+                VERSION, passed, intentPassed, purityPassed, lstValid, hollowFlag[0],
+                RefactoringKind.GENERAL_PATCH, violations, List.of(), null);
+    }
+
+    /**
+     * Applies a standard unified diff onto captured {@code beforeFiles} in memory (zero host I/O).
+     */
+    public static Map<String, String> applyUnifiedPatch(Map<String, String> beforeFiles, String unifiedPatch) {
+        var result = new TreeMap<>(normalizeMap(beforeFiles));
+        if (unifiedPatch == null || unifiedPatch.isBlank()) {
+            return result;
+        }
+        String[] lines = unifiedPatch.split("\\R", -1);
+        String oldPath = null;
+        String newPath = null;
+        var hunks = new ArrayList<List<String>>();
+        List<String> currentHunk = null;
+
+        for (int i = 0; i < lines.length; i++) {
+            String line = lines[i];
+            if (line.startsWith("--- ")) {
+                if (newPath != null && !hunks.isEmpty()) {
+                    applyFileHunks(result, oldPath, newPath, hunks);
+                }
+                hunks.clear();
+                currentHunk = null;
+                oldPath = parseDiffPath(line.substring(4));
+            } else if (line.startsWith("+++ ")) {
+                newPath = parseDiffPath(line.substring(4));
+            } else if (line.startsWith("@@ ") && line.contains(" @@")) {
+                currentHunk = new ArrayList<>();
+                currentHunk.add(line);
+                hunks.add(currentHunk);
+            } else if (currentHunk != null && (line.startsWith(" ") || line.startsWith("+") || line.startsWith("-") || line.startsWith("\\"))) {
+                currentHunk.add(line);
+            }
+        }
+        if (newPath != null && !hunks.isEmpty()) {
+            applyFileHunks(result, oldPath, newPath, hunks);
+        }
+        return result;
+    }
+
+    private static String parseDiffPath(String raw) {
+        String s = raw == null ? "" : raw.strip();
+        int tab = s.indexOf('\t');
+        if (tab >= 0) s = s.substring(0, tab).strip();
+        if ("/dev/null".equals(s)) return "";
+        if (s.startsWith("a/") || s.startsWith("b/")) s = s.substring(2);
+        return normalizePath(s);
+    }
+
+    private static void applyFileHunks(
+            Map<String, String> files,
+            String oldPath,
+            String newPath,
+            List<List<String>> hunks) {
+        String baseText = !oldPath.isEmpty() ? files.getOrDefault(oldPath, "") : "";
+        var outLines = new ArrayList<>(Arrays.asList(baseText.isEmpty() ? new String[0] : baseText.split("\n", -1)));
+        int offset = 0;
+        for (List<String> hunk : hunks) {
+            String header = hunk.getFirst();
+            int oldStart = parseHunkOldStart(header);
+            int idx = Math.max(0, (oldStart <= 0 ? 0 : oldStart - 1) + offset);
+            for (int j = 1; j < hunk.size(); j++) {
+                String dl = hunk.get(j);
+                if (dl.startsWith("\\")) continue;
+                char op = dl.charAt(0);
+                String body = dl.substring(1);
+                if (op == ' ') {
+                    if (idx < outLines.size()) idx++;
+                } else if (op == '-') {
+                    if (idx < outLines.size()) {
+                        outLines.remove(idx);
+                        offset--;
+                    }
+                } else if (op == '+') {
+                    int insertAt = Math.min(idx, outLines.size());
+                    outLines.add(insertAt, body);
+                    idx = insertAt + 1;
+                    offset++;
+                }
+            }
+        }
+        if (newPath.isEmpty()) {
+            if (!oldPath.isEmpty()) files.remove(oldPath);
+        } else {
+            files.put(newPath, String.join("\n", outLines));
+        }
+    }
+
+    private static int parseHunkOldStart(String header) {
+        int minus = header.indexOf('-');
+        if (minus < 0) return 1;
+        int end = minus + 1;
+        while (end < header.length() && Character.isDigit(header.charAt(end))) end++;
+        try {
+            return Integer.parseInt(header.substring(minus + 1, end));
+        } catch (NumberFormatException e) {
+            return 1;
         }
     }
 
@@ -363,6 +541,7 @@ public final class AstRefactoringPurityVerifier {
                     violations.add("INTENT_SCC_TARGET_NOT_INTERFACE:" + spec.targetPath());
                 }
             }
+            case GENERAL_PATCH -> {}
         }
         return violations.size() == startViolations;
     }

@@ -234,4 +234,141 @@ class PassiveGeneratedStubSynthesizerTest {
         assertTrue(gap.limitations().contains("trustTier=SYNTHETIC_GENERATED_PASSIVE"));
         assertTrue(gap.limitations().contains("stub=p.FooMapperImpl"));
     }
+
+    @Test
+    void springDataServletSuperBuilderDelegateAndMapStructUsesProducePassiveStubsWithCapabilities() {
+        String superCode = """
+                package com.acme.dto;
+                import lombok.experimental.SuperBuilder;
+                import lombok.experimental.Delegate;
+                class BaseEntity {
+                    private String createdBy;
+                }
+                interface HelperOps {
+                    String formatTag(String raw);
+                }
+                @SuperBuilder
+                class ChildEntity extends BaseEntity {
+                    private int sequence;
+                    @Delegate
+                    private HelperOps ops;
+                }
+                """;
+        CompilationUnit superCu = new JavaParser().parse(superCode).getResult().orElseThrow();
+        var descriptors = PassiveGeneratedStubSynthesizer.synthesizeLombokMemberDescriptors(superCu);
+        assertTrue(descriptors.stream().allMatch(d -> d.trustTier() == TrustTier.SYNTHETIC_GENERATED_PASSIVE));
+        assertTrue(descriptors.stream().anyMatch(d -> d.ownerFqn().equals("com.acme.dto.ChildEntity")
+                && d.annotationName().equals("SuperBuilder") && d.memberName().equals("builder")));
+        assertTrue(descriptors.stream().anyMatch(d -> d.ownerFqn().equals("com.acme.dto.ChildEntity")
+                && d.annotationName().equals("SuperBuilder") && d.memberName().equals("toBuilder")));
+        assertTrue(descriptors.stream().anyMatch(d -> d.ownerFqn().equals("com.acme.dto.ChildEntity")
+                && d.annotationName().equals("Delegate") && d.memberName().equals("formatTag")
+                && d.memberKind().equals("METHOD")));
+
+        var files = new LinkedHashMap<String, String>();
+        files.put("org/mapstruct/Mapper.java", "package org.mapstruct; public @interface Mapper { String componentModel() default \"\"; Class<?>[] uses() default {}; }");
+        files.put("lombok/experimental/SuperBuilder.java", "package lombok.experimental; public @interface SuperBuilder {}");
+        files.put("com/acme/repo/AccountEntity.java", "package com.acme.repo; public class AccountEntity { public Long id; }");
+        files.put("com/acme/repo/AccountRepository.java", """
+                package com.acme.repo;
+                import org.springframework.data.jpa.repository.JpaRepository;
+                import org.springframework.data.repository.reactive.ReactiveCrudRepository;
+                public interface AccountRepository extends JpaRepository<AccountEntity, Long> {}
+                interface ReactiveAccountRepository extends ReactiveCrudRepository<AccountEntity, Long> {}
+                """);
+        files.put("com/acme/web/ServletBridge.java", """
+                package com.acme.web;
+                import jakarta.servlet.http.HttpServletRequest;
+                import jakarta.servlet.http.HttpServletResponse;
+                public class ServletBridge {
+                    public String handle(HttpServletRequest req, HttpServletResponse resp) {
+                        resp.setStatus(200);
+                        return req.getMethod() + req.getSession().getId();
+                    }
+                }
+                """);
+        files.put("com/acme/dto/ParentDto.java", """
+                package com.acme.dto;
+                import lombok.experimental.SuperBuilder;
+                @SuperBuilder
+                public class ParentDto { String tenantId; }
+                """);
+        files.put("com/acme/dto/ChildDto.java", """
+                package com.acme.dto;
+                import lombok.experimental.SuperBuilder;
+                @SuperBuilder
+                public class ChildDto extends ParentDto { String code; }
+                """);
+        files.put("com/acme/map/DateHelper.java", "package com.acme.map; public class DateHelper { public String iso(String s) { return s; } }");
+        files.put("com/acme/map/AccountMapper.java", """
+                package com.acme.map;
+                import org.mapstruct.Mapper;
+                @Mapper(componentModel = "spring", uses = {DateHelper.class})
+                public interface AccountMapper {
+                    String map(String raw);
+                }
+                """);
+        files.put("com/acme/UseGenerated.java", """
+                package com.acme;
+                import com.acme.dto.ChildDto;
+                import com.acme.dto.ChildDtoBuilder;
+                import com.acme.map.AccountMapper;
+                import com.acme.map.AccountMapperImpl;
+                public class UseGenerated {
+                    public String exec() {
+                        ChildDtoBuilder b = new ChildDtoBuilder().tenantId("t1").code("c1");
+                        AccountMapper m = new AccountMapperImpl();
+                        return m.map("x") + String.valueOf(b);
+                    }
+                }
+                """);
+
+        var jp = new JavaParser();
+        var req = TestInputs.request(files, List.of());
+        var env = new ResolutionEnvironment(req);
+        var synth = new PassiveGeneratedStubSynthesizer();
+        for (var entry : files.entrySet()) {
+            jp.parse(entry.getValue()).getResult().ifPresent(synth::observeUnit);
+        }
+        synth.populate(req, env, jp);
+
+        assertTrue(synth.synthesizedStubs().stream().anyMatch(s ->
+                s.generator() == PassiveGeneratedStubSynthesizer.GeneratorKind.SPRING_DATA_JPA
+                        && s.qualifiedName().equals("org.springframework.data.jpa.repository.JpaRepository")
+                        && s.trustTier() == TrustTier.SYNTHETIC_GENERATED_PASSIVE));
+        assertTrue(synth.synthesizedStubs().stream().anyMatch(s ->
+                s.generator() == PassiveGeneratedStubSynthesizer.GeneratorKind.SPRING_DATA_JPA
+                        && s.qualifiedName().equals("org.springframework.data.repository.reactive.ReactiveCrudRepository")));
+        assertTrue(synth.synthesizedStubs().stream().anyMatch(s ->
+                s.generator() == PassiveGeneratedStubSynthesizer.GeneratorKind.SERVLET
+                        && s.qualifiedName().equals("jakarta.servlet.http.HttpServletRequest")));
+        assertTrue(synth.synthesizedStubs().stream().anyMatch(s ->
+                s.generator() == PassiveGeneratedStubSynthesizer.GeneratorKind.SERVLET
+                        && s.qualifiedName().equals("jakarta.servlet.http.HttpServletResponse")));
+        assertTrue(synth.synthesizedStubs().stream().anyMatch(s ->
+                s.generator() == PassiveGeneratedStubSynthesizer.GeneratorKind.LOMBOK
+                        && s.qualifiedName().equals("com.acme.dto.ChildDtoBuilder")
+                        && s.javaSource().contains("tenantId(") && s.javaSource().contains("code(")),
+                "Expected @SuperBuilder stub to inherit ParentDto fields");
+        assertTrue(synth.synthesizedStubs().stream().anyMatch(s ->
+                s.generator() == PassiveGeneratedStubSynthesizer.GeneratorKind.MAPSTRUCT
+                        && s.qualifiedName().equals("com.acme.map.AccountMapperImpl")
+                        && s.javaSource().contains("DateHelper")),
+                "Expected MapStruct stub to record @Mapper(uses = ...) dependencies");
+
+        CapabilityGapRecord gap = synth.toCapabilityGap(
+                EvidenceContext.forSnapshot(new SnapshotIdentity("snapshot:" + ContentDigest.sha256Utf8("snap2").value())),
+                TestInputs.MODULE.identity());
+        assertEquals(PassiveGeneratedStubSynthesizer.REASON_CODE, gap.reasonCode());
+        assertTrue(gap.limitations().contains("trustTier=SYNTHETIC_GENERATED_PASSIVE"));
+
+        // Full frontend pass verifies replay determinism and zero canonical stub leakage
+        var frontend = new JavaParserFrontend();
+        FrontendResult first = frontend.analyze(req);
+        FrontendResult replay = frontend.analyze(req);
+        assertEquals(first, replay);
+        assertTrue(first.declarations().stream().noneMatch(d ->
+                d.entity().canonicalName().contains("ChildDtoBuilder")
+                        || d.entity().canonicalName().contains("AccountMapperImpl")));
+    }
 }

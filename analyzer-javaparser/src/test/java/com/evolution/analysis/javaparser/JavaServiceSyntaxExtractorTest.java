@@ -902,4 +902,47 @@ class JavaServiceSyntaxExtractorTest {
         assertTrue(wrapperAmqp.stream().anyMatch(f -> "ex.gamma".equals(f.attributes().get("exchange"))
                 && "true".equals(f.attributes().get("dynamicRoutingKey"))));
     }
+
+    @Test
+    void extractsWebFluxRouterFunctionsStaticAndBuilderWithNestPrefixes() throws Exception {
+        String source = """
+                package demo;
+                import static org.springframework.web.reactive.function.server.RequestPredicates.GET;
+                import static org.springframework.web.reactive.function.server.RequestPredicates.POST;
+                import static org.springframework.web.reactive.function.server.RequestPredicates.path;
+                import org.springframework.web.reactive.function.server.RouterFunction;
+                import org.springframework.web.reactive.function.server.RouterFunctions;
+                import org.springframework.web.reactive.function.server.ServerResponse;
+
+                class ReactiveRoutes {
+                    RouterFunction<ServerResponse> staticRoutes(Object handler) {
+                        return RouterFunctions.route(GET("/items"), req -> null)
+                                .andRoute(POST("/items"), req -> null);
+                    }
+
+                    RouterFunction<ServerResponse> builderRoutes() {
+                        return RouterFunctions.route()
+                                .GET("/v1/a", req -> null)
+                                .nest(path("/v2"), b -> b.POST("/b", req -> null))
+                                .build();
+                    }
+                }
+                """;
+        var facts = new ArrayList<JavaGrpcSourceFrontend.Fact>();
+        assertTrue(JavaServiceSyntaxExtractor.candidate(source.getBytes(StandardCharsets.UTF_8)));
+        new JavaServiceSyntaxExtractor().parse(source.getBytes(StandardCharsets.UTF_8), facts::add, () -> false);
+
+        var wfRoutes = facts.stream()
+                .filter(f -> f.category().equals("ROUTE_CANDIDATE")
+                        && "webflux_router_function".equals(f.nodeKind()))
+                .toList();
+        assertTrue(wfRoutes.stream().anyMatch(f -> "GET".equals(f.attributes().get("method"))
+                && "/items".equals(f.attributes().get("path"))), () -> "Missing static GET /items: " + wfRoutes);
+        assertTrue(wfRoutes.stream().anyMatch(f -> "POST".equals(f.attributes().get("method"))
+                && "/items".equals(f.attributes().get("path"))), () -> "Missing static andRoute POST /items: " + wfRoutes);
+        assertTrue(wfRoutes.stream().anyMatch(f -> "GET".equals(f.attributes().get("method"))
+                && "/v1/a".equals(f.attributes().get("path"))), () -> "Missing builder GET /v1/a: " + wfRoutes);
+        assertTrue(wfRoutes.stream().anyMatch(f -> "POST".equals(f.attributes().get("method"))
+                && "/v2/b".equals(f.attributes().get("path"))), () -> "Missing nested builder POST /v2/b: " + wfRoutes);
+    }
 }

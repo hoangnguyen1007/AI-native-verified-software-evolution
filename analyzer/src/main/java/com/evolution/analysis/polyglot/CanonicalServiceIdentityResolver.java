@@ -426,8 +426,10 @@ public final class CanonicalServiceIdentityResolver {
                 || s.hasServiceCallOrRpc()
                 || s.hasEventEndpoint();
 
-        // Elevate container-backed services (Dockerfile + K8s workload) without Maven/Gradle to SERVICE_COMPONENT.
-        if (s.hasDockerfile() && s.hasK8sWorkload() && !isJvmBuildTool(s.tool())) {
+        // Elevate container-backed services (Dockerfile + K8s/Compose workload, or standalone Python Dockerfile)
+        // without Maven/Gradle to SERVICE_COMPONENT.
+        if (s.hasDockerfile() && !isJvmBuildTool(s.tool())
+                && (s.hasK8sWorkload() || s.hasComposeWorkload() || "PYTHON".equalsIgnoreCase(s.tool()))) {
             return ComponentRole.SERVICE_COMPONENT;
         }
 
@@ -472,11 +474,17 @@ public final class CanonicalServiceIdentityResolver {
         if (normDir == null || normDir.isEmpty()) {
             return false;
         }
-        String base = dirBasename(normDir).toLowerCase(Locale.ROOT);
-        return TEST_MODULE_DIR_NAMES.contains(base)
-                || base.endsWith("-tests") || base.endsWith("-test")
-                || base.endsWith(".tests") || base.endsWith(".test")
-                || base.endsWith("_tests") || base.endsWith("_test");
+        for (String seg : normDir.split("/")) {
+            if (seg.isEmpty()) continue;
+            String low = seg.toLowerCase(Locale.ROOT);
+            if (TEST_MODULE_DIR_NAMES.contains(low)
+                    || low.endsWith("-tests") || low.endsWith("-test")
+                    || low.endsWith(".tests") || low.endsWith(".test")
+                    || low.endsWith("_tests") || low.endsWith("_test")) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public static boolean isJvmBuildTool(String tool) {

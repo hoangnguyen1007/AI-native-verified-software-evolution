@@ -56,7 +56,23 @@ public final class PassiveGeneratedStubSynthesizer {
     private static final Set<String> LOMBOK_MEMBER_ANNOTATIONS = Set.of(
             "Data", "Value", "Getter", "Setter", "Builder", "SuperBuilder",
             "RequiredArgsConstructor", "AllArgsConstructor", "NoArgsConstructor",
-            "With", "Slf4j", "Log4j2", "Log");
+            "With", "Delegate", "Slf4j", "Log4j2", "Log");
+
+    private static final Map<String, String> SPRING_DATA_REPOSITORY_FQNS = Map.of(
+            "JpaRepository", "org.springframework.data.jpa.repository.JpaRepository",
+            "CrudRepository", "org.springframework.data.repository.CrudRepository",
+            "PagingAndSortingRepository", "org.springframework.data.repository.PagingAndSortingRepository",
+            "ListCrudRepository", "org.springframework.data.repository.ListCrudRepository",
+            "MongoRepository", "org.springframework.data.mongodb.repository.MongoRepository",
+            "ReactiveCrudRepository", "org.springframework.data.repository.reactive.ReactiveCrudRepository");
+
+    private static final Set<String> SERVLET_API_FQNS = Set.of(
+            "jakarta.servlet.http.HttpServletRequest",
+            "jakarta.servlet.http.HttpServletResponse",
+            "jakarta.servlet.http.HttpSession",
+            "javax.servlet.http.HttpServletRequest",
+            "javax.servlet.http.HttpServletResponse",
+            "javax.servlet.http.HttpSession");
 
     private static final Pattern PROTO_PACKAGE = Pattern.compile("(?m)^\\s*package\\s+([a-zA-Z0-9_.]+)\\s*;");
     private static final Pattern PROTO_JAVA_PACKAGE = Pattern.compile("(?m)^\\s*option\\s+java_package\\s*=\\s*\"([^\"]+)\"\\s*;");
@@ -69,7 +85,9 @@ public final class PassiveGeneratedStubSynthesizer {
         LOMBOK,
         MAPSTRUCT,
         PROTOBUF_GRPC,
-        OPENAPI
+        OPENAPI,
+        SPRING_DATA_JPA,
+        SERVLET
     }
 
     public record LombokMemberDescriptor(
@@ -88,7 +106,8 @@ public final class PassiveGeneratedStubSynthesizer {
             String sourceEvidence,
             TrustTier trustTier) {}
 
-    private record BuilderCandidate(String ownerFqn, String packageName, String simpleName, List<FieldSpec> fields) {}
+    private record BuilderCandidate(String ownerFqn, String packageName, String simpleName,
+            boolean superBuilder, boolean toBuilder, String superSimpleOrFqn, List<FieldSpec> fields) {}
 
     private record FieldSpec(String name, String type) {}
 
@@ -98,15 +117,19 @@ public final class PassiveGeneratedStubSynthesizer {
             String mapperSimpleName,
             boolean isInterface,
             boolean springComponent,
+            List<String> usesTypes,
             List<MethodSig> methods) {}
 
     private record MethodSig(String returnType, String name, List<FieldSpec> params) {}
 
     private final List<BuilderCandidate> builderCandidates = new ArrayList<>();
+    private final Map<String, List<FieldSpec>> observedFieldsByFqn = new LinkedHashMap<>();
     private final List<MapperCandidate> mapperCandidates = new ArrayList<>();
     private final Map<String, String> importedSimpleToFqn = new LinkedHashMap<>();
     private final Set<String> protobufImportedFqns = new LinkedHashSet<>();
     private final Set<String> openApiImportedFqns = new LinkedHashSet<>();
+    private final Set<String> springDataRepoFqns = new LinkedHashSet<>();
+    private final Set<String> servletImportedFqns = new LinkedHashSet<>();
     private final List<SynthesizedStub> synthesized = new ArrayList<>();
     private final List<CompilationUnit> workerTemplates = new ArrayList<>();
     private final EnumMap<GeneratorKind, Integer> generatorCounts = new EnumMap<>(GeneratorKind.class);
@@ -149,39 +172,85 @@ public final class PassiveGeneratedStubSynthesizer {
                 if (name.endsWith("Api") || name.endsWith("ApiDelegate")) {
                     openApiImportedFqns.add(name);
                 }
+                if (SPRING_DATA_REPOSITORY_FQNS.containsValue(name)) {
+                    springDataRepoFqns.add(name);
+                    hasPotentialTargets = true;
+                }
+                if (SERVLET_API_FQNS.contains(name)) {
+                    servletImportedFqns.add(name);
+                    hasPotentialTargets = true;
+                }
+            } else if (!imp.isStatic() && imp.isAsterisk()) {
+                if ("jakarta.servlet.http".equals(name)) {
+                    servletImportedFqns.add("jakarta.servlet.http.HttpServletRequest");
+                    servletImportedFqns.add("jakarta.servlet.http.HttpServletResponse");
+                    servletImportedFqns.add("jakarta.servlet.http.HttpSession");
+                    hasPotentialTargets = true;
+                } else if ("javax.servlet.http".equals(name)) {
+                    servletImportedFqns.add("javax.servlet.http.HttpServletRequest");
+                    servletImportedFqns.add("javax.servlet.http.HttpServletResponse");
+                    servletImportedFqns.add("javax.servlet.http.HttpSession");
+                    hasPotentialTargets = true;
+                }
             }
         }
         for (TypeDeclaration<?> type : unit.findAll(TypeDeclaration.class)) {
             if (type.getFullyQualifiedName().isEmpty()) continue;
             String fqn = type.getFullyQualifiedName().orElseThrow();
+            var typeFields = new ArrayList<FieldSpec>();
+            for (FieldDeclaration fd : type.getFields()) {
+                if (fd.isStatic()) continue;
+                for (VariableDeclarator vd : fd.getVariables()) {
+                    typeFields.add(new FieldSpec(vd.getNameAsString(), vd.getType().asString()));
+                }
+            }
+            if (type instanceof RecordDeclaration rec) {
+                for (var param : rec.getParameters()) {
+                    typeFields.add(new FieldSpec(param.getNameAsString(), param.getType().asString()));
+                }
+            }
+            if (!typeFields.isEmpty()) {
+                observedFieldsByFqn.put(fqn, List.copyOf(typeFields));
+            }
+            if (type instanceof ClassOrInterfaceDeclaration cid && cid.isInterface()) {
+                for (var ext : cid.getExtendedTypes()) {
+                    String extSimple = ext.getNameAsString();
+                    String stdRepo = SPRING_DATA_REPOSITORY_FQNS.get(extSimple);
+                    if (stdRepo != null) {
+                        springDataRepoFqns.add(stdRepo);
+                        hasPotentialTargets = true;
+                    }
+                }
+            }
             boolean hasBuilder = false;
+            boolean isSuperBuilder = false;
+            boolean toBuilder = false;
             boolean hasMapper = false;
             boolean springMapper = false;
+            var usesTypes = new ArrayList<String>();
             for (AnnotationExpr ann : type.getAnnotations()) {
                 String id = ann.getName().getIdentifier();
                 if ("Builder".equals(id) || "SuperBuilder".equals(id)) {
                     hasBuilder = true;
+                    if ("SuperBuilder".equals(id)) isSuperBuilder = true;
+                    if (hasToBuilderTrue(ann)) toBuilder = true;
                 } else if ("Mapper".equals(id) && (ann.getNameAsString().equals("Mapper")
                         || ann.getNameAsString().equals("org.mapstruct.Mapper"))) {
                     hasMapper = true;
                     springMapper = hasSpringComponentModel(ann);
+                    usesTypes.addAll(extractMapperUsesTypes(ann));
                 }
             }
             if (hasBuilder) {
                 hasPotentialTargets = true;
-                var fields = new ArrayList<FieldSpec>();
-                for (FieldDeclaration fd : type.getFields()) {
-                    if (fd.isStatic()) continue;
-                    for (VariableDeclarator vd : fd.getVariables()) {
-                        fields.add(new FieldSpec(vd.getNameAsString(), vd.getType().asString()));
-                    }
+                String superRef = "";
+                if (isSuperBuilder && type instanceof ClassOrInterfaceDeclaration cid && !cid.getExtendedTypes().isEmpty()) {
+                    String rawSuper = cid.getExtendedTypes().get(0).getNameAsString();
+                    superRef = rawSuper.contains(".") ? rawSuper
+                            : importedSimpleToFqn.getOrDefault(rawSuper, pkg.isEmpty() ? rawSuper : pkg + "." + rawSuper);
                 }
-                if (type instanceof RecordDeclaration rec) {
-                    for (var param : rec.getParameters()) {
-                        fields.add(new FieldSpec(param.getNameAsString(), param.getType().asString()));
-                    }
-                }
-                builderCandidates.add(new BuilderCandidate(fqn, pkg, type.getNameAsString(), List.copyOf(fields)));
+                builderCandidates.add(new BuilderCandidate(
+                        fqn, pkg, type.getNameAsString(), isSuperBuilder, toBuilder, superRef, List.copyOf(typeFields)));
             }
             if (hasMapper && type instanceof ClassOrInterfaceDeclaration cid) {
                 hasPotentialTargets = true;
@@ -195,7 +264,8 @@ public final class PassiveGeneratedStubSynthesizer {
                     methods.add(new MethodSig(md.getType().asString(), md.getNameAsString(), List.copyOf(params)));
                 }
                 mapperCandidates.add(new MapperCandidate(
-                        fqn, pkg, cid.getNameAsString(), cid.isInterface(), springMapper, List.copyOf(methods)));
+                        fqn, pkg, cid.getNameAsString(), cid.isInterface(), springMapper,
+                        List.copyOf(usesTypes), List.copyOf(methods)));
             }
         }
         for (MethodCallExpr call : unit.findAll(MethodCallExpr.class)) {
@@ -242,7 +312,16 @@ public final class PassiveGeneratedStubSynthesizer {
             if (environment.isKnownInPrimarySolvers(builderFqn)) {
                 continue;
             }
-            String src = buildLombokBuilderSource(candidate, builderSimple);
+            var mergedFields = new LinkedHashMap<String, FieldSpec>();
+            if (candidate.superBuilder() && !candidate.superSimpleOrFqn().isEmpty()) {
+                for (FieldSpec sf : observedFieldsByFqn.getOrDefault(candidate.superSimpleOrFqn(), List.of())) {
+                    mergedFields.putIfAbsent(sf.name(), sf);
+                }
+            }
+            for (FieldSpec f : candidate.fields()) {
+                mergedFields.putIfAbsent(f.name(), f);
+            }
+            String src = buildLombokBuilderSource(candidate, builderSimple, List.copyOf(mergedFields.values()));
             registerStub(new SynthesizedStub(
                     GeneratorKind.LOMBOK, builderFqn, src, candidate.ownerFqn(), TrustTier.SYNTHETIC_GENERATED_PASSIVE),
                     environment, parser);
@@ -296,6 +375,37 @@ public final class PassiveGeneratedStubSynthesizer {
                         environment, parser);
             }
         }
+
+        // 5. Spring Data JPA/Mongo/Reactive repository CRUD base stubs missing under --build=off
+        for (String repoFqn : springDataRepoFqns) {
+            if (environment.isKnownInPrimarySolvers(repoFqn)) {
+                continue;
+            }
+            String src = buildSpringDataRepositoryStubSource(repoFqn);
+            if (!src.isEmpty()) {
+                registerStub(new SynthesizedStub(
+                        GeneratorKind.SPRING_DATA_JPA, repoFqn, src, "spring-data-repository",
+                        TrustTier.SYNTHETIC_GENERATED_PASSIVE),
+                        environment, parser);
+            }
+        }
+
+        // 6. Jakarta/Javax Servlet HTTP interface stubs missing under --build=off
+        var orderedServlets = new ArrayList<>(servletImportedFqns);
+        orderedServlets.sort(Comparator.<String, Integer>comparing(s -> s.endsWith("HttpSession") ? 0 : 1)
+                .thenComparing(Comparator.naturalOrder()));
+        for (String servletFqn : orderedServlets) {
+            if (environment.isKnownInPrimarySolvers(servletFqn)) {
+                continue;
+            }
+            String src = buildServletStubSource(servletFqn);
+            if (!src.isEmpty()) {
+                registerStub(new SynthesizedStub(
+                        GeneratorKind.SERVLET, servletFqn, src, "servlet-api",
+                        TrustTier.SYNTHETIC_GENERATED_PASSIVE),
+                        environment, parser);
+            }
+        }
     }
 
     /** Clones compiled template CompilationUnits for lock-free parallel Pass 2 worker threads. */
@@ -314,15 +424,19 @@ public final class PassiveGeneratedStubSynthesizer {
         if (synthesized.isEmpty()) {
             return Optional.empty();
         }
-        return Optional.of(new Diagnostic(
+        return Optional.of(diagnosticFor(synthesized.size(), generatorSummary().toString()));
+    }
+
+    static Diagnostic diagnosticFor(int synthesizedCount, String generatorsSummary) {
+        return new Diagnostic(
                 DiagnosticSeverity.INFO,
                 "java.passive-generated-stub",
-                "Passively synthesized " + synthesized.size() + " generated stub type(s) under --build=off",
+                "Passively synthesized " + synthesizedCount + " generated stub type(s) under --build=off",
                 Optional.empty(),
                 Map.of(
                         "trustTier", TrustTier.SYNTHETIC_GENERATED_PASSIVE.name(),
-                        "synthesizedCount", String.valueOf(synthesized.size()),
-                        "generators", generatorSummary().toString())));
+                        "synthesizedCount", String.valueOf(synthesizedCount),
+                        "generators", generatorsSummary == null ? "{}" : generatorsSummary));
     }
 
     Diagnostic toDiagnostic(ModuleIdentity module) {
@@ -398,7 +512,8 @@ public final class PassiveGeneratedStubSynthesizer {
                     anns.add(id);
                 }
             }
-            if (anns.isEmpty()) continue;
+            boolean hasFieldDelegate = type.getFields().stream().anyMatch(f -> hasAnnotation(f, "Delegate"));
+            if (anns.isEmpty() && !hasFieldDelegate) continue;
 
             boolean classData = anns.contains("Data");
             boolean classValue = anns.contains("Value");
@@ -406,6 +521,8 @@ public final class PassiveGeneratedStubSynthesizer {
             boolean classSetter = classData || anns.contains("Setter");
             boolean classWith = anns.contains("With");
             boolean classBuilder = anns.contains("Builder") || anns.contains("SuperBuilder");
+            boolean classToBuilder = anns.contains("SuperBuilder")
+                    || type.getAnnotations().stream().anyMatch(PassiveGeneratedStubSynthesizer::hasToBuilderTrue);
 
             var nonStaticFields = new ArrayList<FieldSpec>();
             var requiredFields = new ArrayList<FieldSpec>();
@@ -414,6 +531,7 @@ public final class PassiveGeneratedStubSynthesizer {
                 boolean fieldGetter = classGetter || hasAnnotation(fd, "Getter");
                 boolean fieldSetter = !fd.isFinal() && (classSetter || hasAnnotation(fd, "Setter"));
                 boolean fieldWith = classWith || hasAnnotation(fd, "With");
+                boolean fieldDelegate = hasAnnotation(fd, "Delegate");
                 boolean isNonNull = hasAnnotation(fd, "NonNull");
                 for (VariableDeclarator vd : fd.getVariables()) {
                     String fName = vd.getNameAsString();
@@ -440,6 +558,29 @@ public final class PassiveGeneratedStubSynthesizer {
                                 fqn, "With",
                                 "with" + cap, "METHOD", fqn, List.of(fType), TrustTier.SYNTHETIC_GENERATED_PASSIVE));
                     }
+                    if (fieldDelegate) {
+                        String targetSimple = fType.contains("<") ? fType.substring(0, fType.indexOf('<')).trim() : fType;
+                        int dot = targetSimple.lastIndexOf('.');
+                        if (dot >= 0) targetSimple = targetSimple.substring(dot + 1);
+                        boolean matchedLocal = false;
+                        for (TypeDeclaration<?> otherType : unit.findAll(TypeDeclaration.class)) {
+                            if (otherType.getNameAsString().equals(targetSimple) && otherType instanceof ClassOrInterfaceDeclaration cid) {
+                                matchedLocal = true;
+                                for (MethodDeclaration md : cid.getMethods()) {
+                                    if (md.isStatic() || md.isPrivate()) continue;
+                                    descriptors.add(new LombokMemberDescriptor(
+                                            fqn, "Delegate", md.getNameAsString(), "METHOD", md.getType().asString(),
+                                            md.getParameters().stream().map(p -> p.getType().asString()).toList(),
+                                            TrustTier.SYNTHETIC_GENERATED_PASSIVE));
+                                }
+                            }
+                        }
+                        if (!matchedLocal) {
+                            descriptors.add(new LombokMemberDescriptor(
+                                    fqn, "Delegate", fName, "DELEGATE_FIELD", fType, List.of(),
+                                    TrustTier.SYNTHETIC_GENERATED_PASSIVE));
+                        }
+                    }
                 }
             }
             if (anns.contains("NoArgsConstructor")) {
@@ -465,6 +606,12 @@ public final class PassiveGeneratedStubSynthesizer {
                         fqn, anns.contains("SuperBuilder") ? "SuperBuilder" : "Builder",
                         "builder", "METHOD", fqn + "Builder", List.of(),
                         TrustTier.SYNTHETIC_GENERATED_PASSIVE));
+                if (classToBuilder) {
+                    descriptors.add(new LombokMemberDescriptor(
+                            fqn, anns.contains("SuperBuilder") ? "SuperBuilder" : "Builder",
+                            "toBuilder", "METHOD", fqn + "Builder", List.of(),
+                            TrustTier.SYNTHETIC_GENERATED_PASSIVE));
+                }
             }
             for (String logAnn : List.of("Slf4j", "Log4j2", "Log")) {
                 if (anns.contains(logAnn)) {
@@ -774,20 +921,126 @@ public final class PassiveGeneratedStubSynthesizer {
         }
     }
 
-    private static String buildLombokBuilderSource(BuilderCandidate candidate, String builderSimple) {
+    private static String buildLombokBuilderSource(BuilderCandidate candidate, String builderSimple,
+            List<FieldSpec> fields) {
         var sb = new StringBuilder();
         if (!candidate.packageName().isEmpty()) {
             sb.append("package ").append(candidate.packageName()).append(";\n");
         }
         sb.append("public class ").append(builderSimple).append(" {\n");
         sb.append("    public ").append(builderSimple).append("() {}\n");
-        for (FieldSpec field : candidate.fields()) {
+        for (FieldSpec field : fields) {
             sb.append("    public ").append(builderSimple).append(' ').append(field.name())
                     .append('(').append(field.type()).append(" value) { return this; }\n");
+        }
+        if (candidate.superBuilder() || candidate.toBuilder()) {
+            sb.append("    public ").append(builderSimple).append(" toBuilder() { return this; }\n");
         }
         sb.append("    public ").append(candidate.simpleName()).append(" build() { return null; }\n");
         sb.append("}\n");
         return sb.toString();
+    }
+
+    private static String buildSpringDataRepositoryStubSource(String repoFqn) {
+        int dot = repoFqn.lastIndexOf('.');
+        String pkg = dot > 0 ? repoFqn.substring(0, dot) : "";
+        String simple = dot > 0 ? repoFqn.substring(dot + 1) : repoFqn;
+        var sb = new StringBuilder();
+        if (!pkg.isEmpty()) {
+            sb.append("package ").append(pkg).append(";\n");
+        }
+        sb.append("import java.util.*;\n");
+        sb.append("public interface ").append(simple).append("<T, ID> {\n");
+        sb.append("    Optional<T> findById(ID id);\n");
+        sb.append("    List<T> findAll();\n");
+        sb.append("    Iterable<T> findAllById(Iterable<ID> ids);\n");
+        sb.append("    <S extends T> S save(S entity);\n");
+        sb.append("    <S extends T> List<S> saveAll(Iterable<S> entities);\n");
+        sb.append("    void delete(T entity);\n");
+        sb.append("    void deleteById(ID id);\n");
+        sb.append("    void deleteAll();\n");
+        sb.append("    boolean existsById(ID id);\n");
+        sb.append("    long count();\n");
+        if ("JpaRepository".equals(simple)) {
+            sb.append("    void flush();\n");
+            sb.append("    <S extends T> S saveAndFlush(S entity);\n");
+            sb.append("    T getReferenceById(ID id);\n");
+        }
+        sb.append("}\n");
+        return sb.toString();
+    }
+
+    private static String buildServletStubSource(String servletFqn) {
+        int dot = servletFqn.lastIndexOf('.');
+        String pkg = dot > 0 ? servletFqn.substring(0, dot) : "";
+        String simple = dot > 0 ? servletFqn.substring(dot + 1) : servletFqn;
+        var sb = new StringBuilder();
+        if (!pkg.isEmpty()) {
+            sb.append("package ").append(pkg).append(";\n");
+        }
+        sb.append("import java.util.*;\n");
+        sb.append("import java.io.*;\n");
+        sb.append("public interface ").append(simple).append(" {\n");
+        switch (simple) {
+            case "HttpServletRequest" -> {
+                sb.append("    String getParameter(String name);\n");
+                sb.append("    String getHeader(String name);\n");
+                sb.append("    Enumeration<String> getHeaderNames();\n");
+                sb.append("    String getMethod();\n");
+                sb.append("    String getRequestURI();\n");
+                sb.append("    String getContextPath();\n");
+                sb.append("    Object getAttribute(String name);\n");
+                sb.append("    void setAttribute(String name, Object o);\n");
+                sb.append("    HttpSession getSession();\n");
+                sb.append("    HttpSession getSession(boolean create);\n");
+                sb.append("    BufferedReader getReader() throws IOException;\n");
+            }
+            case "HttpServletResponse" -> {
+                sb.append("    void setStatus(int sc);\n");
+                sb.append("    void setHeader(String name, String value);\n");
+                sb.append("    void addHeader(String name, String value);\n");
+                sb.append("    void setContentType(String type);\n");
+                sb.append("    PrintWriter getWriter() throws IOException;\n");
+                sb.append("    void sendError(int sc) throws IOException;\n");
+                sb.append("    void sendRedirect(String location) throws IOException;\n");
+            }
+            case "HttpSession" -> {
+                sb.append("    String getId();\n");
+                sb.append("    Object getAttribute(String name);\n");
+                sb.append("    void setAttribute(String name, Object value);\n");
+                sb.append("    void removeAttribute(String name);\n");
+                sb.append("    void invalidate();\n");
+            }
+            default -> {
+                return "";
+            }
+        }
+        sb.append("}\n");
+        return sb.toString();
+    }
+
+    private static boolean hasToBuilderTrue(AnnotationExpr ann) {
+        for (MemberValuePair mvp : ann.findAll(MemberValuePair.class)) {
+            if ("toBuilder".equals(mvp.getNameAsString())
+                    && "true".equalsIgnoreCase(mvp.getValue().toString())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<String> extractMapperUsesTypes(AnnotationExpr ann) {
+        var uses = new ArrayList<String>();
+        for (MemberValuePair mvp : ann.findAll(MemberValuePair.class)) {
+            if ("uses".equals(mvp.getNameAsString())) {
+                String raw = mvp.getValue().toString();
+                Matcher m = Pattern.compile("([A-Za-z_][A-Za-z0-9_.]*)\\.class").matcher(raw);
+                while (m.find()) {
+                    uses.add(m.group(1));
+                }
+            }
+        }
+        return uses;
     }
 
     private static String buildMapStructImplSource(MapperCandidate mapper, String implSimple) {
@@ -798,6 +1051,9 @@ public final class PassiveGeneratedStubSynthesizer {
         sb.append("public class ").append(implSimple)
                 .append(mapper.isInterface() ? " implements " : " extends ")
                 .append(mapper.mapperSimpleName()).append(" {\n");
+        for (int ui = 0; ui < mapper.usesTypes().size(); ui++) {
+            sb.append("    private ").append(mapper.usesTypes().get(ui)).append(" usedMapper").append(ui).append(";\n");
+        }
         sb.append("    public ").append(implSimple).append("() {}\n");
         for (MethodSig sig : mapper.methods()) {
             sb.append("    @Override public ").append(sig.returnType()).append(' ').append(sig.name()).append('(');

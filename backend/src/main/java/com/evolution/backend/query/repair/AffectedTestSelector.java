@@ -131,6 +131,9 @@ public final class AffectedTestSelector {
         var prototypeBeanNodes = new HashSet<String>();
         var beanConsumersByBean = new HashMap<String, Set<String>>();
         var aopAspectToTargetFqns = new HashMap<String, Set<String>>();
+        var propertySourceBasenames = new HashSet<String>();
+        var springBootTestPaths = new LinkedHashSet<String>();
+        var springRelatedPaths = new HashSet<String>();
 
         for (String ctx : contexts) {
             for (var node : graph.nodes(ctx)) {
@@ -144,15 +147,19 @@ public final class AffectedTestSelector {
                     String norm = CapturedFileIndex.normalizePath(p);
                     nodePath.put(node.identity(), norm);
                     nodesByPath.computeIfAbsent(norm, k -> new LinkedHashSet<>()).add(node.identity());
+                    p = norm;
                 }
                 if ("SPRING_BEAN".equals(node.kind()) || "BEAN_DEFINITION_CANDIDATE".equals(node.kind())) {
                     String beanScope = extractBeanScopeFromNode(graph, node);
                     if ("prototype".equals(beanScope)) {
                         prototypeBeanNodes.add(node.identity());
-                    } else if ("singleton".equals(beanScope)) {
+                    } else {
                         singletonBeanNodes.add(node.identity());
                     }
+                    if (p != null) springRelatedPaths.add(p);
                 }
+                scanSpringTestAndPropertySourceHints(graph, node, p, testFilesByPath,
+                        springBootTestPaths, propertySourceBasenames, springRelatedPaths);
                 if (TYPE_NODE_KINDS.contains(node.kind())) {
                     String label = nodeLabel.get(node.identity());
                     if (label != null && !label.isBlank()) {
@@ -237,6 +244,17 @@ public final class AffectedTestSelector {
             }
         }
 
+        // WP4.1: Conservative safety gate for @PropertySource referenced config files
+        if (!propertySourceBasenames.isEmpty()) {
+            for (String p : normalizedModified) {
+                String baseName = p.substring(p.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+                if (propertySourceBasenames.contains(baseName)) {
+                    return new Result(SelectionMode.FULL_SUITE, List.of(), totalTests, 0.0,
+                            Optional.empty(), "SAFETY_FALLBACK_PROPERTY_SOURCE_EDIT:" + p);
+                }
+            }
+        }
+
         // WP2.1: Propagate test impact across shared singleton beans (multiple consumers share state
         // through the same singleton instance; prototype beans remain isolated per consumer).
         for (var entry : beanConsumersByBean.entrySet()) {
@@ -309,6 +327,14 @@ public final class AffectedTestSelector {
             }
         }
 
+        for (String p : normalizedModified) {
+            String base = p.substring(p.lastIndexOf('/') + 1).toLowerCase(Locale.ROOT);
+            if (propertySourceBasenames.contains(base)) {
+                return new Result(SelectionMode.FULL_SUITE, List.of(), totalTests, 0.0,
+                        Optional.empty(), "SAFETY_FALLBACK_PROPERTY_SOURCE_EDIT:" + p);
+            }
+        }
+
         while (!seedQueue.isEmpty()) {
             String cur = seedQueue.poll();
             int d = distance.get(cur);
@@ -350,6 +376,16 @@ public final class AffectedTestSelector {
             }
         }
 
+        if (!springBootTestPaths.isEmpty() && normalizedModified.stream().anyMatch(springRelatedPaths::contains)) {
+            for (String btPath : springBootTestPaths) {
+                if (testFilesByPath.containsKey(btPath)) {
+                    selectedByPath.putIfAbsent(btPath, new SelectedTest(
+                            testFilesByPath.get(btPath), btPath, 2,
+                            "@SpringBootTest context impacted by Spring bean edit"));
+                }
+            }
+        }
+
         if (selectedByPath.isEmpty()) {
             return new Result(SelectionMode.FULL_SUITE, List.of(), totalTests, 0.0,
                     Optional.empty(), totalTests > 0 ? "SAFETY_FALLBACK_NO_TEST_CLOSURE" : "NO_TEST_FILES_IN_GRAPH");
@@ -363,10 +399,106 @@ public final class AffectedTestSelector {
                         .setScale(2, RoundingMode.HALF_UP)
                         .doubleValue()
                 : 0.0;
-        String filter = String.join(",", ordered.stream().map(SelectedTest::testClass).distinct().toList());
+        String filter = String.join(",", ordered.stream()
+                .map(st -> testFqnForPath(st.path(), st.testClass(), packageByPath))
+                .distinct()
+                .toList());
         return new Result(SelectionMode.SELECTED_TESTS, ordered, totalTests, reduction,
                 Optional.of(filter),
                 "SKG_RTS_SELECTED(" + ordered.size() + "/" + totalTests + ")");
+    }
+
+    /**
+     * Computes sorted distinct Maven module directories covering BOTH modified files and selected tests
+     * ({@code <editedMods>,<testMods>}) so cross-module tests are included in {@code -pl ... -am}.
+     */
+    public static List<String> computeAffectedMavenModules(
+            Collection<String> modifiedPaths,
+            Result rtsResult) {
+        var mods = new TreeSet<String>();
+        if (modifiedPaths != null) {
+            for (String p : modifiedPaths) {
+                String mod = extractMavenModulePrefix(p);
+                if (!mod.isEmpty()) mods.add(mod);
+            }
+        }
+        if (rtsResult != null && rtsResult.selectedTests() != null) {
+            for (SelectedTest st : rtsResult.selectedTests()) {
+                String mod = extractMavenModulePrefix(st.path());
+                if (!mod.isEmpty()) mods.add(mod);
+            }
+        }
+        return List.copyOf(mods);
+    }
+
+    private static String extractMavenModulePrefix(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) return "";
+        String norm = CapturedFileIndex.normalizePath(rawPath);
+        int srcIdx = norm.indexOf("/src/");
+        if (srcIdx > 0) {
+            return norm.substring(0, srcIdx);
+        }
+        return "";
+    }
+
+    private static String testFqnForPath(String path, String simpleName, Map<String, String> packageByPath) {
+        if (path == null || path.isBlank()) return simpleName;
+        String pkg = packageByPath.getOrDefault(path, "");
+        if (pkg.isEmpty()) {
+            String norm = CapturedFileIndex.normalizePath(path);
+            for (String marker : List.of("/src/test/java/", "/src/it/java/", "/src/integrationtest/java/",
+                    "/src/integration-test/java/", "/src/functionaltest/java/", "/src/test/kotlin/",
+                    "/test/", "/tests/")) {
+                int idx = norm.indexOf(marker);
+                if (idx >= 0) {
+                    String rem = norm.substring(idx + marker.length());
+                    int slash = rem.lastIndexOf('/');
+                    if (slash > 0) {
+                        pkg = rem.substring(0, slash).replace('/', '.');
+                    }
+                    break;
+                }
+                if (norm.startsWith(marker.substring(1))) {
+                    String rem = norm.substring(marker.length() - 1);
+                    int slash = rem.lastIndexOf('/');
+                    if (slash > 0) {
+                        pkg = rem.substring(0, slash).replace('/', '.');
+                    }
+                    break;
+                }
+            }
+        }
+        return pkg.isEmpty() ? simpleName : (pkg + "." + simpleName);
+    }
+
+    private static void scanSpringTestAndPropertySourceHints(
+            KnowledgeGraph graph,
+            KnowledgeGraph.Node node,
+            String nodePath,
+            Map<String, String> testFilesByPath,
+            Set<String> springBootTestPaths,
+            Set<String> propertySourceBasenames,
+            Set<String> springRelatedPaths) {
+        for (var ref : node.evidence()) {
+            GraphEvidence ev = graph.evidence(ref).orElse(null);
+            if (ev == null || ev.canonicalJson().length() > 32_768) continue;
+            String raw = ev.canonicalJson();
+            if (nodePath != null && (raw.contains("SpringBootTest") || raw.contains("ContextConfiguration"))
+                    && testFilesByPath.containsKey(nodePath)) {
+                springBootTestPaths.add(nodePath);
+            }
+            if (nodePath != null && (raw.contains("Service") || raw.contains("Component")
+                    || raw.contains("Repository") || raw.contains("Configuration")
+                    || raw.contains("Controller") || raw.contains("\"Bean\""))) {
+                springRelatedPaths.add(nodePath);
+            }
+            if (raw.contains("PropertySource") || raw.contains("spring.property-source")) {
+                Matcher pm = Pattern.compile("([A-Za-z0-9._-]+\\.(?:properties|ya?ml|xml))").matcher(raw);
+                while (pm.find()) {
+                    propertySourceBasenames.add(pm.group(1).toLowerCase(Locale.ROOT));
+                }
+            }
+        }
     }
 
     static boolean isGlobalConfigOrBuildFile(String path) {
@@ -375,10 +507,12 @@ public final class AffectedTestSelector {
         if (name.equals("pom.xml") || name.equals("build.gradle") || name.equals("build.gradle.kts")
                 || name.equals("settings.gradle") || name.equals("settings.gradle.kts")
                 || name.equals("package.json") || name.equals("go.mod") || name.equals("pyproject.toml")
-                || name.equals("dockerfile")) {
+                || name.equals("dockerfile") || name.equals("spring.factories")
+                || name.equals("org.springframework.boot.autoconfigure.autoconfiguration.imports")
+                || name.endsWith("context.xml")) {
             return true;
         }
-        if ((name.startsWith("application") || name.startsWith("bootstrap"))
+        if ((name.startsWith("application") || name.startsWith("bootstrap") || name.startsWith("logback"))
                 && (name.endsWith(".yml") || name.endsWith(".yaml") || name.endsWith(".properties")
                         || name.endsWith(".xml"))) {
             return true;
@@ -720,14 +854,20 @@ public final class AffectedTestSelector {
         return dot >= 0 && dot + 1 < fqn.length() ? fqn.substring(dot + 1) : fqn;
     }
 
+    private static final Pattern JAVA_PACKAGE_PATTERN = Pattern.compile(
+            "^[A-Za-z_$][A-Za-z0-9_$]*(?:\\.[A-Za-z_$][A-Za-z0-9_$]*)*$");
+
     private static String packageOfFqn(String fqn) {
+        if (fqn == null || !JAVA_PACKAGE_PATTERN.matcher(fqn).matches()) {
+            return "";
+        }
         int dot = fqn.lastIndexOf('.');
         while (dot > 0) {
             String prefix = fqn.substring(0, dot);
             int prevDot = prefix.lastIndexOf('.');
             String seg = prevDot >= 0 ? prefix.substring(prevDot + 1) : prefix;
             if (!seg.isEmpty() && Character.isLowerCase(seg.charAt(0))) {
-                return prefix;
+                return JAVA_PACKAGE_PATTERN.matcher(prefix).matches() ? prefix : "";
             }
             dot = prevDot;
         }

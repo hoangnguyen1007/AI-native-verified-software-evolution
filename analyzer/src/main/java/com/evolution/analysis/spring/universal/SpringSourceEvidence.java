@@ -179,7 +179,10 @@ public final class SpringSourceEvidence {
             Map.entry("NullMarked", "org.jspecify.annotations.NullMarked"),
             Map.entry("NullUnmarked", "org.jspecify.annotations.NullUnmarked"),
             Map.entry("Nullable", "org.jspecify.annotations.Nullable"),
-            Map.entry("NonNull", "org.jspecify.annotations.NonNull"));
+            Map.entry("NonNull", "org.jspecify.annotations.NonNull"),
+            Map.entry("RepositoryRestResource", "org.springframework.data.rest.core.annotation.RepositoryRestResource"),
+            Map.entry("RepositoryRestController", "org.springframework.data.rest.webmvc.RepositoryRestController"),
+            Map.entry("BasePathAwareController", "org.springframework.data.rest.webmvc.BasePathAwareController"));
 
     /** JSpecify 1.0 null-safety annotations ({@code org.jspecify.annotations.*}, Spring Framework 7 / Boot 4). */
     public static final Map<String, String> JSPECIFY_ANNOTATIONS = Map.of(

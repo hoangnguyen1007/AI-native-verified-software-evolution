@@ -514,6 +514,12 @@ public final class CapturedRepair {
                 targetPathsList, targetSymbolsList,
                 targetSymbolsList.isEmpty() ? "" : targetSymbolsList.getFirst(),
                 stop, searchIndex, taskPrompt, List.copyOf(rawTacitNotes));
+        var docIdByPath = new HashMap<String, String>();
+        for (var e : RepairContextPlanner.indexDocumentPaths(graph).entrySet()) {
+            if (e.getValue() != null && !e.getValue().isBlank()) {
+                docIdByPath.putIfAbsent(CapturedFileIndex.normalizePath(e.getValue()), e.getKey());
+            }
+        }
         var files = new ArrayList<RepairSource.File>();
         var sources = new ArrayList<Source>();
         var contextMap = new LinkedHashMap<String, RepairSource.File>();
@@ -523,10 +529,15 @@ public final class CapturedRepair {
             var opened = RepairSource.openEditableByPath(graph, pf.path(), List.of());
             if (opened.isPresent()) {
                 var f = opened.orElseThrow();
-                contextMap.put(f.path(), f);
                 if (pf.role() == RepairContextPlanner.FileRole.CITED) {
+                    f = withFullFileAdHocCitation(graph, f, req.context(), docIdByPath);
+                    contextMap.put(f.path(), f);
                     files.add(f);
-                    sources.add(new Source(f.path(), f.digest(), List.of(), Optional.empty()));
+                    sources.add(new Source(f.path(), f.digest(),
+                            f.citations().stream().map(FindingDiagnosis.Citation::identity).toList(),
+                            Optional.empty()));
+                } else {
+                    contextMap.put(f.path(), f);
                 }
             }
         }
@@ -549,15 +560,25 @@ public final class CapturedRepair {
                 if (pf.role() == RepairContextPlanner.FileRole.CONTEXT_EXPANDED && RepairSyntaxGate.supportsPath(pf.path())) {
                     var f = contextMap.get(pf.path());
                     if (f != null && !com.evolution.backend.query.llm.LlmTransport.isConfigOrEnvPath(f.path())) {
+                        f = withFullFileAdHocCitation(graph, f, req.context(), docIdByPath);
+                        contextMap.put(f.path(), f);
                         files.add(f);
-                        sources.add(new Source(f.path(), f.digest(), List.of(), Optional.empty()));
+                        sources.add(new Source(f.path(), f.digest(),
+                                f.citations().stream().map(FindingDiagnosis.Citation::identity).toList(),
+                                Optional.empty()));
                     }
                 }
             }
         }
+        var effectiveCompressedContext = contextMap.size() > files.size()
+                ? RepairContextPlanner.compressContext(
+                        graph, req.context(), graph.snapshot().value(),
+                        Set.copyOf(targetPathsList), Set.copyOf(targetSymbolsList),
+                        contextMap.keySet(), stop)
+                : plan.compressedContext();
         var inputs = new Inputs(List.copyOf(files), List.copyOf(sources), List.of(),
                 plan.allowedCreateDirectories(), Collections.unmodifiableMap(contextMap), plan.linkedDocs(),
-                plan.advisoryBadges(), plan.leidenBadges(), plan.compressedContext(), patchGenEgoGraphs,
+                plan.advisoryBadges(), plan.leidenBadges(), effectiveCompressedContext, patchGenEgoGraphs,
                 plan.preEditConfigGate(), plan.advisoryTacitNotes(), List.copyOf(consultedTacitIds));
         var checks = new ArrayList<Syntax>();
         if (stop.get() != StopReason.NONE) return withheld(Reason.QUERY_LIMIT, inputs, checks, 1);
@@ -673,6 +694,59 @@ public final class CapturedRepair {
                 List.of(), com.evolution.analysis.contract.assessment.AssessmentStatus.COMPLETE, prevCand.upstreamGaps());
         var profile = JavaRepairSyntax.profile(baselineGraph, basePin);
         String feedbackMsg = formatClosedLoopFeedbackPrompt(previousProposal, feedback);
+        if (!feedback.failingTests().isEmpty()) {
+            var ft = feedback.failingTests().getFirst();
+            var fileIndex = CapturedFileIndex.forGraph(baselineGraph);
+            String testPath = null;
+            int testLine = 1;
+            String simpleClass = ft.className() == null ? "" : ft.className();
+            int dot = simpleClass.lastIndexOf('.');
+            if (dot >= 0) simpleClass = simpleClass.substring(dot + 1);
+            if (!simpleClass.isBlank()) {
+                String expectedSuffix = "/" + simpleClass + ".java";
+                for (var entry : fileIndex.entries()) {
+                    String np = CapturedFileIndex.normalizePath(entry.path());
+                    if (np.endsWith(expectedSuffix) || np.equals(simpleClass + ".java")) {
+                        testPath = np;
+                        var txtOpt = fileIndex.readText(baselineGraph, entry);
+                        if (txtOpt.isPresent() && ft.methodName() != null && !ft.methodName().isBlank()) {
+                            int idx = txtOpt.get().indexOf(ft.methodName() + "(");
+                            if (idx >= 0) {
+                                testLine = (int) txtOpt.get().substring(0, idx).chars().filter(ch -> ch == '\n').count() + 1;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            var sourceSeeds = new LinkedHashMap<String, Set<Integer>>();
+            for (var ed : prevCand.edits()) {
+                if (!ed.isCreate()) {
+                    String np = CapturedFileIndex.normalizePath(ed.path());
+                    var lines = new TreeSet<Integer>();
+                    for (var srcFile : inputs.files()) {
+                        if (CapturedFileIndex.normalizePath(srcFile.path()).equals(np)) {
+                            for (var cit : srcFile.citations()) {
+                                if (cit.span().startLine() > 0) lines.add(cit.span().startLine());
+                            }
+                        }
+                    }
+                    if (lines.isEmpty()) {
+                        lines.add(1);
+                    }
+                    sourceSeeds.put(np, lines);
+                }
+            }
+            if (testPath != null || !sourceSeeds.isEmpty()) {
+                var dual = RepairContextPlanner.buildDualSliceContext(
+                        baselineGraph, ctx, testPath, testLine, sourceSeeds,
+                        Optional.empty(), plan.compressedContext());
+                if (!dual.renderedPrompt().isBlank()) {
+                    feedbackMsg = feedbackMsg + "\n\n" + com.evolution.backend.query.llm.LlmTransport
+                            .redactSecrets(dual.renderedPrompt()).text();
+                }
+            }
+        }
         int boundedRetries = Math.max(1, Math.min(3, maxSyntaxRetries <= 0 ? 2 : maxSyntaxRetries));
         return executeProposal(basePin, prevCand.diagnosisInput(), prevCand.affectedScope(), prevCand.upstreamGaps(),
                 syntheticDiagnosis, baselineGraph, queries == null ? Optional.empty() : queries, inputs, profile,
@@ -1269,12 +1343,23 @@ public final class CapturedRepair {
         // Offer cited editable files first, followed by clean context-expanded files;
         // secret-bearing read-only context files (e.g. application.yml) are redacted into read-only context
         // instead of locking out edits to clean source files.
+        // SALT enforcement: out-of-slice SIGNATURE_ONLY files omit full body (only compact calleeSignatures are sent).
+        var signatureOnlyPaths = new HashSet<String>();
+        if (inputs.compressedContext() != null && inputs.compressedContext().contexts() != null) {
+            for (var cc : inputs.compressedContext().contexts()) {
+                if (cc.renderMode() == RepairContextPlanner.ContextRenderMode.SIGNATURE_ONLY
+                        && cc.path() != null && !cc.path().isBlank()) {
+                    signatureOnlyPaths.add(CapturedFileIndex.normalizePath(cc.path()));
+                }
+            }
+        }
         var offeredList = new ArrayList<RepairSource.File>(inputs.files());
         var redactedReadOnlyContext = new ArrayList<Map<String, Object>>();
         var citedSet = new HashSet<String>();
         inputs.files().forEach(f -> citedSet.add(f.path()));
         for (var extra : inputs.contextFiles().values()) {
             if (!citedSet.add(extra.path())) continue;
+            if (signatureOnlyPaths.contains(CapturedFileIndex.normalizePath(extra.path()))) continue;
             if (com.evolution.backend.query.llm.LlmTransport.containsSecretForPath(extra.path(), extra.text())) {
                 if (redactedReadOnlyContext.size() < 2) {
                     var redactedDoc = com.evolution.backend.query.llm.LlmTransport.redactDocumentForPath(
@@ -1336,8 +1421,30 @@ public final class CapturedRepair {
                             "kind", e.normalizedKind(),
                             "target", com.evolution.backend.query.llm.LlmTransport.neutralizeInjectionSentinels(e.targetFqn()),
                             "trustTier", e.trustTier().name())).toList());
+                    String rawRendered = ego.renderedText();
+                    if (!signatureOnlyPaths.isEmpty() && !ego.nodes().isEmpty()) {
+                        var filtered = new StringBuilder();
+                        filtered.append("[SYMBOL EGO-GRAPH] mode=").append(ego.mode().name())
+                                .append(" hops=").append(ego.effectiveHops());
+                        ego.center().ifPresent(c -> filtered.append(" center=").append(c.fqn()));
+                        filtered.append('\n');
+                        for (var en : ego.nodes()) {
+                            String normEnPath = en.path() == null ? "" : CapturedFileIndex.normalizePath(en.path());
+                            boolean omitSnippet = en.hopDistance() > 0 && signatureOnlyPaths.contains(normEnPath);
+                            filtered.append(en.hopDistance() == 0 ? "[CENTER] " : "[HOP=" + en.hopDistance() + "] ")
+                                    .append(en.fqn()).append(" (").append(en.path()).append(':').append(en.startLine()).append(')');
+                            if (en.signature() != null && !en.signature().isBlank()) {
+                                filtered.append(" | sig: ").append(en.signature());
+                            }
+                            filtered.append('\n');
+                            if (!omitSnippet && en.snippet() != null && !en.snippet().isBlank()) {
+                                filtered.append(en.snippet()).append('\n');
+                            }
+                        }
+                        rawRendered = filtered.toString();
+                    }
                     String safeRendered = com.evolution.backend.query.llm.LlmTransport.neutralizeInjectionSentinels(
-                            com.evolution.backend.query.llm.LlmTransport.redactSecrets(ego.renderedText()).text());
+                            com.evolution.backend.query.llm.LlmTransport.redactSecrets(rawRendered).text());
                     row.put("renderedContext", safeRendered);
                     egoPayload.add(row);
                 }
@@ -2198,8 +2305,8 @@ public final class CapturedRepair {
     // ─── WP4.2 & WP4.3: Verified Recipe Tool Actions, Compound Refactoring & Closed-Loop Orchestration ───
 
     /**
-     * Exposes all 22 built-in deterministic {@link JavaRepairRecipes} (16 DI + 6 OpenRewrite OO/compound
-     * architectural recipes) as verified tool actions prioritized before free-form LLM diffs.
+     * Exposes all 30 built-in deterministic {@link JavaRepairRecipes} (19 DI/Spring/JSpecify/resilience +
+     * 11 OpenRewrite/OO/compound architectural recipes) as verified tool actions prioritized before free-form LLM diffs.
      */
     public static List<JavaRepairRecipes.Spec> verifiedRecipeToolActions() {
         return JavaRepairRecipes.catalog();
@@ -2253,5 +2360,57 @@ public final class CapturedRepair {
         return com.evolution.backend.query.repair.ClosedLoopRepairOrchestrator.execute(
                 snapshot, config, qmoodBefore, preEditProbesLocked,
                 generator, augmentor, sandboxEvaluator, rollbackHandler);
+    }
+
+    private static RepairSource.File withFullFileAdHocCitation(
+            KnowledgeGraph graph,
+            RepairSource.File f,
+            String contextId,
+            Map<String, String> docIdByPath) {
+        if (!f.citations().isEmpty() || f.text().isEmpty()) {
+            return f;
+        }
+        com.evolution.analysis.contract.identity.SourceDocumentIdentity docIdentity = null;
+        String rawDocId = docIdByPath.get(f.path());
+        if (rawDocId != null && rawDocId.startsWith("source:")) {
+            try {
+                docIdentity = new com.evolution.analysis.contract.identity.SourceDocumentIdentity(rawDocId);
+            } catch (IllegalArgumentException ignored) {
+                docIdentity = null;
+            }
+        }
+        if (docIdentity == null) {
+            docIdentity = CapturedRepairVerification.repository(graph)
+                    .map(repo -> com.evolution.analysis.contract.identity.SourceDocumentIdentity.from(repo, f.path()))
+                    .orElse(null);
+        }
+        if (docIdentity == null) {
+            return f;
+        }
+        String text = f.text();
+        int lineCount = 1;
+        int lineStart = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '\r' || c == '\n') {
+                if (c == '\r' && i + 1 < text.length() && text.charAt(i + 1) == '\n') {
+                    i++;
+                }
+                lineCount++;
+                lineStart = i + 1;
+            }
+        }
+        int endCol = (text.length() - lineStart) + 1;
+        if (lineCount == 1 && endCol <= 1) {
+            return f;
+        }
+        var span = new com.evolution.analysis.contract.source.SourceSpan(docIdentity, 1, 1, lineCount, endCol);
+        ContentDigest citId = CanonicalJson.sha256(
+                List.of("ad-hoc-citation", contextId, f.path(), f.digest(), lineCount, endCol));
+        var citation = new FindingDiagnosis.Citation(
+                citId, contextId, f.byteEvidence(), "ad-hoc.target", f.path(), span, f.digest());
+        return new RepairSource.File(
+                f.path(), f.digest(), f.byteEvidence(), f.text(), f.ascii(), f.module(), f.role(),
+                List.of(citation));
     }
 }

@@ -939,6 +939,15 @@ def verify_closed_denominator_results(slice_results: list[dict[str, Any]]) -> di
     false_must = 0
     false_never = 0
     unsound_witness_findings: list[dict[str, Any]] = []
+    may_slices_verified = 0
+    may_positive_witness_matches = 0
+    may_negative_witness_matches = 0
+    may_symmetric_pair_matches = 0
+    may_symmetric_pair_mismatches = 0
+    may_witness_findings: list[dict[str, Any]] = []
+    cal_predicted: list[float] = []
+    cal_observed: list[float] = []
+    cal_abs_errors: list[float] = []
 
     for sl in slice_results:
         slice_id = str(sl.get("sliceId", ""))
@@ -970,6 +979,9 @@ def verify_closed_denominator_results(slice_results: list[dict[str, Any]]) -> di
         slice_had_resolved = False
         slice_had_init_failure = False
         slice_failure_codes: list[str] = []
+        may_pos_actuals: list[bool] = []
+        may_neg_actuals: list[bool] = []
+        may_all_actuals: list[bool] = []
 
         for w in worlds:
             executed_worlds += 1
@@ -1023,10 +1035,45 @@ def verify_closed_denominator_results(slice_results: list[dict[str, Any]]) -> di
             elif predicted == "UNKNOWN":
                 safe_unknown += 1
             elif predicted == "MAY":
+                may_all_actuals.append(actual_present)
+                if expected_present:
+                    may_pos_actuals.append(actual_present)
+                    if actual_present:
+                        may_positive_witness_matches += 1
+                else:
+                    may_neg_actuals.append(actual_present)
+                    if not actual_present:
+                        may_negative_witness_matches += 1
                 if actual_present == expected_present:
                     exact_matches += 1
                 else:
                     over_approx_may += 1
+                    may_witness_findings.append(
+                        {
+                            "kind": "MAY_WITNESS_MISMATCH",
+                            "repoId": repo_id,
+                            "sliceId": slice_id,
+                            "worldId": w_id,
+                            "predictedTruth": "MAY",
+                            "expectedPresent": expected_present,
+                            "actualPresent": actual_present,
+                        }
+                    )
+
+        if predicted == "MAY" and may_all_actuals:
+            may_slices_verified += 1
+            if may_pos_actuals and may_neg_actuals:
+                if all(may_pos_actuals) and not any(may_neg_actuals):
+                    may_symmetric_pair_matches += 1
+                else:
+                    may_symmetric_pair_mismatches += 1
+            raw_exp = sl.get("predictedExposure") if sl.get("predictedExposure") is not None else sl.get("mayExposureRatio")
+            if raw_exp is not None:
+                pred_exp = float(raw_exp)
+                obs_rate = sum(1 for a in may_all_actuals if a) / len(may_all_actuals)
+                cal_predicted.append(pred_exp)
+                cal_observed.append(obs_rate)
+                cal_abs_errors.append(abs(pred_exp - obs_rate))
 
         if slice_had_init_failure:
             runtime_init_failed_slices += 1
@@ -1071,6 +1118,18 @@ def verify_closed_denominator_results(slice_results: list[dict[str, Any]]) -> di
         "sliceRunSuccessRate": slice_run_success_rate,
         "recommendedWorldsTargetMet": resolved_worlds >= SOUNDNESS_RECOMMENDED_MIN_WORLDS,
         "unsoundWitnessFindings": unsound_witness_findings,
+        "maySlicesVerified": may_slices_verified,
+        "mayPositiveWitnessMatches": may_positive_witness_matches,
+        "mayNegativeWitnessMatches": may_negative_witness_matches,
+        "maySymmetricPairMatches": may_symmetric_pair_matches,
+        "maySymmetricPairMismatches": may_symmetric_pair_mismatches,
+        "mayWitnessFindings": may_witness_findings,
+        "mayExposureCalibration": {
+            "slicesEvaluated": len(cal_abs_errors),
+            "meanPredictedExposure": round(sum(cal_predicted) / len(cal_predicted), 6) if cal_predicted else None,
+            "meanObservedRealizationRate": round(sum(cal_observed) / len(cal_observed), 6) if cal_observed else None,
+            "meanAbsCalibrationError": round(sum(cal_abs_errors) / len(cal_abs_errors), 6) if cal_abs_errors else None,
+        },
     }
 
 

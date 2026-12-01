@@ -137,7 +137,12 @@ class UniversalSpringSemanticsTest {
                   @org.springframework.web.bind.annotation.GetMapping("/duplicate") @org.springframework.web.bind.annotation.PostMapping("/other") String conflict(){return "";}
                 }
                 """),false);
-        var result=WebRouteMapper.map(f.source(),Map.of(),100);assertEquals(3,result.rows().size());assertTrue(result.routes().isEmpty());assertEquals(3,result.gaps().size());
+        var result=WebRouteMapper.map(f.source(),Map.of(),100);
+        assertEquals(3,result.rows().size());
+        assertEquals(1,result.routes().size());
+        assertEquals("/inherited",result.routes().getFirst().path());
+        assertEquals(List.of("GET"),result.routes().getFirst().methods());
+        assertEquals(2,result.gaps().size());
     }
     @Test void basicSpelAgreesWithActualPinnedSpringInterpreterForSupportedControls() throws Exception {
         var f=fixture(Map.of("fixture/X.java","class X {}"),false);var evidence=UniversalSpringEvidence.derived(f.source().identity(),"authored-control");

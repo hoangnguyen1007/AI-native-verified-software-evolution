@@ -116,6 +116,105 @@ class AffectedTestSelectorTest {
         assertEquals(100.0, evaluated.recallPercent());
     }
 
+    @Test
+    void waveD3DefaultSingletonScopeCustomPropertySourceSpringBootTestFqnFilterAndCrossModules() {
+        String snapCtxId = SNAPSHOT.value();
+        String ctxId = "ctx:" + ContentDigest.sha256Utf8("d3-rts").value();
+        var evList = new ArrayList<GraphEvidence>();
+        var nodes = new ArrayList<KnowledgeGraph.Node>();
+        var edges = new ArrayList<KnowledgeGraph.Edge>();
+
+        evList.add(GraphEvidence.capture("source.snapshot", Map.of("snapshot", snapCtxId)));
+        evList.add(GraphEvidence.capture("spring.context", Map.of("module", "core", "sourceSet", "main")));
+
+        var files = List.of(
+                "module-core/src/main/java/com/acme/core/UnannotatedService.java",
+                "module-core/src/main/java/com/acme/core/SiblingService.java",
+                "module-core/src/main/resources/custom-routing.properties",
+                "module-core/src/main/resources/security-context.xml",
+                "module-web/src/test/java/com/acme/web/SiblingWebTest.java",
+                "module-web/src/test/java/com/acme/web/BootIntegrationIT.java");
+        var docIds = new HashMap<String, String>();
+        for (String path : files) {
+            String docId = "doc:" + ContentDigest.sha256Utf8(path).value();
+            docIds.put(path, docId);
+            var docEv = GraphEvidence.capture("source.document", Map.of("path", path, "identity", docId));
+            evList.add(docEv);
+            nodes.add(new KnowledgeGraph.Node(docId, snapCtxId, "SOURCE_DOCUMENT", List.of(docEv.identity())));
+        }
+
+        String uSvc = addType(ctxId, "com.acme.core.UnannotatedService",
+                docIds.get("module-core/src/main/java/com/acme/core/UnannotatedService.java"), evList, nodes);
+        String sSvc = addType(ctxId, "com.acme.core.SiblingService",
+                docIds.get("module-core/src/main/java/com/acme/core/SiblingService.java"), evList, nodes);
+        String webTest = addType(ctxId, "com.acme.web.SiblingWebTest",
+                docIds.get("module-web/src/test/java/com/acme/web/SiblingWebTest.java"), evList, nodes);
+
+        // @SpringBootTest annotated test class (not directly calling UnannotatedService)
+        String bootItId = "type:" + ContentDigest.sha256Utf8("com.acme.web.BootIntegrationIT").value();
+        var bootEv = GraphEvidence.capture("java.declaration", Map.of(
+                "annotations", List.of("org.springframework.boot.test.context.SpringBootTest"),
+                "entity", Map.of(
+                        "canonicalName", "java:v1:[\"type\",\"com.acme.web\",\"BootIntegrationIT\"]",
+                        "declaration", Map.of("document", docIds.get("module-web/src/test/java/com/acme/web/BootIntegrationIT.java"),
+                                "startLine", 1, "startColumn", 1, "endLine", 10, "endColumn", 1))));
+        evList.add(bootEv);
+        nodes.add(new KnowledgeGraph.Node(bootItId, ctxId, "TYPE", List.of(bootEv.identity())));
+
+        // Spring bean node WITH NO EXPLICIT `scope` attribute -> defaults to singleton + @PropertySource hint
+        String beanNoScope = "bean:" + ContentDigest.sha256Utf8("defaultScopeBean").value();
+        var beanEv = GraphEvidence.capture("spring.bean", Map.of(
+                "beanId", "defaultScopeBean",
+                "className", "com.acme.core.SharedDefaultBean",
+                "annotation", "@PropertySource(\"classpath:custom-routing.properties\")"));
+        evList.add(beanEv);
+        nodes.add(new KnowledgeGraph.Node(beanNoScope, ctxId, "SPRING_BEAN", List.of(beanEv.identity())));
+
+        // UnannotatedService + SiblingService share default-singleton bean; SiblingWebTest -> SiblingService
+        addEdge(ctxId, "spring.selected-binding", uSvc, beanNoScope, evList, edges);
+        addEdge(ctxId, "spring.selected-binding", sSvc, beanNoScope, evList, edges);
+        addEdge(ctxId, "java.calls", webTest, sSvc, evList, edges);
+
+        // Also mark UnannotatedService as a Spring @Service so @SpringBootTest test triggers conservatively
+        var svcAnnEv = GraphEvidence.capture("java.annotation", Map.of("name", "Service"));
+        evList.add(svcAnnEv);
+        for (int i = 0; i < nodes.size(); i++) {
+            if (nodes.get(i).identity().equals(uSvc)) {
+                nodes.set(i, new KnowledgeGraph.Node(uSvc, ctxId, "TYPE",
+                        List.of(nodes.get(i).evidence().getFirst(), svcAnnEv.identity())));
+            }
+        }
+
+        var graph = new KnowledgeGraph(SNAPSHOT,
+                List.of(
+                        new KnowledgeGraph.Context(snapCtxId, SNAPSHOT, Optional.empty(), evList.get(0).identity()),
+                        new KnowledgeGraph.Context(ctxId, SNAPSHOT, Optional.empty(), evList.get(1).identity())),
+                nodes, edges, evList);
+
+        // 1. Default singleton propagation + @SpringBootTest + FQN filter + cross-module <editedMods>,<testMods>
+        var res = AffectedTestSelector.select(graph, ctxId,
+                List.of("module-core/src/main/java/com/acme/core/UnannotatedService.java"));
+        assertEquals(AffectedTestSelector.SelectionMode.SELECTED_TESTS, res.mode(), res.rationale());
+        var selectedNames = res.selectedTests().stream().map(AffectedTestSelector.SelectedTest::testClass).toList();
+        assertTrue(selectedNames.contains("SiblingWebTest"), "Default unannotated bean must propagate singleton impact");
+        assertTrue(selectedNames.contains("BootIntegrationIT"), "@SpringBootTest test must be selected on Spring bean edit");
+        String filter = res.mavenTestFilter().orElse("");
+        assertTrue(filter.contains("com.acme.web.SiblingWebTest"), "Filter must be FQN: " + filter);
+        assertTrue(filter.contains("com.acme.web.BootIntegrationIT"), "Filter must include @SpringBootTest FQN: " + filter);
+
+        var mods = AffectedTestSelector.computeAffectedMavenModules(
+                List.of("module-core/src/main/java/com/acme/core/UnannotatedService.java"), res);
+        assertEquals(List.of("module-core", "module-web"), mods);
+
+        // 2. *-context.xml and @PropertySource custom file fail closed to FULL_SUITE
+        var ctxXml = AffectedTestSelector.select(graph, ctxId, List.of("module-core/src/main/resources/security-context.xml"));
+        assertEquals(AffectedTestSelector.SelectionMode.FULL_SUITE, ctxXml.mode());
+
+        var propSrc = AffectedTestSelector.select(graph, ctxId, List.of("module-core/src/main/resources/custom-routing.properties"));
+        assertEquals(AffectedTestSelector.SelectionMode.FULL_SUITE, propSrc.mode());
+        assertTrue(propSrc.rationale().contains("SAFETY_FALLBACK_PROPERTY_SOURCE_EDIT"));
+    }
+
     private static KnowledgeGraph buildGraphWithSharedAspectAdvisingTwoServices() {
         var base = buildGraph();
         String ctxId = base.contexts().stream()

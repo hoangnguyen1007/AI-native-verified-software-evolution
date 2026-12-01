@@ -328,9 +328,17 @@ public final class RepairVerificationReport {
         List<RoundSummary> safeRounds = rounds == null ? List.of() : List.copyOf(rounds);
 
         var recipeIdOpt = proposal.candidate().recipe().map(JavaRepairRecipes.Spec::id);
-        boolean openRewriteRecipe = recipeIdOpt.isPresent() && (recipeIdOpt.orElseThrow().startsWith("java.")
-                || recipeIdOpt.orElseThrow().startsWith("openrewrite.")
-                || recipeIdOpt.orElseThrow().startsWith("spring."));
+        boolean openRewriteRecipe = recipeIdOpt
+                .flatMap(JavaRepairRecipes::find)
+                .map(JavaRepairRecipes::isCompoundArchitectureRecipe)
+                .orElse(false)
+                || recipeIdOpt.map(id -> id.startsWith("openrewrite.")).orElse(false);
+
+        var qmoodDeltaOpt = Optional.of(computeQmoodDelta(
+                baselineGraph, context, candidateGraph, candContext, scoreDelta, structuralDelta));
+        var astPurityOpt = Optional.of(computeAstPurity(
+                baselineGraph, verification.checks(), recipeIdOpt, openRewriteRecipe, proposal));
+        boolean openRewriteLstVerified = Boolean.TRUE.equals(astPurityOpt.orElseThrow().get("openRewriteLstVerified"));
         var provenance = new Provenance(
                 proposal.identity(),
                 proposal.candidate().patchDigest(),
@@ -341,11 +349,7 @@ public final class RepairVerificationReport {
                 recipeIdOpt,
                 verification.plan().edits(),
                 openRewriteRecipe ? Optional.of("8.87.7") : Optional.empty(),
-                Optional.of(openRewriteRecipe));
-
-        var qmoodDeltaOpt = Optional.of(computeQmoodDelta(
-                baselineGraph, context, candidateGraph, candContext, scoreDelta, structuralDelta));
-        var astPurityOpt = Optional.of(computeAstPurity(verification.checks(), recipeIdOpt, openRewriteRecipe, proposal));
+                Optional.of(openRewriteLstVerified));
         var fourGateOpt = Optional.of(computeFourGateEvaluation(
                 sandbox, effectiveSpring, effectiveBehavioral, qmoodDeltaOpt.orElseThrow(), astPurityOpt.orElseThrow()));
 
@@ -379,7 +383,7 @@ public final class RepairVerificationReport {
         out.put("beforeAttributes", beforeSnap.attributes().toView());
         if (candidateGraph.isEmpty()) {
             out.put("evaluated", false);
-            out.put("passed", true);
+            out.put("passed", false);
             out.put("status", "NOT_EVALUATED");
             out.put("understandabilityFloorPercent", BigDecimal.valueOf(QmoodQualityModel.DEFAULT_UNDERSTANDABILITY_FLOOR_PERCENT));
             return Collections.unmodifiableMap(out);
@@ -410,9 +414,10 @@ public final class RepairVerificationReport {
     }
 
     private static Map<String, Object> computeAstPurity(
+            KnowledgeGraph baselineGraph,
             List<CapturedRepairVerification.Check> checks,
             Optional<String> recipeIdOpt,
-            boolean openRewriteLstVerified,
+            boolean openRewriteRecipe,
             CapturedRepair.Proposal proposal) {
         var out = new LinkedHashMap<String, Object>();
         boolean purityCheckFailed = false;
@@ -430,14 +435,68 @@ public final class RepairVerificationReport {
         }
         String patchText = proposal.candidate().patch();
         boolean nonEmptyPatch = patchText != null && !patchText.isBlank();
-        boolean passed = !purityCheckFailed && !hollowStub && nonEmptyPatch;
+
+        var fileIndex = CapturedFileIndex.forGraph(baselineGraph);
+        var beforeFiles = new TreeMap<String, String>();
+        for (var e : proposal.candidate().edits()) {
+            String norm = CapturedFileIndex.normalizePath(e.path());
+            if (norm.endsWith(".java")) {
+                fileIndex.findExact(norm)
+                        .flatMap(entry -> fileIndex.readText(baselineGraph, entry))
+                        .ifPresent(txt -> beforeFiles.put(norm, txt));
+            }
+        }
+        if (nonEmptyPatch) {
+            for (String line : patchText.split("\\R")) {
+                if (line.startsWith("--- ") || line.startsWith("+++ ")) {
+                    String p = line.substring(4).strip();
+                    int tab = p.indexOf('\t');
+                    if (tab >= 0) p = p.substring(0, tab).strip();
+                    if (!"/dev/null".equals(p)) {
+                        if (p.startsWith("a/") || p.startsWith("b/")) p = p.substring(2);
+                        String norm = CapturedFileIndex.normalizePath(p);
+                        if (norm.endsWith(".java") && !beforeFiles.containsKey(norm)) {
+                            fileIndex.findExact(norm)
+                                    .flatMap(entry -> fileIndex.readText(baselineGraph, entry))
+                                    .ifPresent(txt -> beforeFiles.put(norm, txt));
+                        }
+                    }
+                }
+            }
+        }
+
+        Map<String, String> afterFiles = nonEmptyPatch
+                ? AstRefactoringPurityVerifier.applyUnifiedPatch(beforeFiles, patchText)
+                : Map.of();
+        boolean hasJavaSources = beforeFiles.keySet().stream().anyMatch(p -> p.endsWith(".java"))
+                || afterFiles.keySet().stream().anyMatch(p -> p.endsWith(".java"));
+
+        boolean evaluated = false;
+        boolean intentPassed = false;
+        boolean purityPassed = false;
+        boolean lstVerified = false;
+        boolean passed = false;
+
+        if (hasJavaSources && nonEmptyPatch) {
+            var verif = AstRefactoringPurityVerifier.verifyGeneralPatch(beforeFiles, afterFiles);
+            evaluated = true;
+            hollowStub = hollowStub || verif.hollowStubDetected();
+            violations.addAll(verif.violations());
+            intentPassed = !purityCheckFailed && verif.intentPassed();
+            purityPassed = !purityCheckFailed && !hollowStub && verif.purityPassed();
+            lstVerified = openRewriteRecipe && verif.openRewriteLstValid();
+            passed = !purityCheckFailed && !hollowStub && verif.passed();
+        } else {
+            violations.add("AST_PURITY_SOURCE_UNAVAILABLE: captured Java sources required for passive AST/LST check");
+        }
+
         out.put("version", AstRefactoringPurityVerifier.VERSION);
-        out.put("evaluated", true);
+        out.put("evaluated", evaluated);
         out.put("passed", passed);
-        out.put("intentPassed", nonEmptyPatch && !purityCheckFailed);
-        out.put("purityPassed", !purityCheckFailed && !hollowStub);
+        out.put("intentPassed", intentPassed);
+        out.put("purityPassed", purityPassed);
         out.put("hollowStubDetected", hollowStub);
-        out.put("openRewriteLstVerified", openRewriteLstVerified);
+        out.put("openRewriteLstVerified", lstVerified);
         recipeIdOpt.ifPresent(id -> out.put("recipeId", id));
         out.put("strategy", proposal.candidate().strategy().name());
         out.put("violations", List.copyOf(violations));
@@ -461,32 +520,33 @@ public final class RepairVerificationReport {
                 "testsFailed", sandbox.testsFailed()));
 
         boolean g2Eval = springOpt.isPresent();
-        boolean g2Pass = g2Eval && springOpt.orElseThrow().status() != SpringPreservationChecker.Status.DRIFT_DETECTED;
+        boolean g2Pass = g2Eval && (springOpt.orElseThrow().status() == SpringPreservationChecker.Status.PRESERVED
+                || springOpt.orElseThrow().status() == SpringPreservationChecker.Status.NOT_APPLICABLE);
         out.put("springPreservation", Map.of(
                 "status", !g2Eval ? "NOT_EVALUATED" : (g2Pass ? "PASS" : "FAIL"),
                 "passed", g2Pass,
                 "detail", g2Eval ? springOpt.orElseThrow().status().name() : "UNAVAILABLE"));
 
-        boolean g3Pass = Boolean.TRUE.equals(astPurity.get("passed"));
+        boolean g3Eval = Boolean.TRUE.equals(astPurity.get("evaluated"));
+        boolean g3Pass = g3Eval && Boolean.TRUE.equals(astPurity.get("passed"))
+                && !Boolean.TRUE.equals(astPurity.get("hollowStubDetected"));
         out.put("astPurity", Map.of(
-                "status", g3Pass ? "PASS" : "FAIL",
+                "status", !g3Eval ? "NOT_EVALUATED" : (g3Pass ? "PASS" : "FAIL"),
                 "passed", g3Pass,
                 "openRewriteLstVerified", Boolean.TRUE.equals(astPurity.get("openRewriteLstVerified"))));
 
         boolean g4Eval = Boolean.TRUE.equals(qmoodDelta.get("evaluated"));
-        boolean g4Pass = Boolean.TRUE.equals(qmoodDelta.get("passed"));
+        boolean g4Pass = g4Eval && Boolean.TRUE.equals(qmoodDelta.get("passed"));
         out.put("qmoodGuard", Map.of(
                 "status", !g4Eval ? "NOT_EVALUATED" : (g4Pass ? "PASS" : "FAIL"),
                 "passed", g4Pass,
                 "understandabilityDeltaPercent", qmoodDelta.getOrDefault("understandabilityDeltaPercent", BigDecimal.ZERO)));
 
-        boolean behavOk = behavOpt.map(b ->
-                        b.verdict() != BehavioralDiffService.BehavioralVerdict.BEHAVIOR_CHANGED
-                                || b.witnesses().stream().noneMatch(
-                                        w -> w.intentClassification() == BehavioralDiffService.IntentClassification.UNINTENDED_REGRESSION))
-                .orElse(true);
-        out.put("behavioralOk", behavOk);
-        out.put("allGatesPassed", (!g1Eval || g1Pass) && g2Pass && g3Pass && g4Pass && behavOk);
+        boolean behavEval = behavOpt.isPresent();
+        boolean behavPass = behavEval
+                && behavOpt.orElseThrow().verdict() == BehavioralDiffService.BehavioralVerdict.EQUIVALENT_ON_BOUNDED_CHECKS;
+        out.put("behavioralOk", behavPass);
+        out.put("allGatesPassed", g1Eval && g1Pass && g2Eval && g2Pass && g3Eval && g3Pass && g4Eval && g4Pass && behavEval && behavPass);
         return Collections.unmodifiableMap(out);
     }
 

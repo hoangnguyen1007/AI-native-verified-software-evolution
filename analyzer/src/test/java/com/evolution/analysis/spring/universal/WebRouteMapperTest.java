@@ -164,9 +164,16 @@ class WebRouteMapperTest {
         var outcomes = docs.stream()
                 .map(d -> new SourceOutcome(d.identity(), SourceOutcome.State.PROCESSED, List.of()))
                 .toList();
+        var countsByKind = new HashMap<String, Integer>();
+        for (var occ : rels) {
+            countsByKind.merge(occ.relationship().kind().value(), 1, Integer::sum);
+        }
         var coverage = FrontendRequest.CATEGORIES.stream()
-                .map(c -> new CategoryCoverage(new RelationshipKind("java." + c), CategoryCoverage.Support.IMPLEMENTED,
-                        c.equals("declares") ? rels.size() : 0, c.equals("declares") ? rels.size() : 0, 0))
+                .map(c -> {
+                    int cnt = countsByKind.getOrDefault("java." + c, 0);
+                    return new CategoryCoverage(new RelationshipKind("java." + c), CategoryCoverage.Support.IMPLEMENTED,
+                            cnt, cnt, 0);
+                })
                 .toList();
         var frontend = new FrontendResult(manifest.identity(), PROVIDER, FrontendResult.State.COMPLETED,
                 declarations, rels, observations, outcomes, coverage, List.of(), List.of(), anns, List.of(), typeDecls);
@@ -198,6 +205,252 @@ class WebRouteMapperTest {
         assertEquals(WebRouteMapper.Status.UNKNOWN, customRow.status());
         var badRow = result.rows().stream().filter(r -> r.handler().equals(badMethod.identity())).findFirst().orElseThrow();
         assertEquals(WebRouteMapper.Status.UNKNOWN, badRow.status());
+    }
+
+    @Test
+    void mapsInheritedRequestMappingsAndRepositoryRestResourceWithoutMappingFeignInterfaces() {
+        String apiIface = """
+                package demo;
+                import org.springframework.web.bind.annotation.RequestMapping;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RequestMapping("/v1/orders")
+                public interface OrdersApi {
+                    @GetMapping("/{id}")
+                    String findOne();
+                    @GetMapping("/summary")
+                    String summary();
+                }
+                """;
+        String concreteCtrl = """
+                package demo;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.RequestMapping;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                @RequestMapping("/tenant")
+                public class OrdersController implements OrdersApi {
+                    @GetMapping("/summary")
+                    public String summary() { return "overridden"; }
+                }
+                """;
+        String baseClass = """
+                package demo;
+                import org.springframework.web.bind.annotation.PostMapping;
+                public abstract class AbstractAuditController {
+                    @PostMapping("/audit")
+                    public String recordAudit() { return "ok"; }
+                }
+                """;
+        String subCtrl = """
+                package demo;
+                import org.springframework.stereotype.Controller;
+                import org.springframework.web.bind.annotation.RequestMapping;
+                @Controller
+                @RequestMapping("/admin")
+                public class AdminAuditController extends AbstractAuditController {}
+                """;
+        String feignClient = """
+                package demo;
+                import org.springframework.cloud.openfeign.FeignClient;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @FeignClient(name = "billing-service")
+                public interface BillingClient {
+                    @GetMapping("/feign/invoices")
+                    String list();
+                }
+                """;
+        String catalogRepo = """
+                package demo;
+                import org.springframework.data.rest.core.annotation.RepositoryRestResource;
+                @RepositoryRestResource(path = "catalog-items")
+                public interface CatalogItemRepository {}
+                """;
+        String hiddenRepo = """
+                package demo;
+                import org.springframework.data.rest.core.annotation.RepositoryRestResource;
+                @RepositoryRestResource(path = "secret", exported = false)
+                public interface SecretRepository {}
+                """;
+        String restAwareCtrl = """
+                package demo;
+                import org.springframework.data.rest.webmvc.BasePathAwareController;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @BasePathAwareController
+                public class HalSearchController {
+                    @GetMapping("/hal/search")
+                    public String search() { return "hal"; }
+                }
+                """;
+
+        var module = ModuleDescriptor.create(REPO, ".", "app");
+        var docsByPath = new LinkedHashMap<String, SourceDocument>();
+        var files = new ArrayList<SnapshotFile>();
+        var docs = new ArrayList<SourceDocument>();
+        var sourceInputs = new ArrayList<SourceInput>();
+        var raw = new TreeMap<String, String>();
+        raw.put("src/main/java/demo/OrdersApi.java", apiIface);
+        raw.put("src/main/java/demo/OrdersController.java", concreteCtrl);
+        raw.put("src/main/java/demo/AbstractAuditController.java", baseClass);
+        raw.put("src/main/java/demo/AdminAuditController.java", subCtrl);
+        raw.put("src/main/java/demo/BillingClient.java", feignClient);
+        raw.put("src/main/java/demo/CatalogItemRepository.java", catalogRepo);
+        raw.put("src/main/java/demo/SecretRepository.java", hiddenRepo);
+        raw.put("src/main/java/demo/HalSearchController.java", restAwareCtrl);
+        for (var e : raw.entrySet()) {
+            byte[] bytes = e.getValue().getBytes(StandardCharsets.UTF_8);
+            var doc = SourceDocument.create(REPO, module, e.getKey(), ContentDigest.sha256(bytes), SourceClassification.MAIN);
+            docs.add(doc);
+            files.add(SnapshotFile.from(doc));
+            sourceInputs.add(new SourceInput(doc, bytes));
+            docsByPath.put(e.getKey(), doc);
+        }
+
+        var snapshot = RepositorySnapshot.create(REPO, Optional.empty(), false, files, docs);
+        var platform = PlatformInput.create(21, "21", "test", List.of(
+                new PlatformInput.Artifact("java.base.jmod", ContentDigest.sha256Utf8("jbase"),
+                        Path.of("java.base.jmod"), PlatformInput.Format.JMOD)));
+        var plan = new FrontendPlan(Optional.of(21), Optional.of(21), false,
+                ContentDigest.sha256Utf8("cp"), ContentDigest.sha256Utf8("dec"));
+        var options = FrontendRequest.options(plan, module.identity(), SourceClassification.MAIN, docs, platform);
+        var comp = new ManifestComponent(PROVIDER, ContentDigest.sha256Utf8("comp"));
+        var manifest = AnalysisManifest.create(PROVIDER, snapshot, List.of(module), List.of(platform.entry()),
+                AnalysisConfiguration.create(PROVIDER, options), comp, comp, comp);
+        var request = new FrontendRequest(manifest, module.identity(), SourceClassification.MAIN,
+                plan, sourceInputs, platform, List.of());
+
+        var scope = EntityScope.project(module.identity());
+        var declarations = new ArrayList<DeclarationRecord>();
+        var typeDecls = new ArrayList<TypeDeclarationRecord>();
+        var anns = new ArrayList<AnnotationUseRecord>();
+        var rels = new ArrayList<RelationshipOccurrence>();
+
+        var ifaceDoc = docsByPath.get("src/main/java/demo/OrdersApi.java");
+        var ifaceType = typeEntity(scope, ifaceDoc, "demo", "OrdersApi", 5);
+        var ifaceFindOne = methodEntity(scope, ifaceDoc, "demo", "OrdersApi", "findOne", 7);
+        var ifaceSummary = methodEntity(scope, ifaceDoc, "demo", "OrdersApi", "summary", 9);
+        declarations.add(new DeclarationRecord(ifaceType, "public interface OrdersApi {}", SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
+        typeDecls.add(new TypeDeclarationRecord(ifaceType.identity(), TypeDeclarationRecord.Kind.INTERFACE, true, true));
+        addMethod(declarations, rels, ifaceType, ifaceFindOne, "String findOne()");
+        addMethod(declarations, rels, ifaceType, ifaceSummary, "String summary()");
+        anns.add(ann(ifaceDoc, ifaceType.identity(), 4, 1, "@RequestMapping(\"/v1/orders\")"));
+        anns.add(ann(ifaceDoc, ifaceFindOne.identity(), 6, 2, "@GetMapping(\"/{id}\")"));
+        anns.add(ann(ifaceDoc, ifaceSummary.identity(), 8, 3, "@GetMapping(\"/summary\")"));
+
+        var ctrlDoc = docsByPath.get("src/main/java/demo/OrdersController.java");
+        var ctrlType = typeEntity(scope, ctrlDoc, "demo", "OrdersController", 7);
+        var ctrlSummary = methodEntity(scope, ctrlDoc, "demo", "OrdersController", "summary", 9);
+        addController(declarations, typeDecls, ctrlType, "public class OrdersController implements OrdersApi {}");
+        addMethod(declarations, rels, ctrlType, ctrlSummary, "public String summary()");
+        anns.add(ann(ctrlDoc, ctrlType.identity(), 5, 4, "@RestController"));
+        anns.add(ann(ctrlDoc, ctrlType.identity(), 6, 5, "@RequestMapping(\"/tenant\")"));
+        anns.add(ann(ctrlDoc, ctrlSummary.identity(), 8, 6, "@GetMapping(\"/summary\")"));
+        rels.add(RelationshipOccurrence.create(
+                SemanticRelationship.create(ctrlType.identity(), new RelationshipKind("java.implements"),
+                        new RelationshipTarget.Resolved(ifaceType.identity())),
+                ctrlType.declaration().orElseThrow(), 0, SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
+
+        var baseDoc = docsByPath.get("src/main/java/demo/AbstractAuditController.java");
+        var baseType = typeEntity(scope, baseDoc, "demo", "AbstractAuditController", 3);
+        var auditMethod = methodEntity(scope, baseDoc, "demo", "AbstractAuditController", "recordAudit", 5);
+        declarations.add(new DeclarationRecord(baseType, "public abstract class AbstractAuditController {}", SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
+        typeDecls.add(new TypeDeclarationRecord(baseType.identity(), TypeDeclarationRecord.Kind.CLASS, true, true));
+        addMethod(declarations, rels, baseType, auditMethod, "public String recordAudit()");
+        anns.add(ann(baseDoc, auditMethod.identity(), 4, 7, "@PostMapping(\"/audit\")"));
+
+        var subDoc = docsByPath.get("src/main/java/demo/AdminAuditController.java");
+        var subType = typeEntity(scope, subDoc, "demo", "AdminAuditController", 6);
+        addController(declarations, typeDecls, subType, "public class AdminAuditController extends AbstractAuditController {}");
+        anns.add(ann(subDoc, subType.identity(), 4, 8, "@Controller"));
+        anns.add(ann(subDoc, subType.identity(), 5, 9, "@RequestMapping(\"/admin\")"));
+        rels.add(RelationshipOccurrence.create(
+                SemanticRelationship.create(subType.identity(), new RelationshipKind("java.extends"),
+                        new RelationshipTarget.Resolved(baseType.identity())),
+                subType.declaration().orElseThrow(), 0, SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
+
+        var feignDoc = docsByPath.get("src/main/java/demo/BillingClient.java");
+        var feignType = typeEntity(scope, feignDoc, "demo", "BillingClient", 5);
+        var feignList = methodEntity(scope, feignDoc, "demo", "BillingClient", "list", 7);
+        declarations.add(new DeclarationRecord(feignType, "public interface BillingClient {}", SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
+        typeDecls.add(new TypeDeclarationRecord(feignType.identity(), TypeDeclarationRecord.Kind.INTERFACE, true, true));
+        addMethod(declarations, rels, feignType, feignList, "String list()");
+        anns.add(ann(feignDoc, feignType.identity(), 4, 10, "@FeignClient(name = \"billing-service\")"));
+        anns.add(ann(feignDoc, feignList.identity(), 6, 11, "@GetMapping(\"/feign/invoices\")"));
+
+        var catRepoDoc = docsByPath.get("src/main/java/demo/CatalogItemRepository.java");
+        var catRepoType = typeEntity(scope, catRepoDoc, "demo", "CatalogItemRepository", 4);
+        declarations.add(new DeclarationRecord(catRepoType, "public interface CatalogItemRepository {}", SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
+        typeDecls.add(new TypeDeclarationRecord(catRepoType.identity(), TypeDeclarationRecord.Kind.INTERFACE, true, true));
+        anns.add(ann(catRepoDoc, catRepoType.identity(), 3, 12, "@RepositoryRestResource(path = \"catalog-items\")"));
+
+        var hidRepoDoc = docsByPath.get("src/main/java/demo/SecretRepository.java");
+        var hidRepoType = typeEntity(scope, hidRepoDoc, "demo", "SecretRepository", 4);
+        declarations.add(new DeclarationRecord(hidRepoType, "public interface SecretRepository {}", SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
+        typeDecls.add(new TypeDeclarationRecord(hidRepoType.identity(), TypeDeclarationRecord.Kind.INTERFACE, true, true));
+        anns.add(ann(hidRepoDoc, hidRepoType.identity(), 3, 13, "@RepositoryRestResource(path = \"secret\", exported = false)"));
+
+        var halDoc = docsByPath.get("src/main/java/demo/HalSearchController.java");
+        var halType = typeEntity(scope, halDoc, "demo", "HalSearchController", 5);
+        var halMethod = methodEntity(scope, halDoc, "demo", "HalSearchController", "search", 7);
+        addController(declarations, typeDecls, halType, "public class HalSearchController {}");
+        addMethod(declarations, rels, halType, halMethod, "public String search()");
+        anns.add(ann(halDoc, halType.identity(), 4, 14, "@BasePathAwareController"));
+        anns.add(ann(halDoc, halMethod.identity(), 6, 15, "@GetMapping(\"/hal/search\")"));
+
+        var observations = rels.stream()
+                .map(occ -> new ObservationRecord(occ.span().document(), occ.relationship().kind(),
+                        Optional.of(occ.span()), SemanticStatus.RESOLVED,
+                        ObservationRecord.EvidenceState.VERIFIED, ObservationRecord.EvidenceState.VERIFIED,
+                        Optional.of(occ.identity()), occ.relationship().kind().value(), List.of()))
+                .toList();
+        var outcomes = docs.stream()
+                .map(d -> new SourceOutcome(d.identity(), SourceOutcome.State.PROCESSED, List.of()))
+                .toList();
+        var countsByKind = new HashMap<String, Integer>();
+        for (var occ : rels) {
+            countsByKind.merge(occ.relationship().kind().value(), 1, Integer::sum);
+        }
+        var coverage = FrontendRequest.CATEGORIES.stream()
+                .map(c -> {
+                    int cnt = countsByKind.getOrDefault("java." + c, 0);
+                    return new CategoryCoverage(new RelationshipKind("java." + c), CategoryCoverage.Support.IMPLEMENTED,
+                            cnt, cnt, 0);
+                })
+                .toList();
+        var frontend = new FrontendResult(manifest.identity(), PROVIDER, FrontendResult.State.COMPLETED,
+                declarations, rels, observations, outcomes, coverage, List.of(), List.of(), anns, List.of(), typeDecls);
+
+        var framework = new SpringFrameworkEvidence(false, Optional.of(plan.classpathManifest()), List.of());
+        var evidence = new SpringSourceEvidence(request, frontend, framework,
+                SpringFrameworkEvidence.ValidationMode.COMPATIBLE_FAMILY_OR_SOURCE_SCOPED);
+        var result = WebRouteMapper.map(evidence, Map.of("spring.data.rest.base-path", "/data-api"), 100);
+
+        // Inherited interface method maps onto concrete OrdersController (/tenant/{id}); overridden summary maps only once cleanly
+        assertTrue(result.routes().stream().anyMatch(r ->
+                r.controller().equals(ctrlType.identity()) && r.path().equals("/tenant/{id}") && r.methods().equals(List.of("GET"))),
+                () -> "Expected inherited OrdersApi.findOne onto OrdersController: " + result.routes());
+        assertEquals(1, result.routes().stream().filter(r -> r.path().equals("/tenant/summary")).count(),
+                () -> "Overridden controller method must not duplicate route: " + result.routes());
+        // Abstract superclass method maps onto concrete AdminAuditController (/admin/audit)
+        assertTrue(result.routes().stream().anyMatch(r ->
+                r.controller().equals(subType.identity()) && r.path().equals("/admin/audit") && r.methods().equals(List.of("POST"))),
+                () -> "Expected inherited AbstractAuditController.recordAudit onto AdminAuditController: " + result.routes());
+        // @BasePathAwareController maps /hal/search
+        assertTrue(result.routes().stream().anyMatch(r ->
+                r.controller().equals(halType.identity()) && r.path().equals("/hal/search") && r.methods().equals(List.of("GET"))));
+        // @RepositoryRestResource emits collection + item endpoints under spring.data.rest.base-path, respecting exported=false
+        assertTrue(result.routes().stream().anyMatch(r ->
+                r.controller().equals(catRepoType.identity()) && r.path().equals("/data-api/catalog-items")
+                        && r.methods().equals(List.of("GET", "POST"))));
+        assertTrue(result.routes().stream().anyMatch(r ->
+                r.controller().equals(catRepoType.identity()) && r.path().equals("/data-api/catalog-items/{id}")
+                        && r.methods().equals(List.of("DELETE", "GET", "PATCH", "PUT"))));
+        assertFalse(result.routes().stream().anyMatch(r -> r.path().contains("secret")),
+                "exported=false RepositoryRestResource must not expose routes");
+        // Negative control: @FeignClient-only interface must stay NOT_CONTROLLER with zero routes
+        assertFalse(result.routes().stream().anyMatch(r -> r.path().contains("/feign/invoices")),
+                "@FeignClient-only interface must never be mapped as a server controller");
+        var feignRow = result.rows().stream().filter(r -> r.handler().equals(feignList.identity())).findFirst().orElseThrow();
+        assertEquals(WebRouteMapper.Status.NOT_CONTROLLER, feignRow.status());
     }
 
     private static Entity typeEntity(EntityScope scope, SourceDocument doc, String pkg, String name, int line) {

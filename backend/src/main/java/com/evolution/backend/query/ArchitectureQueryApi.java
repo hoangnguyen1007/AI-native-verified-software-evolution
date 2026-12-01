@@ -3,6 +3,7 @@ package com.evolution.backend.query;
 import com.evolution.analysis.assessment.v2.ArchitectureAssessmentV2;
 import com.evolution.analysis.assessment.v2.ArchitectureAssessmentV2Service;
 import com.evolution.analysis.assessment.v2.ArchitectureScoreModelV2;
+import com.evolution.analysis.assessment.v2.QmoodQualityModel;
 import com.evolution.analysis.contract.assessment.AssessmentStatus;
 import com.evolution.analysis.contract.common.ContentDigest;
 import com.evolution.analysis.contract.serialization.CanonicalJson;
@@ -31,7 +32,9 @@ import com.evolution.analysis.execution.scip.ScipSemanticCaptureAdapter;
 import com.evolution.backend.query.chat.ChatConversationStore;
 import com.evolution.backend.query.llm.LlmConfigRegistry;
 import com.evolution.backend.query.mcp.McpToolDispatcher;
+import com.evolution.backend.query.repair.AstRefactoringPurityVerifier;
 import com.evolution.backend.query.repair.BehavioralDiffService;
+import com.evolution.backend.query.repair.ClosedLoopRepairOrchestrator;
 import com.evolution.backend.query.repair.GitWorktreeManager;
 import com.evolution.backend.query.repair.RepairAgentTools;
 import com.evolution.backend.query.repair.RepairVerificationJobs;
@@ -4147,8 +4150,11 @@ public final class ArchitectureQueryApi {
                                 CapturedRepair.VERSION, "PROPOSED", Optional.empty(), List.of(), List.of(),
                                 List.of(), Optional.of(capturedPinned), 1);
                         var rts = selectRegressionTests(service.graph(), context, capturedPinned);
+                        var selectedMods = com.evolution.backend.query.repair.AffectedTestSelector.computeAffectedMavenModules(
+                                capturedPinned.candidate().edits().stream().map(CapturedRepair.Edit::path).toList(), rts);
                         var inv = activeRunnerSync.run(repoRoot.orElseThrow(), syntheticOutcome, result,
                                 false, Optional.empty(), rts.mavenTestFilter(),
+                                selectedMods.isEmpty() ? Optional.empty() : Optional.of(String.join(",", selectedMods)),
                                 () -> Thread.currentThread().isInterrupted());
                         result = buildRepairVerifier(inv.execution(), snapshotGraphs, service.graph(), capturedPinned)
                                 .verify(capturedPinned, service.graph(), report, candidate, control, store, reports,
@@ -4587,8 +4593,8 @@ public final class ArchitectureQueryApi {
         if (repairVerificationJobs == null)
             throw new Failure(503, "REPAIR_VERIFICATION_JOBS_UNAVAILABLE");
         QueryJson.object(input, "graph", "report", "context", "finding", "identity", "bundle", "diagnosisInput",
-                "proposal", "runIsolated", "includeControl", "closedLoop", "maxRounds",
-                "runDiffTestGen", "runBehavioralDiff", "proposeCharacterizationTests");
+                "proposal", "runIsolated", "includeControl", "closedLoop", "maxRounds", "loopMode",
+                "allowUntestedOverride", "runDiffTestGen", "runBehavioralDiff", "proposeCharacterizationTests");
         var initialProposal = repairStore.get(proposalId)
                 .orElseThrow(() -> new Failure(404, "PROPOSAL_NOT_FOUND"));
         var graphId = QueryJson.optionalText(input, "graph")
@@ -4612,6 +4618,15 @@ public final class ArchitectureQueryApi {
                 ? Boolean.TRUE.equals(input.get("runIsolated"))
                 : activeRunner != null;
         boolean includeControl = Boolean.TRUE.equals(input.get("includeControl"));
+        String rawLoopMode = QueryJson.optionalText(input, "loopMode").orElse("APR").trim().toUpperCase(Locale.ROOT);
+        ClosedLoopRepairOrchestrator.LoopMode loopMode =
+                ("REFACTORING".equals(rawLoopMode) || "ARCHITECTURAL_REFACTORING".equals(rawLoopMode))
+                        ? ClosedLoopRepairOrchestrator.LoopMode.ARCHITECTURAL_REFACTORING
+                        : ClosedLoopRepairOrchestrator.LoopMode.APR;
+        boolean allowUntestedOverride = Boolean.TRUE.equals(input.get("allowUntestedOverride"));
+        int maxAllowedRounds = loopMode == ClosedLoopRepairOrchestrator.LoopMode.ARCHITECTURAL_REFACTORING
+                ? ClosedLoopRepairOrchestrator.REFACTORING_MAX_ITERATIONS
+                : (ClosedLoopRepairOrchestrator.APR_MAX_OUTER_RESTARTS * ClosedLoopRepairOrchestrator.APR_MAX_INNER_TURNS);
         int maxRounds = 1;
         boolean explicitMaxRounds = input.containsKey("maxRounds") && input.get("maxRounds") != null;
         if (explicitMaxRounds) {
@@ -4623,17 +4638,35 @@ public final class ArchitectureQueryApi {
             } catch (ArithmeticException invalid) {
                 throw new IllegalArgumentException("Invalid maxRounds");
             }
-            if (maxRounds < 1 || maxRounds > 3) {
-                throw new IllegalArgumentException("maxRounds must be between 1 and 3");
+            if (maxRounds < 1 || maxRounds > maxAllowedRounds) {
+                throw new IllegalArgumentException("maxRounds must be between 1 and " + maxAllowedRounds);
             }
         }
         boolean closedLoop = (input.containsKey("closedLoop") && input.get("closedLoop") != null)
                 ? Boolean.TRUE.equals(input.get("closedLoop"))
                 : (explicitMaxRounds && maxRounds > 1);
         if (closedLoop && !explicitMaxRounds) {
-            maxRounds = 3;
+            maxRounds = loopMode == ClosedLoopRepairOrchestrator.LoopMode.ARCHITECTURAL_REFACTORING
+                    ? ClosedLoopRepairOrchestrator.REFACTORING_MAX_ITERATIONS
+                    : 3;
         }
-        final int effectiveMaxRounds = closedLoop ? Math.max(1, Math.min(3, maxRounds)) : 1;
+        final int effectiveMaxRounds = closedLoop ? Math.max(1, Math.min(maxAllowedRounds, maxRounds)) : 1;
+        final ClosedLoopRepairOrchestrator.LoopConfig loopConfig = !closedLoop
+                ? new ClosedLoopRepairOrchestrator.LoopConfig(
+                        loopMode, 1, 1, 1, 0, 1,
+                        QmoodQualityModel.DEFAULT_UNDERSTANDABILITY_FLOOR_PERCENT, allowUntestedOverride)
+                : (loopMode == ClosedLoopRepairOrchestrator.LoopMode.ARCHITECTURAL_REFACTORING
+                        ? new ClosedLoopRepairOrchestrator.LoopConfig(
+                                ClosedLoopRepairOrchestrator.LoopMode.ARCHITECTURAL_REFACTORING,
+                                1, 1, effectiveMaxRounds, 0, effectiveMaxRounds,
+                                QmoodQualityModel.DEFAULT_UNDERSTANDABILITY_FLOOR_PERCENT, allowUntestedOverride)
+                        : new ClosedLoopRepairOrchestrator.LoopConfig(
+                                ClosedLoopRepairOrchestrator.LoopMode.APR,
+                                Math.min(ClosedLoopRepairOrchestrator.APR_MAX_OUTER_RESTARTS,
+                                        Math.max(1, (effectiveMaxRounds + 2) / 3)),
+                                Math.min(ClosedLoopRepairOrchestrator.APR_MAX_INNER_TURNS, effectiveMaxRounds),
+                                1, 0, effectiveMaxRounds,
+                                QmoodQualityModel.DEFAULT_UNDERSTANDABILITY_FLOOR_PERCENT, allowUntestedOverride));
         boolean runDiffTestGen = Boolean.TRUE.equals(input.get("runDiffTestGen"))
                 || Boolean.TRUE.equals(input.get("runBehavioralDiff"));
         boolean proposeCharacterizationTests = Boolean.TRUE.equals(input.get("proposeCharacterizationTests"));
@@ -4646,26 +4679,84 @@ public final class ArchitectureQueryApi {
                 baselineGraph.identity().value(),
                 baselineReportOpt.map(r -> r.identity().value()),
                 (progress, jobCancelled) -> {
-            java.nio.file.Path materializedDir = null;
+            final java.nio.file.Path[] materializedDirRef = {null};
             try {
-                var currentProposal = initialProposal;
-                var seenPatchDigests = new HashSet<ContentDigest>();
-                seenPatchDigests.add(currentProposal.candidate().patchDigest());
-                var rounds = new ArrayList<RepairVerificationReport.RoundSummary>();
-                var lastToolTrace = List.<RepairAgentTools.ToolTraceEntry>of();
-                CapturedRepairVerification.Result finalVerification = null;
-                Optional<ContentDigest> finalCandGraphId = Optional.empty();
-                Optional<ContentDigest> finalCandReportId = Optional.empty();
-                BehavioralDiffService.BehavioralDiffReport finalBehavioral = null;
-                SpringPreservationChecker.SpringPreservationReport finalSpring = null;
+                var baseFileIndex = CapturedFileIndex.forGraph(baselineGraph);
+                String baseCtx = initialProposal.candidate().baseline().context();
+                var baseGuard = ArchitectureQueryService.operationalGuard(jobCancelled,
+                        System.nanoTime() + limits.queryTimeoutMillis() * 1_000_000, 8_000_000);
+                var baseQueriesInit = factory.apply(baselineGraph, baseGuard);
+                int baseSccInit = 0;
+                double baseScoreInit = 0.0;
+                try {
+                    var initAssess = new ArchitectureAssessmentV2Service().assess(
+                            baseQueriesInit, baseCtx, baselineReportOpt.map(PublishedReports.Report::evaluation),
+                            baselineReportOpt.map(PublishedReports.Report::identity), ArchitectureScoreModelV2.standard());
+                    baseScoreInit = initAssess.score().map(BigDecimal::doubleValue).orElse(0.0);
+                    baseSccInit = new ArchitectureAssessmentV2Service()
+                            .buildMetricsOnlyBrief(baseQueriesInit, baseCtx).sccCycleCount();
+                } catch (RuntimeException ignored) {}
+                final int finalBaseScc = baseSccInit;
+                final double finalBaseScore = baseScoreInit;
+                var qmoodBefore = Optional.of(QmoodQualityModel.fromGraphContext(
+                        baselineGraph, baseCtx, finalBaseScc, finalBaseScore));
 
-                for (int round = 1; round <= effectiveMaxRounds; round++) {
-                    if (jobCancelled.getAsBoolean()) break;
+                var rounds = new ArrayList<RepairVerificationReport.RoundSummary>();
+                var lastToolTrace = new ArrayList<RepairAgentTools.ToolTraceEntry>();
+                var proposalsByPatch = new LinkedHashMap<ContentDigest, CapturedRepair.Proposal>();
+                proposalsByPatch.put(initialProposal.candidate().patchDigest(), initialProposal);
+                var roundCounter = new java.util.concurrent.atomic.AtomicInteger(0);
+                var currentProposalRef = new java.util.concurrent.atomic.AtomicReference<>(initialProposal);
+                var finalVerificationRef = new java.util.concurrent.atomic.AtomicReference<CapturedRepairVerification.Result>();
+                var finalCandGraphIdRef = new java.util.concurrent.atomic.AtomicReference<Optional<ContentDigest>>(Optional.empty());
+                var finalCandReportIdRef = new java.util.concurrent.atomic.AtomicReference<Optional<ContentDigest>>(Optional.empty());
+                var finalBehavioralRef = new java.util.concurrent.atomic.AtomicReference<BehavioralDiffService.BehavioralDiffReport>();
+                var finalSpringRef = new java.util.concurrent.atomic.AtomicReference<SpringPreservationChecker.SpringPreservationReport>();
+
+                ClosedLoopRepairOrchestrator.CandidateGenerator generator = (outer, inner, feedbackOpt) -> {
+                    if (jobCancelled.getAsBoolean()) return Optional.empty();
+                    if (roundCounter.get() == 0 && feedbackOpt.isEmpty()) {
+                        return Optional.of(toOrchestratorCandidate(initialProposal, 0));
+                    }
+                    if (!closedLoop || repairModel == null || feedbackOpt.isEmpty()) {
+                        return Optional.empty();
+                    }
+                    var fb = feedbackOpt.orElseThrow();
+                    int nextRound = roundCounter.get() + 1;
+                    progress.stage(RepairVerificationJobs.Stage.CLOSED_LOOP_REPAIR,
+                            "Round " + nextRound + "/" + effectiveMaxRounds + ": feeding redacted sandbox/policy diagnostics back to Repair LLM",
+                            Map.of("round", nextRound, "maxRounds", effectiveMaxRounds,
+                                    "failedRound", fb.failedRound(), "feedbackSummary", fb.summaryLine()));
+                    var refineGuard = ArchitectureQueryService.operationalGuard(jobCancelled,
+                            System.nanoTime() + limits.queryTimeoutMillis() * 1_000_000, 8_000_000);
+                    var refineQueries = factory.apply(baselineGraph, refineGuard);
+                    var refined = new CapturedRepair(repairModel, searchIndex, tacitMemoryStore).refineFromFeedback(
+                            currentProposalRef.get(), baselineGraph, Optional.of(refineQueries), fb, 2,
+                            refineQueries::assessmentStopReason);
+                    if (!"PROPOSED".equals(refined.status()) || refined.proposal().isEmpty()) {
+                        progress.stage(RepairVerificationJobs.Stage.CLOSED_LOOP_REPAIR,
+                                "Closed-loop refinement halted before round " + nextRound + ": "
+                                        + refined.reason().map(Enum::name).orElse("WITHHELD"),
+                                Map.of("round", nextRound, "haltedReason", refined.reason().map(Enum::name).orElse("WITHHELD")));
+                        return Optional.empty();
+                    }
+                    var nextProposal = refined.proposal().orElseThrow();
+                    proposalsByPatch.putIfAbsent(nextProposal.candidate().patchDigest(), nextProposal);
+                    repairStore.put(nextProposal);
+                    lastToolTrace.clear();
+                    lastToolTrace.addAll(refined.toolTrace());
+                    return Optional.of(toOrchestratorCandidate(nextProposal, nextRound));
+                };
+
+                ClosedLoopRepairOrchestrator.Tier1SandboxEvaluator evaluator = patchCand -> {
+                    int round = roundCounter.incrementAndGet();
+                    var evalProposal = proposalsByPatch.getOrDefault(patchCand.patchDigest(), currentProposalRef.get());
+                    currentProposalRef.set(evalProposal);
                     long roundStartNs = System.nanoTime();
                     var runnerForRound = activeRepairRunner();
                     progress.stage(RepairVerificationJobs.Stage.STAGING,
                             "Round " + round + "/" + effectiveMaxRounds + ": validating pinned proposal and baseline tree",
-                            Map.of("round", round, "maxRounds", effectiveMaxRounds, "proposalId", currentProposal.identity().value()));
+                            Map.of("round", round, "maxRounds", effectiveMaxRounds, "proposalId", evalProposal.identity().value()));
 
                     Optional<ContentDigest> candidateGraphId = Optional.empty();
                     Optional<ContentDigest> candidateReportId = Optional.empty();
@@ -4676,9 +4767,9 @@ public final class ArchitectureQueryApi {
                                 "Round " + round + "/" + effectiveMaxRounds + ": reanalyzing candidate snapshot passively",
                                 Map.of("round", round, "maxRounds", effectiveMaxRounds));
                         var reanalyzed = baselineReportOpt.isPresent()
-                                ? repairReanalysis.reanalyze(currentProposal, baselineGraph,
+                                ? repairReanalysis.reanalyze(evalProposal, baselineGraph,
                                         baselineReportOpt.orElseThrow(), includeControl && round == 1, jobCancelled)
-                                : repairReanalysis.reanalyzeAdHoc(currentProposal, baselineGraph, jobCancelled);
+                                : repairReanalysis.reanalyzeAdHoc(evalProposal, baselineGraph, jobCancelled);
                         candidateGraphId = reanalyzed.candidateGraph();
                         candidateReportId = reanalyzed.candidateReport();
                         controlReportId = reanalyzed.controlReport();
@@ -4693,11 +4784,11 @@ public final class ArchitectureQueryApi {
                     synchronized (reanalyzedGraphs) {
                         snapshotGraphs = Map.copyOf(reanalyzedGraphs);
                     }
-                    var verifier = buildRepairVerifier(capturedRepairExecution, snapshotGraphs, baselineGraph, currentProposal);
+                    var verifier = buildRepairVerifier(capturedRepairExecution, snapshotGraphs, baselineGraph, evalProposal);
                     CapturedRepairVerification.Result verification = baselineReportOpt.isPresent()
-                            ? verifier.verify(currentProposal, baselineGraph, baselineReportOpt.orElseThrow(),
+                            ? verifier.verify(evalProposal, baselineGraph, baselineReportOpt.orElseThrow(),
                                     candidateReportId, controlReportId, store, reports, jobCancelled)
-                            : verifier.verifyAdHoc(currentProposal, baselineGraph, candidateGraphId, store, jobCancelled);
+                            : verifier.verifyAdHoc(evalProposal, baselineGraph, candidateGraphId, store, jobCancelled);
 
                     var candGraphOpt = candidateGraphId.flatMap(store::load);
                     var springPreservation = SpringPreservationChecker.compare(baselineGraph, candGraphOpt);
@@ -4713,7 +4804,7 @@ public final class ArchitectureQueryApi {
                         var probeGuard = ArchitectureQueryService.operationalGuard(jobCancelled,
                                 System.nanoTime() + limits.queryTimeoutMillis() * 1_000_000, 8_000_000);
                         probes = BehavioralDiffService.proposeCharacterizationProbes(
-                                repairModel, currentProposal, baselineGraph, probeGuard);
+                                repairModel, evalProposal, baselineGraph, probeGuard);
                     }
 
                     boolean isolatedAlreadyPassed = verification.checks().stream()
@@ -4730,51 +4821,58 @@ public final class ArchitectureQueryApi {
                                 ? Optional.empty()
                                 : CapturedRepairVerification.repository(baselineGraph)
                                         .flatMap(connections::localCheckout);
-                        java.nio.file.Path runnerSourceRoot;
-                        if (localRoot.isPresent()) {
-                            runnerSourceRoot = localRoot.orElseThrow();
-                        } else {
-                            if (materializedDir == null) {
-                                materializedDir = java.nio.file.Files.createTempDirectory("evo-repair-materialize-");
-                                Optional<com.evolution.analysis.filesystem.StreamingContentStore> cas = Optional.empty();
-                                if (acquisitionContentDir != null
-                                        && java.nio.file.Files.isDirectory(acquisitionContentDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-                                    cas = Optional.of(new com.evolution.analysis.filesystem.StreamingContentStore(acquisitionContentDir));
+                        try {
+                            java.nio.file.Path runnerSourceRoot;
+                            if (localRoot.isPresent()) {
+                                runnerSourceRoot = localRoot.orElseThrow();
+                            } else {
+                                if (materializedDirRef[0] == null) {
+                                    materializedDirRef[0] = java.nio.file.Files.createTempDirectory("evo-repair-materialize-");
+                                    Optional<com.evolution.analysis.filesystem.StreamingContentStore> cas = Optional.empty();
+                                    if (acquisitionContentDir != null
+                                            && java.nio.file.Files.isDirectory(acquisitionContentDir, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                                        cas = Optional.of(new com.evolution.analysis.filesystem.StreamingContentStore(acquisitionContentDir));
+                                    }
+                                    var mat = SnapshotTreeMaterializer.materialize(baselineGraph, cas, Optional.empty(),
+                                            materializedDirRef[0], jobCancelled);
+                                    if (!mat.complete()) {
+                                        throw new java.io.IOException("SNAPSHOT_MATERIALIZATION_INCOMPLETE: missing " + mat.missingPaths().size() + " files");
+                                    }
                                 }
-                                var mat = SnapshotTreeMaterializer.materialize(baselineGraph, cas, Optional.empty(),
-                                        materializedDir, jobCancelled);
-                                if (!mat.complete()) {
-                                    throw new java.io.IOException("SNAPSHOT_MATERIALIZATION_INCOMPLETE: missing " + mat.missingPaths().size() + " files");
-                                }
+                                runnerSourceRoot = materializedDirRef[0];
                             }
-                            runnerSourceRoot = materializedDir;
+                            var rts = selectRegressionTests(baselineGraph, null, evalProposal);
+                            String sandboxPhaseLabel = skipTestsActive
+                                    ? " (tests skipped; compile-only)"
+                                    : (effectiveDiffTestGen ? " & baseline-vs-candidate behavioral diff" : " & tests");
+                            progress.stage(RepairVerificationJobs.Stage.SANDBOX_TEST,
+                                    "Round " + round + "/" + effectiveMaxRounds + ": executing isolated build"
+                                            + sandboxPhaseLabel
+                                            + " inside disposable sandbox",
+                                    Map.of("round", round, "maxRounds", effectiveMaxRounds,
+                                            "behavioralDiff", effectiveDiffTestGen,
+                                            "skipTests", skipTestsActive,
+                                            "rtsMode", rts.mode().name(),
+                                            "selectedTestsCount", rts.selectedTests().size()));
+                            var syntheticOutcome = new CapturedRepair.Outcome(
+                                    CapturedRepair.VERSION, "PROPOSED", Optional.empty(), List.of(), List.of(),
+                                    List.of(), Optional.of(evalProposal), 1);
+                            var selectedMods = com.evolution.backend.query.repair.AffectedTestSelector.computeAffectedMavenModules(
+                                    evalProposal.candidate().edits().stream().map(CapturedRepair.Edit::path).toList(), rts);
+                            var inv = runnerForRound.run(runnerSourceRoot, syntheticOutcome, verification,
+                                    effectiveDiffTestGen,
+                                    effectiveDiffTestGen ? BehavioralDiffService.encodeStagedProbesJson(probes) : Optional.empty(),
+                                    rts.mavenTestFilter(),
+                                    selectedMods.isEmpty() ? Optional.empty() : Optional.of(String.join(",", selectedMods)),
+                                    jobCancelled);
+                            var postVerifier = buildRepairVerifier(inv.execution(), snapshotGraphs, baselineGraph, evalProposal);
+                            verification = baselineReportOpt.isPresent()
+                                    ? postVerifier.verify(evalProposal, baselineGraph, baselineReportOpt.orElseThrow(),
+                                            candidateReportId, controlReportId, store, reports, jobCancelled)
+                                    : postVerifier.verifyAdHoc(evalProposal, baselineGraph, candidateGraphId, store, jobCancelled);
+                        } catch (java.io.IOException ex) {
+                            throw new RuntimeException(ex);
                         }
-                        var rts = selectRegressionTests(baselineGraph, null, currentProposal);
-                        String sandboxPhaseLabel = skipTestsActive
-                                ? " (tests skipped; compile-only)"
-                                : (effectiveDiffTestGen ? " & baseline-vs-candidate behavioral diff" : " & tests");
-                        progress.stage(RepairVerificationJobs.Stage.SANDBOX_TEST,
-                                "Round " + round + "/" + effectiveMaxRounds + ": executing isolated build"
-                                        + sandboxPhaseLabel
-                                        + " inside disposable sandbox",
-                                Map.of("round", round, "maxRounds", effectiveMaxRounds,
-                                        "behavioralDiff", effectiveDiffTestGen,
-                                        "skipTests", skipTestsActive,
-                                        "rtsMode", rts.mode().name(),
-                                        "selectedTestsCount", rts.selectedTests().size()));
-                        var syntheticOutcome = new CapturedRepair.Outcome(
-                                CapturedRepair.VERSION, "PROPOSED", Optional.empty(), List.of(), List.of(),
-                                List.of(), Optional.of(currentProposal), 1);
-                        var inv = runnerForRound.run(runnerSourceRoot, syntheticOutcome, verification,
-                                effectiveDiffTestGen,
-                                effectiveDiffTestGen ? BehavioralDiffService.encodeStagedProbesJson(probes) : Optional.empty(),
-                                rts.mavenTestFilter(),
-                                jobCancelled);
-                        var postVerifier = buildRepairVerifier(inv.execution(), snapshotGraphs, baselineGraph, currentProposal);
-                        verification = baselineReportOpt.isPresent()
-                                ? postVerifier.verify(currentProposal, baselineGraph, baselineReportOpt.orElseThrow(),
-                                        candidateReportId, controlReportId, store, reports, jobCancelled)
-                                : postVerifier.verifyAdHoc(currentProposal, baselineGraph, candidateGraphId, store, jobCancelled);
                     }
 
                     var behavioralDiff = BehavioralDiffService.evaluate(verification.isolatedProof(), probes);
@@ -4799,33 +4897,51 @@ public final class ArchitectureQueryApi {
                             .map(w -> w.testPath() + " (baseExit=" + w.baseExit() + ", candExit=" + w.candExit() + ")")
                             .toList();
 
-                    boolean sandboxFailed = verification.isolatedProof().isPresent()
-                            && (compExit != 0 || tstExit != 0 || tstFailed > 0);
-                    boolean needsRefinement = closedLoop
-                            && round < effectiveMaxRounds
-                            && repairModel != null
-                            && !jobCancelled.getAsBoolean()
-                            && (sandboxFailed
-                                    || verification.verdict() == CapturedRepairVerification.Verdict.REJECTED
-                                    || springPreservation.status() == SpringPreservationChecker.Status.DRIFT_DETECTED
-                                    || !behavRegressions.isEmpty());
+                    Optional<QmoodQualityModel.QmoodSnapshot> qmoodAfterOpt = candGraphOpt.map(cg -> {
+                        String resCtx = cg.contexts().stream().anyMatch(c -> c.identity().equals(baseCtx))
+                                ? baseCtx : cg.snapshot().value();
+                        return QmoodQualityModel.fromGraphContext(cg, resCtx, finalBaseScc, finalBaseScore);
+                    });
 
-                    var feedback = needsRefinement
+                    var beforeMap = new TreeMap<String, String>();
+                    for (var ed : evalProposal.candidate().edits()) {
+                        String norm = CapturedFileIndex.normalizePath(ed.path());
+                        if (norm.endsWith(".java")) {
+                            baseFileIndex.findExact(norm)
+                                    .flatMap(entry -> baseFileIndex.readText(baselineGraph, entry))
+                                    .ifPresent(txt -> beforeMap.put(norm, txt));
+                        }
+                    }
+                    Map<String, String> afterMap = AstRefactoringPurityVerifier.applyUnifiedPatch(
+                            beforeMap, evalProposal.candidate().patch());
+                    Optional<AstRefactoringPurityVerifier.VerificationResult> astPurityOpt =
+                            (beforeMap.isEmpty() && afterMap.isEmpty())
+                                    ? Optional.empty()
+                                    : Optional.of(AstRefactoringPurityVerifier.verifyGeneralPatch(beforeMap, afterMap));
+
+                    var failingTestsList = verification.isolatedProof()
+                            .map(CapturedRepairVerification.IsolatedProof::failingTests)
+                            .orElse(List.of());
+                    String logTailText = verification.isolatedProof()
+                            .map(CapturedRepairVerification.IsolatedProof::logTail)
+                            .orElse("");
+                    List<String> compilerDiags = (compExit != 0 && !logTailText.isBlank())
+                            ? List.of(logTailText) : policyIssues;
+
+                    boolean plCompilePass = verification.isolatedProof().isPresent() && compExit == 0;
+                    boolean plTestPass = verification.isolatedProof().isPresent() && tstExit == 0 && tstFailed == 0;
+
+                    String fbSummary = (!plCompilePass || !plTestPass || !policyIssues.isEmpty() || !behavRegressions.isEmpty())
                             ? new CapturedRepair.ClosedLoopFeedback(
-                                    round,
-                                    compExit,
-                                    tstExit,
-                                    verification.isolatedProof().map(CapturedRepairVerification.IsolatedProof::failingTests).orElse(List.of()),
-                                    verification.isolatedProof().map(CapturedRepairVerification.IsolatedProof::logTail).orElse(""),
-                                    policyIssues,
-                                    springDrifts,
-                                    behavRegressions)
-                            : null;
+                                    round, compExit, tstExit, failingTestsList, logTailText,
+                                    policyIssues, springDrifts, behavRegressions).summaryLine()
+                            : "Round " + round + " completed (" + verification.verdict().name() + ")";
 
+                    var traceSnap = List.copyOf(lastToolTrace);
                     var roundSummary = new RepairVerificationReport.RoundSummary(
                             round,
-                            currentProposal.identity(),
-                            currentProposal.candidate().patchDigest(),
+                            evalProposal.identity(),
+                            evalProposal.candidate().patchDigest(),
                             true,
                             compExit,
                             tstExit,
@@ -4834,58 +4950,62 @@ public final class ArchitectureQueryApi {
                             verification.verdict().name(),
                             behavioralDiff.verdict().name(),
                             springPreservation.status().name(),
-                            lastToolTrace.size(),
-                            lastToolTrace,
-                            feedback != null ? feedback.summaryLine() : "Round " + round + " completed (" + verification.verdict().name() + ")",
+                            traceSnap.size(),
+                            traceSnap,
+                            fbSummary,
                             roundDurationMs);
                     rounds.add(roundSummary);
                     progress.recordRound(roundSummary);
 
-                    finalVerification = verification;
-                    finalCandGraphId = candidateGraphId;
-                    finalCandReportId = candidateReportId;
-                    finalBehavioral = behavioralDiff;
-                    finalSpring = springPreservation;
+                    finalVerificationRef.set(verification);
+                    finalCandGraphIdRef.set(candidateGraphId);
+                    finalCandReportIdRef.set(candidateReportId);
+                    finalBehavioralRef.set(behavioralDiff);
+                    finalSpringRef.set(springPreservation);
 
-                    if (!needsRefinement) {
-                        break;
-                    }
+                    return new ClosedLoopRepairOrchestrator.SandboxRoundOutcome(
+                            plCompilePass,
+                            plTestPass,
+                            compExit,
+                            tstExit,
+                            compilerDiags,
+                            failingTestsList,
+                            Optional.of(springPreservation),
+                            Optional.of(behavioralDiff),
+                            qmoodAfterOpt,
+                            astPurityOpt);
+                };
 
-                    progress.stage(RepairVerificationJobs.Stage.CLOSED_LOOP_REPAIR,
-                            "Round " + (round + 1) + "/" + effectiveMaxRounds + ": feeding redacted sandbox/policy diagnostics back to Repair LLM",
-                            Map.of("round", round + 1, "maxRounds", effectiveMaxRounds,
-                                    "failedRound", round, "feedbackSummary", feedback.summaryLine()));
-                    var refineGuard = ArchitectureQueryService.operationalGuard(jobCancelled,
-                            System.nanoTime() + limits.queryTimeoutMillis() * 1_000_000, 8_000_000);
-                    var refineQueries = factory.apply(baselineGraph, refineGuard);
-                    var refined = new CapturedRepair(repairModel, searchIndex, tacitMemoryStore).refineFromFeedback(
-                            currentProposal, baselineGraph, Optional.of(refineQueries), feedback, 2,
-                            refineQueries::assessmentStopReason);
-                    if (!"PROPOSED".equals(refined.status()) || refined.proposal().isEmpty()) {
-                        progress.stage(RepairVerificationJobs.Stage.CLOSED_LOOP_REPAIR,
-                                "Closed-loop refinement halted before round " + (round + 1) + ": "
-                                        + refined.reason().map(Enum::name).orElse("WITHHELD"),
-                                Map.of("round", round + 1, "haltedReason", refined.reason().map(Enum::name).orElse("WITHHELD")));
-                        break;
-                    }
-                    var nextProposal = refined.proposal().orElseThrow();
-                    if (!seenPatchDigests.add(nextProposal.candidate().patchDigest())) {
-                        progress.stage(RepairVerificationJobs.Stage.CLOSED_LOOP_REPAIR,
-                                "Closed-loop refinement halted before round " + (round + 1)
-                                        + ": model proposed an identical patch already verified in an earlier round.",
-                                Map.of("round", round + 1, "haltedReason", "IDENTICAL_PATCH_PROPOSED",
-                                        "patchDigest", nextProposal.candidate().patchDigest().value(),
-                                        "proposalId", nextProposal.identity().value()));
-                        break;
-                    }
-                    currentProposal = nextProposal;
-                    repairStore.put(currentProposal);
-                    lastToolTrace = refined.toolTrace();
-                }
+                var campaign = ClosedLoopRepairOrchestrator.execute(
+                        baselineGraph.snapshot(),
+                        loopConfig,
+                        qmoodBefore,
+                        true,
+                        generator,
+                        null,
+                        evaluator,
+                        closedLoop ? () -> progress.stage(RepairVerificationJobs.Stage.CLOSED_LOOP_REPAIR,
+                                "Closed-loop budget exhausted; rolled back uncertified candidates ("
+                                        + ClosedLoopRepairOrchestrator.GAP_REPAIR_BUDGET_EXHAUSTED + ")",
+                                Map.of("gapCode", ClosedLoopRepairOrchestrator.GAP_REPAIR_BUDGET_EXHAUSTED)) : null);
 
+                var finalVerification = finalVerificationRef.get();
                 if (jobCancelled.getAsBoolean() || finalVerification == null) {
                     return new RepairVerificationJobs.ExecutionOutcome(null, null);
                 }
+
+                if (campaign.winningCandidate().isPresent()) {
+                    var winDigest = campaign.winningCandidate().orElseThrow().candidate().patchDigest();
+                    var winProposal = proposalsByPatch.get(winDigest);
+                    if (winProposal != null) {
+                        currentProposalRef.set(winProposal);
+                    }
+                }
+                var finalProposal = currentProposalRef.get();
+                var finalCandGraphId = finalCandGraphIdRef.get();
+                var finalCandReportId = finalCandReportIdRef.get();
+                var finalBehavioral = finalBehavioralRef.get();
+                var finalSpring = finalSpringRef.get();
 
                 progress.stage(RepairVerificationJobs.Stage.IMPACT_SCORING,
                         "Computing Score v2 delta, violation transitions, behavioral diff, and Spring preservation report");
@@ -4896,17 +5016,39 @@ public final class ArchitectureQueryApi {
                 var baseQueries = factory.apply(baselineGraph, guard);
                 Optional<ArchitectureQueryService> candQueries = candGraphOpt.map(cg -> factory.apply(cg, guard));
                 var richReport = RepairVerificationReport.build(
-                        currentProposal, finalVerification, baselineGraph, candGraphOpt,
+                        finalProposal, finalVerification, baselineGraph, candGraphOpt,
                         baselineReportOpt, candReportOpt, baseQueries, candQueries,
                         Optional.ofNullable(finalBehavioral), Optional.ofNullable(finalSpring), rounds);
                 return new RepairVerificationJobs.ExecutionOutcome(finalVerification, richReport);
+            } catch (RuntimeException rt) {
+                if (rt.getCause() instanceof java.io.IOException ioe) throw ioe;
+                if (rt.getCause() instanceof InterruptedException ie) throw ie;
+                throw rt;
             } finally {
-                if (materializedDir != null) {
-                    deleteRecursivelyQuietly(materializedDir);
+                if (materializedDirRef[0] != null) {
+                    deleteRecursivelyQuietly(materializedDirRef[0]);
                 }
             }
         });
         return serializeRepairJob(jobView);
+    }
+
+    private static ClosedLoopRepairOrchestrator.PatchCandidate toOrchestratorCandidate(
+            CapturedRepair.Proposal proposal, int round) {
+        String recipeId = proposal.candidate().recipe().map(JavaRepairRecipes.Spec::id).orElse("");
+        boolean det = proposal.candidate().strategy() == CapturedRepair.Strategy.RECIPE;
+        String patch = proposal.candidate().patch();
+        int changedLines = patch == null ? 0 : (int) patch.lines()
+                .filter(l -> (l.startsWith("+") && !l.startsWith("+++")) || (l.startsWith("-") && !l.startsWith("---")))
+                .count();
+        return new ClosedLoopRepairOrchestrator.PatchCandidate(
+                proposal.identity().value() + ":r" + round,
+                proposal.candidate().patchDigest(),
+                patch,
+                det,
+                recipeId,
+                changedLines,
+                Map.of());
     }
 
     private Map<String, Object> serializeRepairJob(RepairVerificationJobs.JobView view) {

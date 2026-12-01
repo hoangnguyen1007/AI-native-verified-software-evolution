@@ -682,6 +682,144 @@ class CapturedRepairHardeningTest(unittest.TestCase):
                 )
                 self.assertEqual("RAN_BASELINE", res_run.stdout.strip())
 
+    def test_wave_d3_prebuilt_image_enforces_docker_container_and_readonly_mounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_dir = root / "repo"
+            m2_dir = root / "m2"
+            out_dir = root / "out"
+            repo_dir.mkdir()
+            m2_dir.mkdir()
+            (repo_dir / "pom.xml").write_text("<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId><artifactId>app</artifactId><version>1.0</version></project>", encoding="utf-8")
+            (repo_dir / "src" / "main" / "java" / "com" / "acme").mkdir(parents=True)
+            java_file = repo_dir / "src" / "main" / "java" / "com" / "acme" / "App.java"
+            before_bytes = b"package com.acme;\nclass App {}\n"
+            after_bytes = b"package com.acme;\nclass App { int x; }\n"
+            java_file.write_bytes(before_bytes)
+
+            proposal_id = "sha256:" + "1" * 64
+            plan_id = "sha256:" + "2" * 64
+            proposal_path = root / "proposal.json"
+            verification_path = root / "verification.json"
+            patch_text = (
+                "--- a/src/main/java/com/acme/App.java\n"
+                "+++ b/src/main/java/com/acme/App.java\n"
+                "@@ -1,2 +1,2 @@\n"
+                " package com.acme;\n"
+                "-class App {}\n"
+                "+class App { int x; }\n"
+            )
+            proposal_path.write_text(json.dumps({
+                "identity": proposal_id,
+                "candidate": {
+                    "patch": patch_text,
+                    "edits": [{
+                        "path": "src/main/java/com/acme/App.java",
+                        "before": run_mod.sha256_bytes(before_bytes),
+                        "after": run_mod.sha256_bytes(after_bytes),
+                    }],
+                },
+            }), encoding="utf-8")
+            verification_path.write_text(json.dumps({
+                "planIdentity": plan_id,
+                "plan": {
+                    "proposal": proposal_id,
+                    "affectedModules": [],
+                },
+            }), encoding="utf-8")
+
+            # Must fail closed if --prebuilt-image is used with qemu-docker mode
+            with self.assertRaises(ValueError):
+                with mock.patch.object(sys, "argv", [
+                    "run.py", "--repo", str(repo_dir), "--proposal", str(proposal_path),
+                    "--verification", str(verification_path), "--mode", "qemu-docker",
+                    "--m2", str(m2_dir), "--prebuilt-image", "evo-tier1:jdk21", "--out", str(out_dir),
+                ]):
+                    run_mod.main()
+
+            fake_img = "sha256:" + "d" * 64
+            captured_calls = {}
+
+            def fake_run_isolated(docker_bin, image, mode, m2_ro_mount=None, inputs_ro_mount=None):
+                captured_calls["image"] = image
+                captured_calls["m2_ro_mount"] = m2_ro_mount
+                captured_calls["inputs_ro_mount"] = inputs_ro_mount
+                nonce = (inputs_ro_mount / ".evo-ctrl-nonce").read_text(encoding="ascii").strip()
+                manifest_sha = run_mod.sha256_bytes((inputs_ro_mount / "manifest.sha256").read_bytes())[7:]
+                p = f"EVO_CTRL_{nonce}:"
+                census_obj = {"classCount": 1, "classes": {"com/acme/App": run_mod.sha256_bytes(after_bytes)}, "dependencies": {}}
+                census_raw = run_mod.canonical_json(census_obj).encode("utf-8")
+                census_sha = run_mod.sha256_bytes(census_raw)
+                census_b64 = base64.b64encode(census_raw).decode("ascii")
+                raw_serial = "\n".join([
+                    f"{p}EVO_VM_INPUTS {manifest_sha}",
+                    f"{p}EVO_VM_ISOLATION network=loopback-only disks=none",
+                    f"{p}EVO_BUILD_TOOL maven",
+                    f"{p}EVO_COMPILE_EXIT 0",
+                    f"{p}EVO_CHECK candidate.compile",
+                    f"{p}EVO_TEST_EXIT 0",
+                    f"{p}EVO_TESTS run=1 failed=0 errors=0",
+                    f"{p}EVO_CLASS_COUNT 1",
+                    f"{p}EVO_CLASS_CENSUS {census_sha}",
+                    f"{p}EVO_CHECK candidate.test",
+                    f"{p}CENSUS_B64_BEGIN",
+                    f"{p}CENSUS_B64:{census_b64}",
+                    f"{p}CENSUS_B64_END",
+                    f"{p}EVO_VM_COMPLETE",
+                ])
+                return "e" * 64, raw_serial
+
+            def fake_docker_cmd(docker_bin, *dargs, timeout=120):
+                if dargs[:3] == ("image", "inspect", "--format"):
+                    return fake_img
+                raise AssertionError(f"Unexpected docker_cmd: {dargs}")
+
+            with mock.patch.object(sys, "argv", [
+                "run.py", "--repo", str(repo_dir), "--proposal", str(proposal_path),
+                "--verification", str(verification_path), "--mode", "docker-container",
+                "--m2", str(m2_dir), "--m2-readonly-mount",
+                "--prebuilt-image", "evo-tier1:jdk21", "--selected-modules", ".",
+                "--selected-tests", "com.acme.AppTest", "--out", str(out_dir),
+            ]), \
+                 mock.patch.object(run_mod, "resolve_windows_docker_bin", return_value=["docker"]), \
+                 mock.patch.object(run_mod, "docker_cmd", side_effect=fake_docker_cmd), \
+                 mock.patch.object(run_mod.subprocess, "run", side_effect=AssertionError("docker build/rmi must NOT run for prebuilt image")), \
+                 mock.patch.object(run_mod, "run_isolated_container", side_effect=fake_run_isolated):
+                run_mod.main()
+
+            self.assertEqual(fake_img, captured_calls["image"])
+            self.assertEqual(m2_dir, captured_calls["m2_ro_mount"])
+            self.assertIsNotNone(captured_calls["inputs_ro_mount"])
+            cap_doc = json.loads((out_dir / "capture.json").read_text(encoding="utf-8"))
+            self.assertEqual(["candidate.compile", "candidate.test"], cap_doc["checks"])
+
+            # Direct run_isolated_container inspection must fail closed if RW mounts are detected
+            def inspect_rw_docker(_bin, *dargs, timeout=120):
+                if dargs and dargs[0] == "create":
+                    return "f" * 64
+                if dargs and dargs[0] == "inspect" and len(dargs) == 2:
+                    return json.dumps([{
+                        "Image": fake_img,
+                        "Config": {"User": run_mod.NON_ROOT_USER},
+                        "HostConfig": {
+                            "NetworkMode": "none", "ReadonlyRootfs": True, "Privileged": False,
+                            "CapDrop": ["ALL"], "SecurityOpt": ["no-new-privileges:true"],
+                            "Memory": run_mod.MEMORY, "MemorySwap": run_mod.MEMORY,
+                            "PidsLimit": run_mod.PIDS, "NanoCpus": run_mod.CPUS,
+                        },
+                        "Mounts": [
+                            {"Destination": "/inputs", "RW": True},
+                            {"Destination": "/inputs/m2-ro", "RW": False},
+                        ],
+                    }])
+                return ""
+
+            with mock.patch.object(run_mod, "docker_cmd", side_effect=inspect_rw_docker), \
+                 mock.patch.object(run_mod.subprocess, "run"):
+                with self.assertRaises(RuntimeError) as ctx:
+                    run_mod.run_isolated_container(["docker"], fake_img, "docker-container", m2_ro_mount=m2_dir, inputs_ro_mount=repo_dir)
+                self.assertIn("WORKER_POLICY_MISMATCH", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
