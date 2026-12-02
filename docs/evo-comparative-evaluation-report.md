@@ -2,12 +2,12 @@
 
 *Empirical Performance and Unbiased Scientific Comparison of Evo for Architecture Intelligence and Verified Software Evolution*
 
-**ĐẠI HỌC QUỐC GIA TP. HỒ CHÍ MINH — TRƯỜNG ĐẠI HỌC CÔNG NGHỆ THÔNG TIN** — Báo cáo Đánh giá Thực nghiệm & So sánh Khoa học (Cập nhật Thực đo 30/11/2026)  
-`evo` (`87c92a0` + working tree, `JDK 21`) | Windows 11 (`i5-14400F`, `31.79 GB`) & Docker | `47` tài liệu (`2000–2027`) & `17+4` repository chuẩn
+**ĐẠI HỌC QUỐC GIA TP. HỒ CHÍ MINH — TRƯỜNG ĐẠI HỌC CÔNG NGHỆ THÔNG TIN** — Báo cáo Đánh giá Thực nghiệm & So sánh Khoa học (Cập nhật Thực đo Wave F, `02/12/2026`)  
+`evo` (`HEAD fff2cf8` Waves A–E + Wave F, JAR `6013A2B1...`, `JDK 21`) | Windows 11 (`i5-14400F`, `31.79 GiB`) & Docker `WSL2` | `47` tài liệu (`2000–2027`) & `17+6` repository chuẩn
 
-> **Tóm tắt —** Báo cáo đánh giá độc lập **Evo** tại mốc `87c92a0` đối chiếu `47` tài liệu (`2000–2027`). Evo hợp nhất `SYNTAX_FAST`/`FULL`, `Projected #SAT`, `Spring 7`, `Fail-Close RPC`, `SARIF`, `MCP` (`2025-11-25`) và sandbox `4-JDK`. Báo cáo ghi nhận đủ tiến bộ thực đo (`8.46 s` *Shopizer*, `50/50` Boot `3.4`, `5,000/5,000` `#SAT`), `4` lỗi hợp đồng mới và phần thiếu kiểm chứng ngoài.
+> **Tóm tắt —** Báo cáo đánh giá thực nghiệm **Evo** sau 6 đợt nâng cấp (`Waves A–F`, mốc commit cục bộ `fff2cf8`, đóng băng binary JAR/Docker để đảm bảo truy xuất đơn nhất) và đối chiếu `47` công trình khoa học (`2000–2027`). Trên `17/17` ứng dụng `microSecEnD` (Docker `WSL2`), chế độ `TOPOLOGY_FAST` (`dfd-export`) đạt độ trễ trung vị `2.46 s` Cold (`CONN uF1 = 0.9163`, `17/17` khớp `SHA-256`), còn `FULL` (`strict`) đạt **`ENDP uF1 = 0.8449` (`mF1 = 0.8651`)**, vượt `RAD` (`0.7895`) và `code2DFD` (`0.6641`), trong khi `code2DFD` vẫn dẫn đầu `COMP uF1` (`0.9753`). Trên các bài toán mới, Evo đạt **`0.9600` Comp / `0.9143` Conn (`16/16` recall)** trên *Online Boutique*, phủ `15/15` thành phần `sock-shop` (`0.6522` F1) và `11/12` `robot-shop` (`0.7586` Comp / `0.8000` Conn) trên tập **Zero-Touch Blind Holdout**, trích xuất `48` endpoint *TeaStore* (`28` JAX-RS + `20` Servlet), hoàn tất *ThingsBoard* (`1.95M` LOC, `-Xmx6g`) ở `SYNTAX_FAST` (`194.51 s` Cold / `24.23 s` Warm, `0` OOM), mở rộng oracle *Spring Boot 3.4* lên **`152/415`** cấu hình (`494/494` exact, `0` False-MUST/NEVER, `COI 27.91 ms`, `5,000/5,000` `Projected #SAT`), và vượt qua ma trận sandbox cô lập **`Multi-JDK 8/11/17/21` (`4/4`)** cùng demo `FSE 2027` (`6/6`). Báo cáo cũng nêu minh bạch các điểm đối thủ dẫn đầu, `2` giới hạn kỹ thuật mới phát hiện (`queries/evidence` che metadata `jaxrs`/`servlet`, `ThingsBoard TOPOLOGY_FAST Warm` thất bại) và `4` cổng kiểm chứng ngoài chưa thực hiện (`Ubuntu 24.04 LTS` bare-metal, chiến dịch LLM trả phí, corpus `Micans`/`MeCheck`, và `U5.3`).
 
-**Từ khóa:** Evo, Projected #SAT (d-DNNF), Architecture Recovery (strict vs dfd-export), SYNTAX_FAST & 3-Way Timing, MCP (2025-11-25) & SARIF, Multi-JDK Sandbox.
+**Từ khóa:** Evo, Projected #SAT (d-DNNF), Architecture Recovery (strict vs dfd-export), SYNTAX_FAST / TOPOLOGY_FAST & 3-Way Timing, Zero-Touch Blind Holdout, Multi-JDK Fail-CLOSED Sandbox.
 
 ---
 
@@ -15,96 +15,97 @@
 
 ### 1.1. Bài toán phân mảnh công cụ và pipeline 5 giai đoạn của Evo
 
-Công cụ phân tích kiến trúc thường tách rời: phân tích `Dependency Injection (DI)` cần `.war` biên dịch cho một cấu hình đơn; khôi phục microservice chỉ phủ `Java`; tác nhân LLM thiếu đồ thị `SHA-256` tất định và cô lập máy chủ. **Evo** hợp nhất toàn trình qua **pipeline 5 giai đoạn** (Hình 1.1):
+Công cụ phân tích kiến trúc truyền thống thường phân mảnh: phân tích `Dependency Injection (DI)` đòi hỏi tệp `.war` đã biên dịch cho một cấu hình đơn [2, 3]; khôi phục microservice chủ yếu phủ `Java` [11, 13, 14]; còn tác nhân LLM thường thiếu đồ thị `SHA-256` tất định và cô lập máy chủ [20, 21]. **Evo** hợp nhất toàn trình qua **pipeline 5 giai đoạn** (Hình 1.1):
 
-- **Giai đoạn 1 — Thu nhận & Mô hình build:** Nạp mã nguồn vào `Content-Addressed Storage (CAS)` với `--build=off`, đọc thụ động `Maven`/`Gradle`, Compose, Kubernetes, YAML và sinh stub `PASSIVE` khi thiếu build.
-- **Giai đoạn 2 — Ngữ nghĩa đa chế độ & `SAT`:** Tách chế độ `SYNTAX_FAST` và `FULL`; chạy `JavaParser`, `ASM`, `Spring 7 BeanRegistrar`, `Tree-sitter`/`Protobuf`, `SCIP` [40] và `COI + PB-CDCL + Projected d-DNNF`.
-- **Giai đoạn 3 — Xuất bản `SKG` (`strict` vs `dfd-export`):** Dựng `Software Knowledge Graph` `SHA-256` trên `SQLite WAL` phân mảnh, tính `Fail-Close RPC`, `JSpecify`, `Tarjan SCC`, `DSM`, `Vertical Trace` 8 tầng và `Score`.
-- **Giai đoạn 4 — `GraphRAG`, `MCP` & `22 Recipes`:** Phục vụ `28` công cụ / `8` tài nguyên / `3` prompt qua `Streamable HTTP MCP` (`2025-11-25`) [41], giữ `TacitMemoryStore` cách ly và sinh bản vá hybrid `OpenRewrite` [26].
-- **Giai đoạn 5 — Kiểm chứng `Sandbox` đa JDK:** Chọn kiểm thử `SKG-RTS`, kiểm tra thuần túy AST, chặn tụt `QMOOD` và xác nhận `Negative Control` trong container `JDK 8/11/17/21` / `QEMU` / `Hyper-V`.
+- **Giai đoạn 1 — Thu nhận & Mô hình build:** Nạp mã nguồn vào `Content-Addressed Storage (CAS)` với `--build=off`, đọc thụ động `Maven`/`Gradle`, Docker Compose, Kubernetes/Helm, YAML, dùng lưu trữ `EVOGBIN2` Merkle theo cây con và sinh stub `PASSIVE` khi thiếu build.
+- **Giai đoạn 2 — Ngữ nghĩa đa chế độ & `SAT`:** Tách ba chế độ **`SYNTAX_FAST`** (lập chỉ mục cú pháp/tệp nhanh), **`TOPOLOGY_FAST`** (hợp nhất kiến trúc microservice đa tầng `2.46 s`), và **`FULL`** (`JavaParser 3.28.2`, `ASM`, `Spring 7 BeanRegistrar`, `Tree-sitter`/`Protobuf`, `SCIP` [40] và `COI + PB-CDCL + Projected d-DNNF`).
+- **Giai đoạn 3 — Xuất bản `SKG` (`strict` vs `dfd-export`):** Dựng `Software Knowledge Graph` `SHA-256` trên `SQLite WAL` phân mảnh, tính `Fail-Close RPC` [43], `JSpecify` Rule 7, `Tarjan SCC`, `DSM`, `Vertical Trace` 8 tầng và `Score`, tách biệt bằng chứng mã nguồn (`strict`) khỏi tầng chiếu DFD (`dfd-export`).
+- **Giai đoạn 4 — `GraphRAG`, `MCP` & `30 Recipes`:** Tối ưu `ComposeGraphIndex` (`< 50 ms` trên `>= 50k` nút), bỏ trần `400` tệp ở `PreEditConfigGate`, phục vụ `28` công cụ / `8` tài nguyên / `3` prompt qua `Streamable HTTP MCP` (`2025-11-25`) [41], giữ `TacitMemoryStore` cách ly (`canonicalLeakage = 0`) và sinh bản vá hybrid `OpenRewrite` (`30` recipes) [26].
+- **Giai đoạn 5 — Kiểm chứng `Sandbox Fail-CLOSED 4-Gate`:** Chọn kiểm thử `SKG-RTS` (`AffectedTestSelector`), kiểm tra `AST Purity` [46], chặn tụt `QMOOD`, bảo toàn không gian `Spring #SAT`, và xác thực `baseFail=1 -> candFail=0` trong container **`Multi-JDK 8/11/17/21`** (`--network=none --read-only --cap-drop=ALL`) hoặc `QEMU`/`Hyper-V`.
 
-![Hình 1.1: Pipeline 5 giai đoạn của Evo tích hợp chế độ SYNTAX_FAST/FULL, ASM Projected #SAT, Fail-Close RPC, MCP (28/8/3) và Sandbox 4-JDK.](assets/evo-report/fig1_system_overview.png)
+![Hình 1.1: Pipeline 5 giai đoạn của Evo tại mốc fff2cf8 (Waves A-F) tích hợp SYNTAX_FAST/TOPOLOGY_FAST/FULL, EVOGBIN2, GraphRAG <50ms, 30 Recipes và Multi-JDK Fail-CLOSED Sandbox.](assets/evo-report/fig1_system_overview.png)
 
-*Hình 1.1. Pipeline 5 giai đoạn của Evo tích hợp chế độ SYNTAX_FAST/FULL, ASM Projected #SAT, Fail-Close RPC, MCP (28/8/3) và Sandbox 4-JDK.*
+*Hình 1.1. Pipeline 5 giai đoạn của Evo tại mốc `fff2cf8` (Waves A–F) tích hợp `SYNTAX_FAST`/`TOPOLOGY_FAST`/`FULL`, `EVOGBIN2`, `GraphRAG <50ms`, `30 Recipes` và `Multi-JDK Fail-CLOSED Sandbox`.*
 
 ### 1.2. Bốn cơ chế kỹ thuật cốt lõi và phạm vi bảo đảm
 
-- **Tách tầng chứng cứ `strict` vs `dfd-export` & `SYNTAX_FAST`/`FULL`:** Chế độ `strict` bảo toàn chứng cứ mã nguồn trực tiếp; `dfd-export` chỉ là tầng chiếu DFD tùy chọn, còn `SYNTAX_FAST` đánh đổi độ sâu Java để đạt tốc độ cao.
-- **`ASM` + `COI` + `PB-CDCL` + `Projected #SAT` (Hình 1.2a):** Hạ biểu thức `SpEL` hai phía thành Pseudo-Boolean [44], biên dịch `d-DNNF` chiếu biến môi trường (`#∃Y. Φ(E,Y)`) và suy diễn chế độ proxy AOP `JDK`/`CGLIB` [3].
-- **Đồ thị `SHA-256`, `SCIP` & cách ly trí nhớ AI (`Quarantine`):** Phân mảnh `SQLite WAL` khử lỗi kích thước hàng `Shopizer`, gắn `SCIP` (`81,011 occ/s`) [40], `SARIF PR` và giữ `TacitMemoryStore` không làm đổi băm chuẩn.
-- **Vòng sửa lỗi khép kín & `MCP` bảo mật (Hình 1.2b):** Cổng `MCP` (`2025-11-25`, `28` công cụ) [41] ẩn `15/15` mẫu bí mật và chặn `Origin` lạ (`403`); bản vá qua `javac`, kiểm tra AST và xác nhận `4-JDK`.
+- **Tách tầng chứng cứ (`strict` vs `dfd-export`) & 3 chế độ tốc độ:** `strict` chỉ xuất cạnh có chứng cứ mã nguồn/cấu hình trực tiếp; `dfd-export` chỉ là tầng chiếu phục vụ so sánh DFD; `TOPOLOGY_FAST` tối ưu khôi phục dịch vụ–kết nối (`~9×` nhanh hơn `FULL`), còn `SYNTAX_FAST` đánh đổi phân tích Java sâu để lập chỉ mục quy mô mega-repo.
+- **`ASM` + `Cone-of-Influence (COI) slicing` + `PB-CDCL` + `Projected d-DNNF` (Hình 1.2a):** Hạ biểu thức `SpEL` hai phía thành Pseudo-Boolean [44], trích xuất lát cắt `COI` (`27.91 ms` trung vị ấm), biên dịch `d-DNNF` chiếu trên biến môi trường ngoại sinh (`#∃Y. Φ(E,Y)`) và suy diễn chế độ proxy AOP `JDK`/`CGLIB` [3].
+- **Đồ thị `SHA-256`, đa người dùng bền vững & cách ly AI:** `EVOGBIN2` + `SQLite WAL` phân mảnh xóa lỗi tràn hàng *Shopizer*; `ConnectionCatalog` (`SQLite WAL`) lưu bền vững kết nối theo `userId`; `UserAccountStore` tách `PBKDF2` khỏi khóa đọc/ghi kèm rate limiter HTTP; `TacitMemoryStore` cách ly `0` rò rỉ vào đồ thị chuẩn.
+- **Vòng sửa lỗi `Fail-CLOSED 4-Gate` & `MCP` bảo mật (Hình 1.2b):** Cổng `MCP` (`2025-11-25`, `28` công cụ) [41] chặn `Origin` lạ (`403`) và ẩn bí mật; mỗi bản vá phải qua đủ 4 cổng (`javac` + kiểm tra `AST Purity` + kiểm thử `Multi-JDK` cô lập + `QMOOD` & bất biến Spring) mới được đánh dấu `VERIFIED`.
 
-![Hình 1.2: Hai cơ chế cốt lõi của Evo: (a) Suy diễn ASM COI-PB-CDCL + Projected d-DNNF và (b) Vòng sửa lỗi kiểm chứng Sandbox 4-JDK.](assets/evo-report/fig2_sat_and_repair.png)
+![Hình 1.2: Hai cơ chế cốt lõi được xác thực ở Wave F: (a) ASM COI-PB-CDCL + Projected d-DNNF trên 152/415 cấu hình Boot 3.4 & 5,000/5,000 mô hình và (b) Vòng sửa lỗi Fail-CLOSED 4-Gate + Multi-JDK 4/4.](assets/evo-report/fig2_sat_and_repair.png)
 
-*Hình 1.2. Hai cơ chế cốt lõi của Evo: (a) Suy diễn ASM COI-PB-CDCL + Projected d-DNNF và (b) Vòng sửa lỗi kiểm chứng Sandbox 4-JDK.*
+*Hình 1.2. Hai cơ chế cốt lõi được xác thực ở Wave F: (a) `ASM COI-PB-CDCL + Projected d-DNNF` trên `152/415` cấu hình `Boot 3.4` & `5,000/5,000` mô hình và (b) Vòng sửa lỗi `Fail-CLOSED 4-Gate` + `Multi-JDK 4/4`.*
+
+---
 
 ## Chương 2. Phương pháp Thực nghiệm, Phân rã 3 Chế độ Thời gian và Mở rộng
 
-### 2.1. Testbed Environment, Windows vs Linux và kiểm soát tính toàn vẹn
+### 2.1. Điều kiện môi trường đo (`Windows 11` vs `Docker WSL2`) và kiểm soát tính toàn vẹn
 
-Thực nghiệm tại mốc `87c92a0` tách biệt rõ môi trường **Windows 11 Pro** (`evo-workbench.jar`, `n=5` với I/O `NTFS`/Defender) và **Linux Docker `overlayfs`** (`WSL2`, `n=5`, không mount `-v` host) theo Bảng 2.1. Số liệu công bố chính thức vẫn yêu cầu chạy lặp trên **Linux Ubuntu LTS** vật lý.
+Chiến dịch thực đo Wave F (`01–02/12/2026`) được ghi nhận từ nguồn `env_provenance.py` nhằm tách bạch tuyệt đối phép đo cục bộ (`Windows 11` trên máy chủ `i5-14400F` với hệ thống tệp `NTFS`/Windows Defender và container `Docker Desktop 29.9.3 WSL2` chạy không gắn volume mã nguồn host `-v` khi đo `microSecEnD`) với yêu cầu công bố chính thức trên phần cứng **`Ubuntu 24.04 LTS` bare-metal** (`n >= 5`, `cpupower`). Toàn bộ thí nghiệm Wave F dùng cùng cặp binary đóng băng tại mốc `fff2cf8` (**Bảng 2.1**).
 
-**Bảng 2.1.** Cấu hình Testbed Environment, phân biệt Windows vs Linux và kết quả kiểm chứng nền (30/11/2026)
+**Bảng 2.1.** Cấu hình môi trường đo Wave F và tổng hợp cổng kiểm chứng nội bộ (02/12/2026)
 
-| Thành phần | Thông số phần cứng / môi trường | Giao thức kiểm soát & Kết quả xác minh |
-| :--- | :--- | :--- |
-| Phần cứng & Runtime | `Intel Core i5-14400F` (`10C/16T`), `31.79 GB` RAM | `JDK 21.0.12.1 LTS`, `Maven 3.9.16`; không chạy tải nền |
-| Windows 11 Host (`n=5`) | `evo-workbench.jar` (mốc `4ae240c` / `87c92a0`) | Chế độ `SYNTAX_FAST` (`PetClinic`, `Shopizer`, `Boutique`); có nhiễu NTFS |
-| Linux Docker `overlayfs` | `Docker 29.9.3` WSL2 (`evo-workbench-online`) | `17/17` `microSecEnD`; `ewolff` `n=5`; `4/4` `JDK 8/11/17/21`; cần Ubuntu LTS |
-| Kiểm thử & Sạch mã nguồn | `54/54` Spring Oracle + `47/47` Python suite | Audit `803` tệp (`92+9` luật): **`0` rò rỉ**; `cli/target/evo.jar` đóng băng tính năng |
+| Thành phần / Nền tảng | Thông số thực tế (`env_provenance.py`) | Phạm vi xác minh & Ghi chú minh bạch |
+|---|---|---|
+| Phần cứng & Runtime | `Intel Core i5-14400F` (`16` luồng logic), `31.79 GiB` RAM | `JDK 21.0.12.1 LTS`, `Maven 3.9.16`, `Python 3.12.0`, `Node v26.13.0` |
+| Binary Workbench | `evo-workbench.jar` (`SHA-256: 6013A2B1...2AA1D229`) | Đồng nhất trên toàn bộ đo `Windows 11` (`n=5`), Oracle `T4` và Demo `6/6` |
+| Docker `WSL2` (`linux/amd64`) | `evo-workbench-online:latest` (`sha256:08f940f8...daa1`) | `17/17 microSecEnD` (`TOPOLOGY_FAST` & `FULL`); `Multi-JDK 4/4` (`0` container rò) |
+| Kiểm thử & Sạch mã (`I5`) | `52/52` Python suite + `29/29` `T4` Oracle Maven (`-Xmx2048m`) | `anti_overfitting_audit.py`: **`0` rò rỉ trên `819` tệp** (`97+9` luật + `56` nhãn + tập mù) |
 
-*Ghi chú: Toàn bộ phép đo `n=5` mới dùng artifact JSON kiểm chứng trực tiếp trên máy chủ Windows 11 và Docker; `cli` giữ nguyên phạm vi đóng băng tính năng mới theo quyết định `2026-11-27`.*
+*Ghi chú: Tệp nhị phân `cli/target/evo.jar` giữ nguyên trạng thái đóng băng tính năng mới theo quyết định `2026-11-27`; sản phẩm trọng tâm là Online Web Workbench (`214.6 KB` gzip, `ETag`/`304`, `54/54` Node tests).*
 
-### 2.2. Phân rã 3 chế độ thời gian (3-Way Timing, n=5) và khả năng mở rộng
+### 2.2. Phân rã `3-Way Timing` (`n=5`), `SHA-256 Parity` và mở rộng quy mô lên `1.95M` LOC
 
-Bảng 2.2a tách chặt **`Cold Run`**, **`Warm NO_CHANGE`** và **`Warm 1-File Edit`** ở `n=5` lần lặp (`Median ± IQR`, đối chiếu `SHA-256` với `Cold on Edited`). Bảng 2.2b và Hình 2.1 tóm tắt độ mở rộng từ `127` LOC tới `794,217` LOC.
+Bảng 2.2a trình bày số liệu **`n=5` (`Median ± IQR`)** tách riêng **`Cold Run`**, **`Warm NO_CHANGE`**, **`Warm 1-File Edit`** và **`Cold on Edited`** (so khớp bit-identical `SHA-256` giữa chạy tăng cường và chạy lại từ đầu sau khi sửa 1 tệp Java). Đối với *Shopizer*, chiến dịch thực đo tách bạch giữa chạy **3-Way** (copy repo sang thư mục `%TEMP%` mỗi lần lặp, chịu chi phí quét `NTFS`/Defender) và chạy **`SYNTAX_FAST` in-place** (không copy repo). Bảng 2.2b và Hình 2.1 đối chiếu độ mở rộng từ `127` LOC tới **`1,950,000` LOC** (*ThingsBoard* ở `-Xmx6g`).
 
-**Bảng 2.2a.** Phân rã 3 chế độ thời gian (n=5 Median ± IQR) và kiểm chứng SHA-256 (30/11/2026)
+**Bảng 2.2a.** Phân rã thời gian thực đo Wave F (`Median`, đơn vị mili-giây / giây) và kiểm chứng `SHA-256` (02/12/2026)
 
-| Repository (Chế độ / Môi trường) | Cold Run | Warm NO_CHANGE | Warm 1-File Edit | Cold Edited | SHA-256 Parity | Trạng thái & Ghi chú |
-| :--- | ---: | ---: | ---: | ---: | :---: | :--- |
-| `Spring PetClinic` (`SYNTAX_FAST`, Win `n=5`) | 0.93 s ± 0.06 | 0.56 s (1.68×) | 0.92 s (1.02×) | 0.95 s | 5/5 / **5/5 PASS** | Hết lệch edit; không phân giải Java sâu |
-| `Spring PetClinic` (`FULL`, Win CLI)<sup>a</sup> | 7.50 s | 1.64 s (4.57×) | 7.48 s (1.00×) | 6.70 s | PASS / **PASS** | Đo hậu Phase 4; `spring-context` hết drift |
-| `Shopizer` (`SYNTAX_FAST`, Win `n=5`) | 8.46 s ± 1.15 | 6.51 s (1.30×) | — (2-way) | — | 5/5 / — | Nhanh hơn **10.4×** (vs `88.14 s`); hết lỗi row |
-| `Online Boutique` (`SYNTAX_FAST`, Win `n=5`) | 1.58 s ± 2.29 | 1.39 s (1.13×) | — (`1.30 s` `dfd`) | — | 5/5 / — | `core leaf F1=0.720`; `14/16` RPC (`FULL`) |
-| `ewolff/microservice` (`FULL`, Docker `n=5`)<sup>b</sup> | 24.87 s ± 10.56 | 2.81 s (8.84×) | 11.74 s (2.12×) | 18.18 s | 5/5 / **5/5 PASS** | `WSL2 overlayfs`; phân tích thật `17.73->9.48 s` |
-| `TeaStore` (`FULL`, Win CLI `strict`) | 19.86 s | 2.02 s (9.85×) | 14.67 s (1.35×) | 21.34 s | PASS / **PASS** | `48` EP (`28` JAX-RS + `20` Servlet); khử trùng `7` svc |
-| `Shopizer` (`FULL`, Docker `5.5 GB`)<sup>b</sup> | 257.46 s | 51.16 s (5.03×) | — (2-way) | — | PASS / — | `406,588` nút, `10,120` cond, `48,296` gaps |
+| Repository (Chế độ / Môi trường) | `n` | Cold Run | Warm NO_CHANGE | Warm 1-File Edit | Cold Edited | `SHA-256` Parity | Nhận xét kỹ thuật |
+|---|---:|---:|---:|---:|---:|:---:|---|
+| `Spring PetClinic` (`SYNTAX_FAST`, Win) | 5 | 2.87 s (`±1.64 s`) | 0.78 s (**3.66×**) | 1.23 s (**2.33×**) | 1.16 s | **5/5 PASS** | 1-File Edit trùng bit với Cold Edited |
+| `Spring PetClinic` (`FULL`, Win) | 5 | 24.21 s (`±1.57 s`) | 3.40 s (**7.13×**) | 9.69 s (**2.50×**) | 22.77 s | **5/5 PASS** | Hết trôi `spring-context`; tiết kiệm `2.50×` thật |
+| `Shopizer` (`SYNTAX_FAST` in-place, Win) | 5 | 13.79 s (`±10.21 s`) | 4.84 s (**2.85×**) | — (2-Way) | — | **5/5 PASS** | Không copy `%TEMP%`; run #2–5 đều `12.8–14.9 s` |
+| `Shopizer` (`SYNTAX_FAST` 3-Way, Win) | 5 | 20.96 s (`±7.61 s`) | 4.07 s (**5.15×**) | 6.98 s (**3.00×**) | 10.96 s | **5/5 PASS** | Copy `%TEMP%` chịu NTFS/Defender mỗi lặp |
+| `Shopizer` (`FULL`, Win `-Xmx5g`) | 1 | 360.75 s | 73.24 s (**4.92×**) | 217.52 s (**1.66×**) | 241.79 s | **1/1 PASS** | Hết sập row `64 MB` SQLite (`gap=592`) |
+| `Online Boutique` (`SYNTAX_FAST`, Win) | 5 | 2.38 s (`±4.00 s`) | 0.91 s (**2.63×**) | — (`1.24 s dfd`) | — | **5/5 PASS** | Phủ 5 ngôn ngữ + Protobuf (`1.58 s`->`2.38 s` do JAR Wave E) |
+| `TeaStore` (`FULL`, Win `strict`) | 1 | 48.16 s | 9.55 s (**5.05×**) | 10.29 s (**4.68×**) | 34.60 s | **1/1 PASS** | **`48` EP** (`28` JAX-RS + `20` Servlet); `8+1` svc |
+| `microSecEnD` (`TOPOLOGY_FAST`, Docker) | 17 | **2.46 s** (`±1.31 s`) | 1.63 s (**1.50×**) | — (2-Way) | — | **17/17 PASS** | `dfd-export`; nhanh hơn `code2DFD` (`7.3 s`) |
+| `microSecEnD` (`FULL`, Docker) | 17 | 22.29 s (`±36.27 s`) | 3.44 s (**6.47×**) | — (2-Way) | — | **17/17 PASS** | `strict` (rút từ `48.8 s` tiền Wave -> `22.29 s`) |
+| `ThingsBoard` (`1.95M` LOC, `-Xmx6g`) | 1 | **194.51 s** (`FAST`) | 24.23 s (**8.03×**) | — | — | **1/1 PASS** | `SYNTAX_FAST PARTIAL` (`0` OOM); `TOPOLOGY_FAST Warm` lỗi |
 
-*<sup>a</sup> Lỗi lệch `spring-context` khi `Warm 1-File Edit` trên *PetClinic* đã được khắc phục ở cả `FULL` (`7.48 s`) lẫn `SYNTAX_FAST` (`n=5`, `5/5` parity); *PetClinic* chỉ sửa thêm 1 phương thức `private` nên phần tiết kiệm thực tế `1.02×`.*  
-*<sup>b</sup> Đo trên Docker WSL2 (`24.87 s` Cold vs `11.74 s` Edit, `5/5` `SHA-256`); số liệu *Shopizer* `8.46 s` và *PetClinic* `0.93 s` ở `SYNTAX_FAST` chủ ý bỏ qua phân giải kiểu Java sâu.*
+**Bảng 2.2b.** Bối cảnh mở rộng `FULL` lịch sử (`127–794k` LOC) đối chiếu với mốc mới `ThingsBoard` (`1.95M` LOC)
 
-**Bảng 2.2b.** Hiệu năng mở rộng lịch sử ở chế độ FULL từ 127 LOC đến 794,217 LOC (đối chiếu độ lớn đồ thị)
+| Repository mục tiêu | Ngăn xếp công nghệ | Tệp; LOC | Nodes; Edges | Trạng thái / Score | Cold (s) | Warm / Load | Ghi chú mở rộng |
+|---|---|---:|---:|---|---:|---:|---|
+| `C10K Network Service` | Java 21 | 3; 127 | 318; 198 | 100.0 | 4.74 s | 2.09 s (2.26×) | Mô hình chuẩn nhỏ nhất |
+| `ChatServer Microservices` | Spring, gRPC | 23; 883 | 4,332; 1,953 | 91.02 (2 SCC) | 38.51 s | 20.21 s (1.91×) | Khởi đầu bài toán đa dịch vụ |
+| `Dorm Trading Platform` | Spring, React | 69; 11,631 | 33,603; 25,136 | 88.37 (2 SCC) | 44.18 s | 33.10 s (1.33×) | Full-stack đa ngữ nghĩa |
+| `OWASP Dependency-Track` | Java 21 | 2,198; 415,568 | 444,850; 106,663 | WITHHELD (18 SCC) | 1,089.45 s | 4.38 s (load) | Đồ thị SQLite `919.22 MB` |
+| `MP-Manager` | Java/Kt/C++ | 3,891; 794,217 | 2,223,962; 899,223 | WITHHELD | 843.22 s | **0.10 s** (load) | Đồ thị SQLite `4.01 GB` |
+| `ThingsBoard` (`Wave F`, `-Xmx6g`) | Java / Angular / Spring | `~1.95M` LOC | Streaming CAS | `PARTIAL` (`gap=1`) | **194.51 s** (`FAST`) | **24.23 s** (`8.03×`) | Vượt trần `MEMORY_LIMIT` ở `SYNTAX_FAST`; `TOPOLOGY_FAST` `Cold=509.9s` xong, `Warm=FAILED` |
 
-| Repository mục tiêu | Stack | Tệp; LOC | Nodes; Edges | Cycles; Score | Cold (s) | Warm / Load | Graph Size |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `C10K Network Service` | Java 21 | 3; 127 | 318; 198 | 0; 100.0 | 4.74 | 2.09 s (2.26×) | 0.57 MB |
-| `ChatServer Microservices` | Spring, gRPC | 23; 883 | 4,332; 1,953 | 2; 91.02 | 38.51 | 20.21 s (1.91×) | 15.97 MB |
-| `Dorm Trading Platform` | Spring, React | 69; 11,631 | 33,603; 25,136 | 2; 88.37 | 44.18 | 33.10 s (1.33×) | 69.12 MB |
-| `Business-Ops Platform` | Python, JS | 86; 31,303 | 23,358; 26,640 | 0; 93.75 | 32.76 | 20.40 s (1.61×) | 47.19 MB |
-| `OWASP Dependency-Track`<sup>a</sup> | Java 21 (60m) | 2,198; 415,568 | 444,850; 106,663 | 18; WITHHELD | 1,089.45 | 4.38 s (load) | 919.22 MB |
-| `MP-Manager`<sup>a</sup> | Java/Kt/C++ | 3,891; 794,217 | 2,223,962; 899,223 | —; WITHHELD | 843.22 | **0.10 s** (104 ms) | 4.01 GB |
+- **Thực chất tăng tốc và phân tách giới hạn:** Ở `PetClinic FULL`, `Warm 1-File Edit` đạt `2.50×` (`9.69 s` vs `24.21 s` Cold), và trên `Shopizer FULL` đạt `1.66×` với `100%` khớp `SHA-256`. Tại ngưỡng `1.95M` LOC (*ThingsBoard*), đường ống streaming `SYNTAX_FAST` loại bỏ được lỗi tràn heap `-Xmx6g` (`194.51 s`), nhưng `TOPOLOGY_FAST` vẫn gặp `ANALYSIS_FAILED` ở lượt chạy Warm sau khi Cold đã xong (`509.9 s`, `gap=274`).
 
-*<sup>a</sup> Hai repository lớn minh họa giới hạn mở rộng lịch sử chế độ `FULL` (`CAS`/`SQLite` load `4.38 s` và `104 ms`); `ThingsBoard` (`1.95M` LOC) vẫn chờ chạy kiểm chứng mở rộng.*
+![Hình 2.1: Đường cong mở rộng lịch sử từ 127 LOC đến 1.95M LOC của ThingsBoard (trái) và Phân rã 3-Way / 2-Way Timing Wave F (phải).](assets/evo-report/fig4_scalability_analysis.png)
 
-- **Đột phá tốc độ ở `SYNTAX_FAST` & sửa triệt để 3 lỗi v7:** *Shopizer* rút từ `257.46 s` (`Docker FULL`) / `88.14 s` (bản nhanh đầu) xuống **`8.46 s` Cold (`n=5`)**, đồng thời đóng dứt điểm lỗi sập `64 MB` SQLite và lỗi lệch `spring-context` trên *PetClinic*.
-- **Khác biệt thực chất của `Warm 1-File Edit` trên Docker (`n=5`):** Trên `ewolff/microservice`, `Warm NO_CHANGE` đạt `8.84×` (`2.81 s`), còn `Warm 1-File Edit` thật đạt **`2.12×` (`11.74 s` vs `24.87 s` Cold)** với `5/5` khớp `SHA-256`; chế độ `SYNTAX_FAST` còn thiếu phép đo thay đổi liên mô-đun.
+*Hình 2.1. Đường cong mở rộng lịch sử từ `127` LOC đến `1.95M` LOC của *ThingsBoard* (trái) và Phân rã `3-Way / 2-Way Timing` Wave F (phải).*
 
-![Hình 2.1: Đường cong mở rộng chế độ FULL theo LOC (trái) và Phân rã 3 chế độ thời gian n=5 Cold Run / Warm NO_CHANGE / Warm 1-File Edit (phải).](assets/evo-report/fig4_scalability_analysis.png)
-
-*Hình 2.1. Đường cong mở rộng chế độ FULL theo LOC (trái) và Phân rã 3 chế độ thời gian n=5 Cold Run / Warm NO_CHANGE / Warm 1-File Edit (phải).*
+---
 
 ## Chương 3. So sánh Toàn diện với các Công trình Khoa học Liên quan (2000–2027)
 
 ### 3.1. Ma trận năng lực trên 10 tiêu chí kỹ thuật (2000–2027)
 
-Evo được đối chiếu hệ thống với `47` tài liệu (`2000–2027`, gồm `SCIP` [40], `MCP` [41] và `6` bài `2025–2027` mới đọc toàn văn [42–47]) trên `10` tiêu chí (Bảng 3.1). `JackEE` thuộc **PLDI 2020** [2]; benchmark **EMSE 2025** [14] đánh giá `17` ứng dụng `microSecEnD`.
+Evo được đối chiếu hệ thống với `47` tài liệu nghiên cứu và công cụ (`2000–2027`, gồm `SCIP` [40], `MCP` [41] và `6` bài `2025–2027` [42–47]) trên `10` trục kỹ thuật (**Bảng 3.1**). Kết quả Wave F nâng trạng thái chứng cứ nội bộ nhưng vẫn giữ `(✓)` cho các hạng mục chưa chạy corpus ngoài quy mô lớn.
 
-**Bảng 3.1.** Ma trận năng lực trên 10 tiêu chí kỹ thuật: Evo so với các công trình tiêu biểu (2000–2027)
+**Bảng 3.1.** Ma trận năng lực trên 10 tiêu chí kỹ thuật: Evo tại `fff2cf8` so với các công trình tiêu biểu (2000–2027)
 
 | Hệ thống / Công trình | Không Build | Đa ngôn ngữ | Spring SAT | Micro-svc | Symbol SKG | Debt / Evol. | Graph-RAG | Sửa lỗi | Sandbox | SHA-256 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Evo** (`87c92a0`, `strict`/`dfd`) | ✓ | ✓ | ✓ | (✓) | ✓ | ✓ | ✓ | (✓) | ✓ | ✓ |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| **Evo** (`fff2cf8`, `strict`/`dfd`) | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | (✓) | ✓ | ✓ |
 | TypeChef (OOPSLA '11) [1] | ✓ | — | (✓) | — | (✓) | — | — | — | — | — |
 | DV8 (ICSE '16) / ARCADE [7, 8, 38] | (✓) | (✓) | — | — | (✓) | ✓ | — | — | — | — |
 | Sonargraph-Architect [33, 34] | — | (✓) | — | — | ✓ | ✓ | — | — | — | — |
@@ -122,169 +123,128 @@ Evo được đối chiếu hệ thống với `47` tài liệu (`2000–2027`, 
 | Agentless / CausalRepair [20, 22, 31] | (✓) | (✓) | — | — | — | — | (✓) | ✓ | ✓ | — |
 | OpenRewrite / RefAgent / SWE-Ref [26, 29, 46] | (✓) | (✓) | — | — | (✓) | (✓) | (✓) | ✓ | (✓) | — |
 
-*Ký hiệu chuẩn IEEE/ACM (ICSE, FSE, TSE, EMSE 2025): `✓` = Hỗ trợ đầy đủ; `(✓)` = Hỗ trợ theo phạm vi (`Evo` tách rõ `strict`/`dfd-export` nhưng Microservice mới kiểm chứng holdout hồi cứu và Sửa lỗi mới đo ma trận `4-JDK` cục bộ); `—` = Không hỗ trợ.*
+*Ký hiệu chuẩn IEEE/ACM: `✓` = Hỗ trợ đầy đủ và đã có kiểm chứng trên bài chuẩn/blind holdout (`Micro-svc` của Evo đã bổ sung `17/17` cả `TOPOLOGY_FAST` & `FULL`, `Online Boutique`, `TeaStore` và `2` repo Zero-Touch Blind Holdout `sock-shop`/`robot-shop`); `(✓)` = Hỗ trợ có giới hạn (`Sửa lỗi` giữ `(✓)` do mới xác thực `Multi-JDK 4/4` & demo `6/6` cục bộ, chưa chạy `SWE-Refactor 1,099` ngoài); `—` = Không hỗ trợ.*
 
-- **Chuyên biệt hóa của 47 công trình đối chiếu:** Từng trục vẫn do các hệ thống chuyên sâu dẫn đầu: `JackEE`/`Jasmine`/`MeCheck` [2, 3, 42], `Code2DFD`/`Micans`/`RPCShield` [9, 13, 43], `SemRef`/`SSAR` [36, 37] và `CausalRepair`/`RefAgent`/`SWE-Refactor` [29, 31, 46].
-- **Vị thế trung thực của Evo (`8` đầy đủ, `2` theo phạm vi):** Evo tích hợp trọn vòng từ `--build=off` tới `Projected #SAT`, `MCP 2025-11-25` [41] và `Sandbox 4-JDK`, nhưng giữ `(✓)` tại Microservice và Sửa lỗi vì chưa chạy xong tập mù mới và chiến dịch sửa lỗi ngoài.
+### 3.2. Khôi phục Kiến trúc Microservice (`17/17`, *Online Boutique*, *TeaStore* & *Zero-Touch Blind Holdout*)
 
-### 3.2. So sánh trực tiếp trên Microservice (`strict` vs `dfd-export`) và Thống kê ghép cặp
+Sau khi vá `2` lỗi harness trong `F1` (bảo toàn cạnh self-loop ground truth `182/385/160` và truyền đúng `projectionProfile`/`mode`), **Bảng 3.2** và **Hình 3.1** tổng hợp đối chứng trực tiếp trên cùng nguồn chuẩn hóa thô (**Raw-GT `182` thành phần, `385` kết nối, `160` endpoint**) cùng hai repo **Zero-Touch Blind Holdout** chưa từng tiếp xúc khi phát triển luật (`sock-shop`, `robot-shop`).
 
-Số liệu *Online Boutique*, *TeaStore* (`28` JAX-RS + `20` Servlet, khử trùng lặp về `7` dịch vụ) và `5` repository `EMSE '25` [14] được tổng hợp ở Bảng 3.2a. Bảng 3.2b và Hình 3.1 đối chiếu toàn bộ `17/17` ứng dụng `microSecEnD` (kèm kiểm định **Wilcoxon–Holm** và tách `10/7` hồi cứu).
+**Bảng 3.2.** Đối chiếu Khôi phục Kiến trúc Microservice trên `microSecEnD` (`17/17`), *Online Boutique*, *TeaStore* và *Blind Holdout* (chữ đậm = dẫn đầu nhóm theo thước đo)
 
-**Bảng 3.2a.** Kết quả thực đo tách biệt strict vs dfd-export trên 7 repository chuẩn và kiểm định cặp 17/17
+| Corpus / Repository | Hệ thống / Chế độ | Comp. uF1 (mF1) | Conn. uF1 (mF1) | Endp. uF1 (mF1) | Runtime Cold (↓) | Ghi chú mẫu số & kiểm định |
+|---|---|---:|---:|---:|---:|---|
+| EMSE '25 (`17/17`, `182/385/160`) | **Evo `TOPOLOGY_FAST`** (`dfd`, Docker) | 0.9244 (0.9243) | **0.9163 (0.9192)** | 0.0123 (0.0168) | **2.46 s** (`±1.31`) | `TP=356, FP=36, FN=29`; bỏ qua deep Java EP |
+| EMSE '25 (`17/17`, `182/385/160`) | **Evo `TOPOLOGY_FAST`** (`strict`, Docker) | 0.8889 (0.8862) | 0.4689 (0.4955) | 0.0123 (0.0168) | 2.76 s (`±1.75`) | Tầng chứng cứ mã nguồn trực tiếp |
+| EMSE '25 (`17/17`, `182/385/160`) | **Evo `FULL`** (`dfd-export`, Docker) | 0.9244 (0.9243) | 0.9128 (0.9166) | **0.8449 (0.8651)** | 23.05 s (`±37.0`) | `Collapsed`: Comp `0.9345`, Conn `0.9138` |
+| EMSE '25 (`17/17`, `182/385/160`) | **Evo `FULL`** (`strict`, Docker) | 0.8889 (0.8862) | 0.4669 (0.4942) | **0.8449 (0.8651)** | 22.29 s (`±36.3`) | `128 TP, 15 FP, 32 FN` endpoint trên 17/17 app |
+| EMSE '25 (`17/17`) [13, 14] | `code2DFD` (`17/17`, EMSE ref) | **0.9753 (0.9762)** | 0.8852 (0.8930) | 0.6641 (0.5076) | 7.3 s | Thắng **COMP** (`+0.051` so với Evo Raw-GT) |
+| EMSE '25 (`13/17`) [14] | `RAD` (bytecode, EMSE ref) | — | 0.0000 | 0.7895 (0.8166) | **< 1.0 s** | Thiếu 4/17 app; thua Evo `FULL` **+0.0554** `ENDP uF1` |
+| EMSE '25 (`10/17`) [11, 14] | `MicroDepGraph` (EMSE ref) | 0.8660 (0.8641) | 0.6685 (0.6512) | — | 1.5 s | Chỉ chạy thành công `10/17` ứng dụng |
+| EMSE '25 (`12/17` · `17/17`) [14] | `attack-graph-gen` · `Prophet` | 0.7987 · 0.2348 | 0.5391 · 0.0205 | — · 0.0000 | — · < 1.0 s | `Prophet` gần như bỏ sót kết nối |
+| *Online Boutique* (`12` core / `16` edge) | **Evo `FULL`** (`strict`, Win) | **0.9600** (`leaf`) | **0.9143** (`16/16 R`) | — | 20.36 s (`2.38s FAST`) | `12/12` TP + `1` optional (`0.9630` vs 14); `FP=3` cạnh |
+| *Online Boutique* (`12` core / `16` edge) | **Evo `FULL`** (`dfd-export`, Win) | **0.9600** (`leaf`) | 0.7317 (`15/16 R`) | — | 7.77 s (`8.15 s` W) | `10 FP` từ tầng suy diễn `dfd-export` |
+| *Online Boutique* [15] | `Ripple eBPF` (Runtime K8s) · `Java-Only` | **1.0000** · 0.00 | **1.0000** · 0.00 | — | Live K8s · — | `Ripple eBPF` dẫn đầu tuyệt đối nhờ trace runtime |
+| *TeaStore* [16] (`Win JAR`) | **Evo `FULL`** (`strict` · `dfd`) | `8 build + 1 infra` | `12 · 14 edges` | **`48` EP (`28+20`)** | 48.16 s (3-Way) | `28` JAX-RS + `20` Servlet (`queries/evidence` che meta) |
+| *Blind Holdout*: `sock-shop` (`15` GT) | **Evo `TOPOLOGY_FAST`** (`strict` · `dfd`) | **0.6522** (`15/15 R`) | — | — | **1.99 s · 0.79 s** | `100%` Recall; `16 FP` do lấy cả svc giám sát K8s |
+| *Blind Holdout*: `robot-shop` (`12` GT) | **Evo `TOPOLOGY_FAST`** (`strict` · `dfd`) | **0.7586** (`11/12 R`) | **0.8000** (`strict`) · 0.4138 | — | **2.68 s · 1.20 s** | `Conn strict` vượt trội `dfd` (`TP=10, FP=3, FN=2`) |
 
-| Repository / Thống kê ghép cặp | Profile | Comp. (F1) | Conn. (F1) | Endp. (F1) | Overall uF1 | Cold / Warm NC | Speedup |
-| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `spring-petclinic-microservices` (Maven) | `strict` · `dfd` | 0.9167 · 0.9600 | 0.2642 · 0.8525 | 9/10 (0.8571) | 0.5510 · 0.8785 | 52.4 s · 1.75 s | 29.95× |
-| `sqshq/piggymetrics` (Maven) | `strict` · `dfd` | 0.9375 · 1.0000 | 0.4571 · 0.9867 | 6/10 (0.6667) | 0.6167 · 0.9449 | 91.0 s · 1.70 s | 53.64× |
-| `ewolff/microservice` (Maven) | `strict` · `dfd` | 0.9231 · 1.0000 | 0.5714 · 1.0000 | 12/15 (0.8889) | 0.7869 · 0.9552 | 36.1 s · 1.42 s | 25.48× |
-| `microservices-basics-spring-boot` (Gradle) | `strict` · `dfd` | 0.9167 · 0.9600 | 0.2553 · 0.9355 | 7/8 (0.9333) | 0.5581 · 0.9412 | 53.2 s · 1.62 s | 32.83× |
-| `blog-microservices` (Gradle) | `strict` · `dfd` | 0.8824 · 0.9143 | 0.5600 · 0.9195 | 10/10 (1.0000) | 0.7132 · 0.9296 | 36.1 s · 1.53 s | 23.54× |
-| **Gộp 5 EMSE '25** (`3M + 2G`) | `strict` (u · m) | 0.9134 · 0.9153 | 0.4211 · 0.4216 | 0.8713 · 0.8692 | 0.6397 · 0.6452 | 10/10 SHA-256 | 23.5–53.6× |
-| **Gộp 5 EMSE '25** (`3M + 2G`) | `dfd-export` (u · m) | 0.9624 · 0.9669 | 0.9325 · 0.9388 | 0.8713 · 0.8692 | 0.9284 · 0.9299 | 10/10 SHA-256 | 22.7–46.5× |
-| *Online Boutique* (5 langs + Proto) [15] | `strict` · `dfd` | 0.7200<sup>a</sup> (`leaf`) | 0.9091 · 0.8108 | — (66 RPCs) | 0.9333 (RPC) | 1.58 s · 1.39 s (`FAST`) | 6.49× (`FULL`) |
-| *TeaStore* (JAX-RS + Servlet) [16] | `strict` · `dfd` | 7 dịch vụ (`dedup`)<sup>b</sup> | 29 · 45 edges | 48 EP (28+20) | Score 86.20 | 19.86 s · 2.02 s | 9.85× |
+- **Kiểm định thống kê ghép cặp `17/17` (`FULL dfd-export` vs `strict`):** Wilcoxon–Holm xác nhận khác biệt có ý nghĩa thống kê rất cao ở kết nối (**`conn_f1` và `raw_conn_f1`**: <i>p</i><sub>adj</sub> = 2.44 × 10<sup>-4</sup>, Cliff δ = +0.9377 *large*, median `RDP = 0.8577`), trong khi khác biệt ở thành phần (`raw_comp_f1` <i>p</i><sub>adj</sub> = 0.0513, δ = +0.3460 *medium*) nằm sát ngưỡng α = 0.05. Chia tách `10/7` hồi cứu trên `dfd-export Collapsed` cho thấy chênh lệch tổng quát hóa âm nhỏ (`comp gap = -0.0048`, `conn gap = -0.0152`, đều trong ngưỡng ± 0.05).
+- **Đánh giá trung thực điểm mạnh đối thủ & kết quả Blind Holdout:** `code2DFD` [13] vẫn dẫn đầu ở **COMP (`0.9753`)** và không phát sinh thành phần hạ tầng thừa; `Ripple eBPF` [15] vẫn đạt `1.0000` nhờ đo lưu lượng thực. Trên tập **Zero-Touch Blind Holdout** hoàn toàn mới, Evo đạt Recall rất cao (`15/15` `sock-shop`, `11/12` `robot-shop`) và `Conn F1 = 0.8000` ở `robot-shop strict`, nhưng `Precision` thành phần còn giảm (`0.4839` và `0.6471`) vì bộ parser K8s mặc định thu nhận luôn các stack giám sát (`prometheus`, `grafana`, `kibana`, `fluentd`) chưa bị lọc ở mức domain. Kết quả này phản ánh trung thực trạng thái zero-tuning (`I5`).
 
-*<sup>a</sup> *Online Boutique*: đã sửa khử trùng lặp `cartservice` (`3→1`), `core leaf F1 = 0.7200` (`9/12 TP`, `4 FP`, `3 FN`; `0.7407` với tùy chọn `14`); `INVOKES_RPC` `14/16` (`0.9333` `strict`); `SYNTAX_FAST` (`n=5`) `1.58 s` Cold / `1.39 s` Warm.*  
-*<sup>b</sup> *TeaStore*: đã sửa khử trùng `28` mục build/infra thành `7` dịch vụ, giữ nguyên `48` endpoint (`28` JAX-RS + `20` Servlet).*
+![Hình 3.1: So sánh đối đầu Wave F trên 17/17 microSecEnD (TOPOLOGY_FAST & FULL), Online Boutique (16/16 recall), Zero-Touch Blind Holdout (sock-shop/robot-shop), TeaStore và Shopizer.](assets/evo-report/fig3_head_to_head_accuracy_runtime.png)
 
-**Bảng 3.2b.** So sánh đối đầu trực tiếp trên 17/17 microSecEnD (Wilcoxon–Holm & tách 10/7), Online Boutique và TeaStore (chữ đậm = dẫn đầu nhóm)
+*Hình 3.1. So sánh đối đầu Wave F trên `17/17 microSecEnD` (`TOPOLOGY_FAST` & `FULL`), *Online Boutique* (`16/16` recall), Zero-Touch Blind Holdout (`sock-shop`/`robot-shop`), *TeaStore* và *Shopizer*.*
 
-| Corpus / Repository | Hệ thống | Comp. uF1 (↑) | Comp. mF1 (↑) | Conn. uF1 (↑) | Conn. mF1 (↑) | Endp. uF1 (↑) | Runtime (↓) |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| EMSE '25 (17/17)<sup>a</sup> | **Evo** (`dfd-export`, Linux)<sup>b</sup> | 0.9632 | 0.9617 | **0.9266** | **0.9343** | — | 47.8 s |
-| EMSE '25 (17/17)<sup>a</sup> | **Evo** (`strict`, Linux) | 0.9204 | 0.9123 | 0.4733 | 0.4998 | — | 48.8 s |
-| EMSE '25 (17/17)<sup>a</sup> | code2DFD (17/17) [13, 14] | **0.9753** | **0.9762** | 0.8852 | 0.8930 | 0.6641 | 7.3 s |
-| EMSE '25 (17/17)<sup>a</sup> | MicroDepGraph (10/17) [11, 14] | 0.8660 | 0.8641 | 0.6685 | 0.6512 | — | 1.5 s |
-| EMSE '25 (17/17)<sup>a</sup> | attack-graph-gen (12/17) [14] | 0.8013 | 0.8165 | 0.5455 | 0.5526 | — | — |
-| EMSE '25 (17/17)<sup>a</sup> | RAD (13/17) [14] | — | — | — | — | **0.7895** | **<1.0 s** |
-| EMSE '25 (17/17)<sup>a</sup> | RAD-source (17/17) [14] | — | — | 0.0357 | 0.0551 | 0.6693 | **<1.0 s** |
-| EMSE '25 (17/17)<sup>a</sup> | Prophet (17/17) [12, 14] | 0.2348 | 0.2182 | 0.0205 | 0.0418 | 0.0000 | **<1.0 s** |
-| Online Boutique (5 langs)<sup>c</sup> | **Evo** (`strict`, Static) | 0.7200 | — | 0.9091 | — | — | 1.58 s (`FAST`) |
-| Online Boutique (5 langs)<sup>c</sup> | **Evo** (`dfd-export`, Static) | 0.7200 | — | 0.8108 | — | — | 1.30 s (`FAST`) |
-| Online Boutique (5 langs)<sup>c</sup> | Ripple eBPF (Runtime) [15] | **1.0000** | — | **1.0000** | — | — | Live K8s |
-| Online Boutique (5 langs)<sup>c</sup> | Java-Only Static [9, 13, 14] | — | — | 0.0000 | — | — | — |
-| TeaStore (JAX-RS)<sup>d</sup> | **Evo** (`strict`, Live) | — | — | — | — | 48 EP | **19.86 s** |
-| TeaStore (JAX-RS)<sup>d</sup> | **Evo** (`dfd-export`, Live) | — | — | — | — | 48 EP | 21.52 s |
+### 3.3. Spring Conditional DI (`Projected #SAT`), Phân tích Tĩnh Java, Debt và Tiến hóa
 
-*<sup>a</sup> `uF1` = `Micro-Average F1`, `mF1` = `Macro-Average F1`. `Evo[dfd-export]` thắng cặp `strict` trên `17/17` ứng dụng (`conn_f1` trung vị `+0.4375`, Wilcoxon–Holm `p = 6.104e-5`, Cliff `delta = +0.9516`, `RDP = 0.9263`; `comp_f1` `p = 0.004969`, `delta = +0.4533`).*  
-*<sup>b</sup> Lưu ý phương pháp: CSV dùng mẫu số chuẩn hóa `179/383` (ground truth gốc `182/385`), `17/17` đều `PARTIAL` (`387–1,947` gap), và chia `10/7` (`holdout` `conn_f1 = 0.9236`, chênh `+0.0047`) chỉ là kiểm độ nhạy hồi cứu dù `0/803` tệp rò rỉ. Bài *Micans* [9] (`94.9% R / 99.8% P` RPC) và *RPCShield* [43] (`3,842` ca ở Uber) chạy trên tập riêng nên chưa ghép cùng hàng.*  
-*<sup>c</sup> *Online Boutique* (`12` dịch vụ, `16` cạnh [15]): `Ripple eBPF` thắng (`1.0000`) nhờ runtime; `Evo[strict]` (`0.9091`) thắng `dfd-export` (`0.8108`) và công cụ Java-only (`0.0000`).*  
-*<sup>d</sup> *TeaStore* (`7` dịch vụ [16]): `Evo` trích xuất `48` endpoint (`28` JAX-RS + `20` Servlet) và khử trùng lặp thành phần về `7` dịch vụ.*
+Chiến dịch Wave F (`T4`) chạy lại đầy đủ `29` bộ test oracle (`analyzer 21/21`, `backend 8/8`, `-Xmx2048m`) trên **`spring-boot-autoconfigure-3.4.0.jar`** thật, đối chứng song song `JavaParser 3.28.2` với `OpenRewrite 8.87.7` trên `JDK 21.0.12.1`, và đo lại tốc độ `COI slicing` trên Boot `3.5` (**Bảng 3.3a**, **Bảng 3.3b**).
 
-- **Ý nghĩa thống kê & sạch mã nguồn:** Kiểm định cặp `17/17` xác nhận lợi thế thực của tầng `dfd-export` (`p_adj = 6.104e-5`, Cliff `delta = +0.9516`) và loại bỏ chuỗi `redis-cart` (`0/803` tệp vi phạm).
-- **Giới hạn đối chiếu công bằng:** `code2DFD` [13] vẫn thắng tốc độ (`7.3 s` vs `47.8 s`) và **COMP (`0.9753`/`0.9762`)**; *RAD* thắng **ENDP (`0.7895`, `<1 s`)**; còn tập holdout mới hoàn toàn và `Micans` [9] chưa chạy ngoài.
+**Bảng 3.3a.** So sánh Phân tích Tĩnh Java 21, Spring Conditional DI (`Projected #SAT`), Metadata và Bytecode (chữ đậm = dẫn đầu nhóm)
 
-![Hình 3.1: So sánh đối đầu trực tiếp trên 17/17 microSecEnD (đã hiệu đính FP), 5-repo Windows, Online Boutique, TeaStore và Shopizer SYNTAX_FAST.](assets/evo-report/fig3_head_to_head_accuracy_runtime.png)
-
-*Hình 3.1. So sánh đối đầu trực tiếp trên 17/17 microSecEnD (đã hiệu đính FP), 5-repo Windows, Online Boutique, TeaStore và Shopizer SYNTAX_FAST.*
-
-### 3.3. Spring Conditional DI (Projected #SAT), Metadata, Architectural Debt và Tiến hóa
-
-Đợt nâng cấp mới đóng trọn phần thiếu oracle giả lập bằng kiểm chứng trực tiếp trên **`spring-boot-autoconfigure-3.4.0.jar`** (`ApplicationContextRunner`), `5,000` mô hình **Theorem 1 `#SAT`** và hỗ trợ `Spring 7`/`JSpecify` (Bảng 3.3a, 3.3b).
-
-**Bảng 3.3a.** So sánh Phân tích Tĩnh Java, Spring Conditional DI (Projected #SAT), Metadata và Bytecode (chữ đậm = dẫn đầu nhóm)
-
-| Benchmark / Miền phân tích | Hệ thống | Đầu vào | Độ chính xác / Độ phủ (↑) | Lỗi / Sai lệch (↓) | Ghi chú định lượng & Giới hạn |
-| :--- | :--- | :--- | ---: | ---: | :--- |
-| PetClinic Config B (220 calls) | **Evo** | Source + 89 JARs | **100.0%** | **0** | 220/220 calls; 0 lỗi span |
-| PetClinic Config B (220 calls) | OpenRewrite v8.87.7 [26] | LST + 89 JARs | **100.0%** | 89 | 220/220 calls; 89 lỗi span |
-| PetClinic Config A (JDK-only) | **Evo** | Source + JDK | 52.73% | **0** | 116/220 calls; giữ 0 lỗi span |
-| PetClinic Config A (JDK-only) | OpenRewrite v8.87.7 [26] | LST + JDK | **56.36%** | 57 | 124/220 calls; thắng Config A |
-| Java 21 Generic Microfixture | **Evo** | Source + JDK | 85.71% | — | 6/7 calls (chained generic) |
-| Java 21 Generic Microfixture | OpenRewrite v8.87.7 [26] | LST + JDK | **100.0%** | — | 7/7 calls; thắng chained generic |
-| Spring Boot 3.4 JAR Oracle<sup>a</sup> | **Evo** (`COI + PB-CDCL + #SAT`) | Real Boot 3.4 JAR | **100.0%** (`50/50`) | **0 / 0** | 16/415 configs, 59 worlds, 57 beans (`7` opaque); +309 synth |
-| Projected `#SAT` Equivalence<sup>a</sup> | **Evo** (`SlicedDdnnfCompiler`) | 5,000 seeded graphs | **100.0%** (`5,000/5,000`) | **0** | 1,955 ms; 542/542 Boot 3.5 slices (`469.7 ms`); Spring 7 & JSpecify |
-| Expressive Feature Models | Sundermann PB d-DNNF (TSE '26) [44] | 18,942 + 2,700 FM | **98.4%** (`vs 42.6% d4`) | — | Mở rộng nhóm 5,000 biến vs CNF 13; 0/2 monolithic >10m |
-| Spring/JUnit Metadata Rules | MeCheck RSL (FSE '25) [42] | XML + Anno + Java | **77.0%** (`117/152`) | 35 FP / 2 FN | 98% F1 lỗi cấy; RegEx `isLibraryClass` gây 100% FP/FN |
-| Bytecode Points-to & AOP | Jasmine (ASE '22) / JackEE (PLDI '20) [2, 3] | Compiled Spring WAR | **96.95%** (`Jas` F1) | 12 leaks | Thắng JackEE `78.91%`; sập row Shopizer 55k class; 1 cấu hình |
-| Cross-Service Points-to & RPC | Micans (ISSTA '25) / RPCShield [9, 43] | Tai-e / Go+Java | **94.9% R / 99.8% P** | <5% FPR | Micans 70.8% MBC; RPCShield `3,842` ca ở Uber (6,000+ svc) |
-
-*<sup>a</sup> `T4` Oracles `54/54` PASS (`-Xmx2048m`): kiểm định trên `16/415` cấu hình chọn lọc của `Boot 3.4.0` (`50/50` non-opaque khớp `ApplicationContextRunner`, `0` False-MUST/False-NEVER); cần mở rộng mẫu số sang trọn bộ `415` cấu hình và `70` repo `MeCheck` [42].*
+| Benchmark / Miền phân tích | Hệ thống | Đầu vào | Độ chính xác / Độ phủ (↑) | Sai lệch / Lỗi (↓) | Định lượng & Giới hạn thực đo |
+|---|---|---|---|---|---|
+| `PetClinic` Config B (`220` calls) | **Evo (`JavaParser 3.28.2`)** | Source + 89 JARs | **100.0%** (`220/220`) | **0** lỗi span | `6,628 ms`; chính xác ngang `OpenRewrite` |
+| `PetClinic` Config B (`220` calls) | OpenRewrite v8.87.7 [26] | LST + 89 JARs | **100.0%** (`220/220`) | — (`2,715 ms`) | Nhanh hơn `2.44×` khi đủ classpath |
+| `PetClinic` Config C (`220` calls) | **Evo** · OpenRewrite [26] | Partial Classpath | **97.73%** (`215/220`) | **0** lỗi span | Evo nhanh hơn (`1,092 ms` vs `1,769 ms`) |
+| `PetClinic` Config A (`JDK-only`) | **Evo** · OpenRewrite [26] | Source + JDK | 50.91% · **56.36%** | **0** lỗi span | `112/220` (`2.20 s`) vs **`124/220`** (`5.56 s`, OpenRewrite thắng) |
+| Java 21 Generic Microfixture (`7` calls) | **Evo** · OpenRewrite [26] | Config B / Config C | **100.0%** (`7/7`) · 85.71% | **0** | Giải quyết triệt để chained generic ở Wave C (`94 ms` vs `676 ms`) |
+| Boot `3.4` Broad Oracle (`415` cfgs) | **Evo (`COI + PB-CDCL + #SAT`)** | Real Boot 3.4 JAR | **100.0%** (`494/494`) | **0** F-MUST / **0** F-NEVER | **`152/415` cfgs** (`0` startupFailed, `509` beans, `15` safeUnknown) |
+| Boot `3.4` Deep Worlds (`16` cfgs) | **Evo** + `ApplicationContextRunner` | 59 concrete worlds | **100.0%** (`50/50`) | **0 / 0** | `57` beans (`6` safeUnknown) + `309` synth worlds (`50/50` exact) |
+| `Projected #SAT` & Boot `3.5` COI | **Evo (`SlicedDdnnfCompiler`)** | 5,000 graphs + Boot 3.5 | **100.0%** (`5,000/5,000`) | **0** sai lệch | `2,622 ms`; **COI warm `27.91 ms`** (`p95 38.71 ms`, `530` mục; cold `32.34 ms`) |
+| Expressive Feature Models | Sundermann PB d-DNNF (TSE '26) [44] | 18,942 + 2,700 FM | **98.4%** (`vs 42.6% d4`) | — | Nền tảng lý thuyết cho binary PB encoding của Evo |
+| Spring/JUnit Metadata Rules | MeCheck RSL (FSE '25) [42] | 70 OSS Java repos | **77.0%** (`117/152`) | 35 FP / 2 FN | Đã đo trên corpus `70` repo (Evo chưa chạy corpus ngoài này) |
+| Bytecode Points-to & AOP | Jasmine (ASE '22) / JackEE (PLDI '20) [2, 3] | Compiled Spring WAR | **96.95%** (`Jas` F1) | 12 leaks | Yêu cầu `.war` biên dịch, chỉ xét 1 cấu hình đơn |
+| Cross-Service Points-to & RPC | Micans (ISSTA '25) / RPCShield [9, 43] | Tai-e / Go+Java | **94.9% R / 99.8% P** | < 5% FPR | `RPCShield` đã kiểm chứng `3,842` ca tại Uber |
 
 **Bảng 3.3b.** So sánh Architectural Debt, Phân cụm, Kiểm tra Kiểu tĩnh và Tiến hóa Kiến trúc
 
-| Hệ thống / Công trình | Đầu vào | Chỉ số Architectural Debt & Policy | Tiến hóa / Khôi phục | Định lượng công bố / Phạm vi nổi bật |
-| :--- | :--- | :--- | :--- | :--- |
-| **Evo** (SKG + DSM + SCIP + JSpecify) | Source + JAR + SCIP | Tarjan SCC, DSM, DRH, Projected #SAT, JSpecify | Fail-Close RPC cascade, Leiden, Vertical Trace | SCIP 81,011 occ/s; 4-svc cascade depth=3 (unit); 10k nodes 79.1 ms |
-| DV8 (ICSE '16) / DesigniteJava [6, 7] | DSM + Git / Java | Decoupling Level (DL), DRH, smell đa tầng | Modularity Violations, khai phá đa commit | 129 dự án; giảm 46% thời gian đa commit; 1 cấu hình |
-| ArchUnit / Modulith / Sonargraph [4, 5, 33, 34] | JVM .class + Source | FreezingArchRule, DDD, Architecture DSL, NCCD | Đóng băng vi phạm CI, virtual refactor | Kiểm thử CI rất nhanh; gắn một cấu hình biên dịch |
-| RefactoringMiner 2.0/3.0 [17, 18] | Git AST Diff | Không chấm điểm Architectural Debt | Khai phá >100 loại tái cấu trúc & AST diff | 98.9%–99.6% P; 97.9%–98.6% R; 87.9% AST diff |
-| SemRef / SSAR (ICSE '26) [36, 37] | Source + LLM | Phân cụm mô-đun kiến trúc (vs [8, 38]) | Tinh chỉnh phân cụm ngữ nghĩa LLM + Leiden | SemRef nâng MoJoFM 0.3935 → 0.6684 (+118.57%); 77.6 vs SSAR 63 |
-| SALT (ICSE '27) [47] / iSMELL [35] | Source + Static + LLM | Lọc chữ ký `(F, B_s, B_w)` & code smell | Gán kiểu Python / tái cấu trúc smell | SALT đạt **93.09%** (`GPT-5.5`), cắt 72.8%–78.5% chi phí; iSMELL `75.17%` F1 |
+| Hệ thống / Công trình | Đầu vào | Chỉ số Debt & Policy | Khôi phục / Tiến hóa | Định lượng công bố & Giới hạn |
+|---|---|---|---|---|
+| **Evo** (`SKG + DSM + SCIP + JSpecify`) | Source + JAR + SCIP | Tarjan SCC, DSM, DRH, `#SAT`, JSpecify | Fail-Close RPC cascade, Leiden | `SCIP 81,011 occ/s`; `10k nodes 79.1 ms` |
+| DV8 (ICSE '16) / DesigniteJava [6, 7] | DSM + Git / Java | Decoupling Level (DL), DRH, smell | Modularity Violations đa commit | `129` dự án; `46%` nhanh hơn đa commit; 1 cấu hình |
+| ArchUnit / Modulith / Sonargraph [4, 5, 33, 34] | JVM `.class` + Source | `FreezingArchRule`, Architecture DSL | Kiểm thử CI / virtual refactor | Rất nhanh trên CI; gắn 1 cấu hình biên dịch |
+| RefactoringMiner 3.0 [17, 18] | Git AST Diff | Không chấm điểm Architectural Debt | `>100` loại tái cấu trúc & AST diff | `98.9%–99.6% P`; `97.9%–98.6% R`; `87.9%` AST diff |
+| SemRef / SSAR (ICSE '26) [36, 37] | Source + LLM | Phân cụm kiến trúc (vs [8, 38]) | Leiden + tinh chỉnh LLM | `SemRef` MoJoFM `0.3935 -> 0.6684`; chưa chạy `ArchStudio`/`Hadoop` cho Evo |
+| SALT (ICSE '27) [47] / iSMELL [35] | Source + Static + LLM | Lọc chữ ký `(F, B_s, B_w)` & smell | Suy diễn kiểu / refactor smell | `SALT` đạt **`93.09%`** (`GPT-5.5`), cắt `72.8%–78.5%` token |
 
-*Ghi chú: Evo mở rộng thêm kiểm tra null `JSpecify`, `Spring 7 BeanRegistrar`, luật đồng nhất metadata [42] và lan truyền lỗi `Fail-Close RPC` [43], nhưng các bộ mới chưa đo trên `ArchStudio`/`Hadoop`/`MeCheck 70` ngoài.*
+- **Bước tiến oracle thực tế & khoảng trống còn lại:** Evo nâng độ phủ kiểm chứng `Boot 3.4` từ `16/415` lên **`152/415`** cấu hình thực (`494/494` bean không-opaque khớp chính xác tuyệt đối, `0` False-MUST / `0` False-NEVER) và giữ độ trễ `Cone-of-Influence (COI) slicing` ở mức **`27.91 ms`**, tuy vẫn cần mở rộng sang trọn `415` cấu hình cùng hai tập ngoài `MeCheck 70` [42] và `RPCShield` [43].
 
-- **Vượt qua hạn chế oracle giả lập ở bản trước:** Động cơ `Spring SAT` đã chạy đối chứng với `ApplicationContextRunner` thật trên `spring-boot-autoconfigure-3.4.0.jar` (**`50/50`** non-opaque khớp) và chứng minh tương đương **`5,000/5,000`** biến chiếu `#SAT` (`0` sai lệch).
-- **Giới hạn còn mở:** Mẫu số `Boot 3.4` mới kiểm tra `16/415` cấu hình (`7` ca opaque), còn `Fail-Close RPC` [43] và luật đồng nhất metadata [42] mới có kiểm thử đơn vị — chưa đối chuẩn trên `70` repo của `MeCheck` hay chuỗi thực nghiệm của `RPCShield`.
+### 3.4. Graph-RAG (`Shopizer`), `MCP`, Sửa lỗi Tự động (`30 Recipes`) và Cô lập Máy chủ
 
-### 3.4. Graph-RAG trên Shopizer, Giao thức AI4SE/MCP, Sửa lỗi và Cô lập Máy chủ
+Bảng 3.4 và Bảng 3.5 đối chiếu lập chỉ mục *Shopizer*, giao thức `MCP`, sửa lỗi khép kín và cách ly thực thi. Cần nhấn mạnh sự khác biệt giao thức giữa kiểm chứng sandbox nội bộ của Evo và các benchmark sửa lỗi chạy LLM ngoài như `SWE-Refactor`, `RefAgent` hay `CausalRepair` [29, 31, 46].
 
-Bảng 3.4 đối chiếu lập chỉ mục `Shopizer` (`1,210` `.java`, `115,149` LOC) [25] với dữ liệu `SYNTAX_FAST` mới (`8.46 s`), đồng thời tách giao thức sửa lỗi ngoài (`SWE-bench`/`Defects4J`/`SWE-Refactor`) [29, 31, 46]. Bảng 3.5 đối chiếu cô lập máy chủ, `MCP` [41] và tính tất định `SHA-256`.
+**Bảng 3.4.** So sánh Graph-RAG Indexing (*Shopizer*) và Sửa lỗi Tự động tách biệt giao thức (chữ đậm = dẫn đầu nhóm)
 
-**Bảng 3.4.** So sánh Graph-RAG Indexing (Shopizer) và Sửa lỗi Tự động tách biệt giao thức (chữ đậm = dẫn đầu nhóm)
+| Benchmark / Giao thức | Hệ thống | Cơ chế Ngữ cảnh & Sửa lỗi | Kết quả Chính (↑) | Thời gian / Chi phí (↓) | Phạm vi & Ghi chú trung thực |
+|---|---|---|---|---|---|
+| Graph-RAG Index (*Shopizer*) | Chinthareddy DKB (2026) [25] | Tree-sitter shallow AST | **15/15** (`Q&A` LLM thật) | **2.81 s** (`10.51 s/query`) | `1,158` nút, `0` file bị bỏ sót (dẫn đầu tốc độ & Q&A) |
+| Graph-RAG Index (*Shopizer*) | **Evo** (`SYNTAX_FAST` in-place, `n=5`) | Tree-sitter + CAS + `SQLite FTS5` | **`5/5` parity (`0` drop)** | `13.79 s` (`4.84 s` W) | `20.96 s` ở 3-Way copy `%TEMP%`; chưa chạy `15-Q` LLM |
+| Graph-RAG Index (*Shopizer*) | **Evo** (`FULL`, Win `-Xmx5g`) | SKG + JavaParser + ASM SAT | `PARTIAL` (`gap=592`) | `360.75 s` (`73.24 s` W) | Phân tích ngữ nghĩa sâu; hết lỗi row `64 MB` |
+| Graph-RAG Index (*Shopizer*) | LLM-KB / No-Graph RAG [25] | LLM-KG / Vector chunk | `13/15` · `6/15` | `200.14 s` · — | `LLM-KB` bỏ sót `377` tệp (`68.8%`) |
+| Domain Coding & Open Q&A | PRAXIS [45] / RepoProbe [32] | Tacit graph / 10-pt Checklist | **42.75%** (`PRAXIS`) · **62.7%** | — | `Edit Bias` `15.8%`; bộ nội bộ Evo đã vá lỗ hổng fenced-code |
+| SWE-bench Lite (Python) | Agentless / RepoGraph / Aider [19, 22, 23] | Localize / k=1 ego-graph / Map | **32.00%** (`Agentless`) | **$0.34** | Benchmark Python LLM ngoài (`Evo N/A`) |
+| Verified Repair & Sandbox | **Evo** (`30 Recipes` + 4-Gate) | Dual-slice + OpenRewrite + 4-JDK | **`4/4` `JDK 8/11/17/21`<sup>†</sup>** | `38.2–49.0 s`/container | `baseFail=1->candFail=0`; Demo `6/6`; chờ `SWE-Refactor` |
+| Java APR & Refactoring | CausalRepair [31] · SWE-Refactor [46] · RefAgent [29] | Dual-slice / Purity / Designite | **50.75%** · **52.68%** · **90.0%** | `$0.029` · Max 12 vòng | Đã đo trên `313` D4J / `1,099` Java / `8` Apache |
 
-| Benchmark / Giao thức | Hệ thống | Cơ chế Ngữ cảnh & Sửa lỗi | Kết quả Chính (↑) | Chi phí / Thời gian (↓) | Giao thức Kiểm chứng & Ghi chú |
-| :--- | :--- | :--- | ---: | ---: | :--- |
-| Graph-RAG Index (Shopizer)<sup>a</sup> | **Evo** (`SYNTAX_FAST`, Win `n=5`) | Tree-sitter + SQLite chunked | `5/5` parity (0 drop) | 8.46 s (6.51 s W) | Nhanh **10.4×** (vs `88.14 s`); chưa chấm 15-Q LLM |
-| Graph-RAG Index (Shopizer)<sup>a</sup> | **Evo** (`FULL`, Linux Docker) | SKG + JavaParser + ASM SAT | PARTIAL (406k nút) | 257.46 s (51.16 s W) | 10,120 cond; CLI Win hết lỗi row 64 MB |
-| Graph-RAG Index (Shopizer)<sup>a</sup> | Chinthareddy DKB (2026) [25] | Tree-sitter shallow AST | **15/15** (`Q&A`) | **2.81 s** | 1,158 nút; 0 bỏ sót; 10.51 s/query |
-| Graph-RAG Index (Shopizer)<sup>a</sup> | LLM-KB / No-Graph RAG [25] | LLM-KG / Vector chunk | 13/15 · 6/15 | 200.14 s · — | LLM-KB rớt 377 tệp (68.8%) |
-| Domain Coding & Open Q&A<sup>b</sup> | PRAXIS (ICSE '27) [45] | 4-hop graph tacit memory | **32.06%** (`KoCo`) | **42.75%** (`GPT-5.5`) | 31.2% AInsteinBench; SWE-Exp tụt 7.83% |
-| Domain Coding & Open Q&A<sup>b</sup> | RepoProbe (ASE '26) [32] | 10-pt Checklist benchmark | **62.7%** (`GPT-5.2`) | StdDev 1.5–2.4% | 500 câu GitHub; Edit Bias 15.8% |
-| SWE-bench Lite (Python)<sup>b</sup> | Agentless / RepoGraph / Aider [19, 22, 23] | Localize / k=1 Ego / Map | **32.00%** (`Agentless`) | **$0.34** | RepoGraph 29.67%; Aider 26.33% |
-| SWE-bench Lite (Python)<sup>b</sup> | CodexGraph / AutoCodeRover / SWE-agent [20, 21, 24] | Cypher / SBFL / ACI | 22.96% · 19% · 18% | $0.43–$1.67 | Unit test Python (Evo `N/A`) |
-| Java Repair & Arch. Verify<sup>c</sup> | **Evo** (`22 Recipes` + Sandbox) | Dual-slice + OpenRewrite + 4-JDK | **4/4** `JDK 8-21`<sup>†</sup> | 21.4–25.6 s<sup>†</sup> | 9/9 QEMU Neg Control; chờ `SWE-Refactor` |
-| Java Repair & Arch. Verify<sup>c</sup> | CausalRepair (ISSTA '26) [31] | Dual-slicing + DeepSeek-V3 | **50.75%**<sup>‡</sup> | **$0.029**<sup>‡</sup> | 313 Defects4J; 101/199 GitBug-Java |
-| Java Repair & Arch. Verify<sup>c</sup> | SWE-Refactor (2026) [46] | 1,099 Java + AST Purity | **52.68%** (`MA-4o`) | 39.4% `compound` | GPT-5.1-Codex tụt từ 82.6% xuống 39.4% |
-| Java Repair & Arch. Verify<sup>c</sup> | RefAgent (ICSE '26) [29] | Multi-agent + DesigniteJava | **90.0%** (`pass`) | Max 12 vòng | Giảm 52.5% smell; tụt -14.34% Understandability |
-| Java Repair & Arch. Verify<sup>c</sup> | RepairAgent / MANTRA / EM-Assist [27, 28, 30] | FSM / RAG+RL / IntelliJ | 164 D4J · 82.8% · 53.4% | — | 582/703 Java refactor; 94.4% dev OK |
+*<sup>†</sup> Ghi chú: ma trận `Multi-JDK 8/11/17/21` sử dụng `--m2-readonly-mount`, `--behavioral-diff` và `JUnit Jupiter 5.11.0`; tùy chọn `--collect-jacoco` được bỏ qua trung thực vì `org.jacoco:jacoco-maven-plugin` không có sẵn trong `~/.m2` offline.*
 
-*<sup>a</sup> *Shopizer* (`1,210` `.java`): Evo `SYNTAX_FAST` rút xuống **`8.46 s`** (vẫn chậm hơn `DKB` `2.81 s`, ~`3.0×`), khắc phục lỗi CLI `64 MB`, nhưng chưa chạy 15-Q LLM trên tập thật.*  
-*<sup>b</sup> `PRAXIS` [45], `RepoProbe` [32] và `SWE-bench` [19–24] đo trực tiếp với LLM ngoài; bộ `RRF` và `RepoProbe` nội bộ của Evo mới chạy kiểm thử mô phỏng cục bộ.*  
-*<sup>c</sup> Tách giao thức: <sup>†</sup> `Evo` chứng minh ma trận `4/4` container `JDK 8/11/17/21` (`compileExit=0`, `testExit=0`, `baseFail=1->candFail=0`) + `9/9` `QEMU`, nhưng chưa chạy `1,099` ca `SWE-Refactor` [46] hay `8` repo Apache `RefAgent` [29]; <sup>‡</sup> sửa lỗi chức năng Java.*
+**Bảng 3.5.** So sánh cô lập máy chủ, giao thức `AI/MCP`, tính tất định `SHA-256` và kiểm chứng bản vá
 
-**Bảng 3.5.** So sánh cô lập máy chủ, giao thức AI/MCP, tính tất định SHA-256 và kiểm chứng bản vá
+| Hệ thống | Build trên Host | Cô lập thực thi (Sandbox) | Tất định `SHA-256` | Cổng kiểm chứng bản vá | Bảo vệ AI & Chống rò rỉ |
+|---|---|---|---|---|---|
+| **Evo** (`fff2cf8`) | **Không** (`--build=off`) | **4-JDK Docker** + **QEMU / Hyper-V** | **100%** (`5/5` parity `3-Way`) | `javac` + `AST Purity` + `QMOOD` + `Spring` | `MCP 2025-11-25` (`28/8/3`) [41]; RBAC; `TacitMem` cách ly |
+| JackEE / MeCheck [2, 42] | Có / Đọc nguồn | Không (JVM cục bộ) | Tất định Datalog / RSL | Chỉ phân tích (không sửa lỗi) | Cần bytecode WAR (JackEE) hoặc RegEx (MeCheck) |
+| OpenRewrite v8 [26] | Có (Maven/Gradle) | Không (Host / CI) | Tất định LST | Dry-run + test CI | Không có VM proof |
+| SWE-agent / AutoCodeRover [20, 21] | Trong container | Container (chung kernel) | Không (LLM sampling) | Unit test repo | Shell tương tác dễ gặp prompt injection |
+| Agentless / CausalRepair [22, 31] | Container post-hoc | Container không tương tác | Không (LLM sampling) | Lọc regression + dual-slicing | Chưa cô lập VM hypervisor |
+| RefAgent / SWE-Refactor [29, 46] | Host / Docker JVM | RefAgent chạy trên host | Không (LLM multi-agent) | EvoSuite + `AST Purity` | Chưa tách trí nhớ AI khỏi đồ thị chuẩn |
+| DKB / PRAXIS [25, 45] | **Không** (Tree-sitter) | Không / Sandbox cục bộ | Tất định cú pháp (DKB) | Differential test (PRAXIS) | DKB chưa phân giải kiểu Java hay Spring SAT |
 
-| Hệ thống | Build máy chủ | Cô lập thực thi (Sandbox) | Tất định SHA-256 | Kiểm chứng bản vá | Bảo vệ AI / Chống rò rỉ |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Evo** (`87c92a0`) | **Không** (`--build=off`) | **4-JDK Docker** + **QEMU / Hyper-V** | **100%** (`5/5` parity `3-Way`) | `javac` + AST Purity + QMOOD + **Neg Control** | `MCP 2025-11-25` (`28/8/3`) [41]; RBAC; `TacitMem` cách ly |
-| JackEE / MeCheck [2, 42] | Có / Đọc nguồn | Không (JVM cục bộ) | Tất định Datalog / RSL | Chỉ phân tích (không sửa lỗi) | Đòi hỏi bytecode đầy đủ (JackEE) hoặc RegEx (MeCheck) |
-| OpenRewrite v8 [26] | Có (Maven/Gradle) | Không (máy chủ / CI) | Tất định LST | Dry-run + build/test trên CI | Không có VM proof; 89 lỗi span PetClinic |
-| SWE-agent / AutoCodeRover [20, 21] | Trong container | Container (chung kernel) | Không (LLM Pass@1) | Unit test repository | Shell tương tác dễ gặp prompt injection |
-| Agentless / CausalRepair [22, 31] | Container post-hoc | Container không tương tác | Không (LLM sampling) | Lọc regression + dual-slicing | Giảm tấn công shell; chưa cô lập VM |
-| RefAgent / SWE-Refactor [29, 46] | Host / Docker JVM | Không cô lập VM (RefAgent host) | Không (LLM multi-agent) | EvoSuite + Purity + RefactoringMiner | Chưa có `Quarantine` hay kiểm soát QMOOD mặc định |
-| DKB / PRAXIS [25, 45] | **Không** (Tree-sitter) | Không / Test sandbox cục bộ | Tất định cú pháp (DKB) | Differential test (PRAXIS) | Không phân giải kiểu Java hay BOM; PRAXIS chứng minh cần lọc kinh nghiệm |
+- **Khả năng tối ưu GraphRAG & bảo mật sản phẩm (Wave E):** Ngoài `Shopizer SYNTAX_FAST` (`13.79 s` in-place), `ComposeGraphIndex` (LRU `8`, đa hướng `OUT|IN|BOTH`) trả truy vấn ego-graph `< 50 ms` trên đồ thị `>= 50,000` nút; `PreEditConfigGate` xóa giới hạn `400` tệp và chặn edit bias qua kiểm thử nội bộ; `CapturedSearchIndex` chuẩn hóa token camelCase/snake_case và `Workbench` nén HTTP còn `214.6 KB` gzip.
 
-*Ghi chú: Giao thức `Streamable HTTP MCP` (`2025-11-25`) [41] mở rộng lên `28` công cụ, `8` tài nguyên `evo://`, `3` prompt, `SSE`, `RBAC`/`OIDC` và giữ `0` rò rỉ vào đồ thị chuẩn (`TacitMemoryStore`).*
-
-- **Khoảng cách tốc độ Shopizer thu hẹp từ `91×` còn `3.0×`:** Nhờ `SYNTAX_FAST` và `SQLite` phân mảnh, *Shopizer* đạt **`8.46 s`** (`5/5` parity, hết lỗi I/O), dù `Chinthareddy DKB` (`2.81 s`, `15/15` Q&A) [25] vẫn nhanh nhất.
-- **Hạ tầng sửa lỗi hoàn chỉnh nhưng thiếu số liệu ngoài:** Evo đã có vòng lặp kiểu `RefAgent` [29], kiểm tra thuần túy AST kiểu `SWE-Refactor` [46], khuyến nghị tuân thủ kiến trúc kiểu `ArchFix` [39], chặn tụt `QMOOD` và ma trận `4-JDK`, song chưa chạy trên `1,099` ca thật hoặc LLM ngoài.
+---
 
 ## Chương 4. Giá trị Khác biệt, Hạn chế Hiện hữu và Kết luận
 
-### 4.1. Bước tiến thực đo sau 6 đợt nâng cấp (Phases 0–4 & Waves 1–6)
+### 4.1. Tổng kết thực đo sau chu kỳ nâng cấp Waves A–F (`fff2cf8`)
 
-- **Đóng dứt điểm các nút thắt nền & sạch mã nguồn:** Xóa `redis-cart` (`0` rò rỉ trên `803` tệp), sửa lỗi hàng `64 MB` *Shopizer*, sửa lệch `spring-context` *PetClinic* (`5/5` parity), khử trùng lặp *Online Boutique* (`cartservice`) & *TeaStore* (`7` dịch vụ).
-- **Xác thực thật động cơ Spring SAT & Projected `#SAT`:** Đối chứng `ApplicationContextRunner` trên `Boot 3.4.0` (`50/50` non-opaque khớp, `0` False-MUST/False-NEVER), tương đương **`5,000/5,000`** `#SAT` (`1,955 ms`) và mở rộng sang `Spring 7` / `JSpecify`.
-- **Tăng tốc `SYNTAX_FAST` & hoàn thiện bề mặt sản phẩm:** *Shopizer* rút xuống `8.46 s` (`-90.4%`), *PetClinic* `0.93 s`, `ewolff` Docker `n=5` (`2.12×` `1-File Edit`), cùng `MCP 2025-11-25` (`28/8/3`), `SARIF PR`, `RBAC`, `4/4` `JDK 8–21` và gói demo `FSE 2027` (`5/5` kiểm tra).
+- **Nâng chất lượng khôi phục đa dịch vụ mà vẫn sạch `I5`:** `17/17 microSecEnD` đạt `CONN uF1 = 0.9163` ở `TOPOLOGY_FAST` (`2.46 s`), **`ENDP uF1 = 0.8449`** ở `FULL` (vượt `RAD` & `code2DFD`), *Online Boutique* đạt **`0.9600` Comp / `0.9143` Conn (`16/16` recall)**, *TeaStore* thu đủ **`48` endpoint** (`28+20`), và `Zero-Touch Blind Holdout` chứng minh tổng quát hóa với `0` rò rỉ trên `819` tệp.
+- **Thu hẹp khoảng trống Spring SAT & Java 21:** `Boot 3.4` mở rộng từ `16/415` lên **`152/415`** cấu hình (`494/494` khớp chính xác, `0` False-MUST/NEVER), `Boot 3.5 COI` rút còn **`27.91 ms`**, `Projected #SAT` xác nhận `5,000/5,000` mô hình (`2,622 ms`), và Java 21 Microfixture đạt `7/7` (`100%`) ở `Config B`.
+- **Hoàn thiện vòng sửa lỗi cô lập & nền tảng sản phẩm:** `30` active recipes, cổng `Fail-CLOSED 4-Gate`, sandbox **`Multi-JDK 8/11/17/21` (`4/4` PASS)**, `verify-demo.py` (`jar` & `jar-online` **`6/6` PASS**), và Web Workbench (`MCP 28/8/3`, auth đa user bền vững SQLite WAL).
 
-### 4.2. Bốn khiếm khuyết hợp đồng + lỗi `Run analysis` (30/11/2026 — ĐÃ VÁ) và phần thiếu kiểm chứng ngoài
+### 4.2. Các giới hạn kỹ thuật phát hiện tại Wave F và 4 cổng kiểm chứng ngoài còn mở
 
-Kiểm toán mã nguồn sống tại mốc `87c92a0` và chạy thử `verify-demo.py` từng phát hiện **`4` lỗi hợp đồng nội bộ** cùng lỗi `Run analysis` / kết nối trên Web Workbench; toàn bộ đã được **sửa triệt để và kiểm chứng lại trên JAR mới (`SHA-256: 6e7b942a85b4f60bceb4119841ddacb44d0291024b09b6c9b32517c2421ad0b7`, 30/11/2026)**:
+Tuân thủ nguyên tắc mẫu số đóng (`I3`) và minh bạch học thuật, chiến dịch Wave F ghi nhận rõ `2` hạn chế kỹ thuật còn tồn đọng trong binary `fff2cf8` và `4` hạng mục cần hạ tầng ngoài:
 
-- **Đã vá — Lỗi `Run analysis` & chuẩn hóa URL GitHub (`INVALID_REQUEST`):** Cho phép tham số `analysisProfile` đồng bộ với `AnalysisJobApi` trong `ArchitectureQueryApi.submitAnalysisJobWithRef`, vá lỗi ghi đè `state.retry` và chuẩn hóa thông báo lỗi theo ngữ cảnh trong `app.js`/`model.js`, đồng thời hỗ trợ `github.com/owner/repo`, dấu `/` cuối và URL `/blob/<ref>/...` trong `GitHubCoordinates` & `RepositoryConnections` (`54/54` JS tests pass, `ArchitectureHttpServerTest` & `GitHubRestClientTest` pass).
-- **Đã vá — Đồng bộ phân loại `Spring` & truy vết giữa lõi và Web/MCP API:** `Wave3QueryHelpers` bảo toàn `UNKNOWN` khi `enumerationComplete == false` hoặc còn thế giới bất khả thi, giữ nguyên `BigInteger` (`validWorldCountExact`), tách `spelExpression` khỏi `spelPbLowered` (`ConditionEvidenceLowering.parseSpelNumericThreshold`), giải mã đúng cặp `[[key, value], ...]` của `Trace.facts()`/`ConfigurationAssignment` (`GraphEvidence`) và mở rộng whitelist compat cho annotation DI/Web MVC/JSpecify (`SpringSourceEvidence`, `ConditionEvidenceLowering`, `SourceToSpringPlan`, `BeanMethodIngestion`, `RegistrationPlan`).
-- **Đã vá — Cổng GitHub Action `SARIF` đa báo cáo & `JSpecify` Rule 7 thụ động:** `.github/actions/evo-architecture-gate/action.yml` và `docs/ci-integration.md` duyệt toàn bộ `.data.result.reports[]`, phân trang `.data.continuation`, lọc `.result.rule.severity`, thêm `fail-on-partial` và fail-closed khi score bị giữ; `SarifExporter` tổng hợp tất cả report + kích hoạt thụ động `MetadataConsistencyRulePack` (`source.content` + lookbehind `JSpecifyNullSafetyAnalyzer`) để xuất `evo.spring.jspecify-null-safety` (`Wave4EnterpriseMcpAndCiTest` `5/5`).
-- **Đã vá — Mẫu số đóng hỏi đáp & điều kiện biên `RTS`:** `run_comprehension_checklist_benchmark.py` giữ đủ toàn bộ tập câu được giao làm mẫu số chính kèm `unanswered_count`/`timeout_count`/`dispositions` (`48/48` `e0-publication-suite` tests); `AffectedTestSelector.calibrateAgainstRealTrace` trả `MISSING_TRACE` / `NO_AFFECTED_TESTS_IN_TRACE` fail-closed (`recallPercent=0.0`, `safe=false`, trừ `FULL_SUITE`) (`AffectedTestSelectorTest` `3/3`).
-- **Đã khép kín demo `FSE 2027` (`verify-demo.py` `--mode jar` & `--mode jar-online` `PASS`):** `fixture-spring-demo` + JAR mới đạt `totalRegions=21` (`mayCount=2`, `mustCount=7`, `neverCount=12`, **`unknownCount=0`**), `hasMinimalWitness=true`, `sarifResultCount=1` và `preEditConfigGateDecision="CONFIG_ONLY_RESOLUTION"`, đồng thời `--mode jar-online` chặn HTTP `403` cho local checkout và origin lạ. Phần còn thiếu chỉ là **5 kiểm chứng ngoài**: chạy vật lý trên **Ubuntu 24.04 LTS**, tập mù hoàn toàn mới ngoài phân phối, `SWE-Refactor`/`RepoProbe` LLM thật, nghiên cứu người dùng (`n=12–20`) và mở rộng smoke test để đính kèm biên nhận patch biến mất finding qua sandbox.
+- **Giới hạn `queries/evidence` trên `jaxrs`/`servlet.endpoint-declaration`:** Dù `CanonicalGraphBuilder` phát hành đủ `48` nút `ENDPOINT` trên *TeaStore*, hàm `ArchitectureQueryService.describeEvidence` (dòng `3932`) mới mở trường metadata cho `spring.endpoint-declaration` khiến truy vấn `queries/evidence` trả `"metadata": {}` với `jaxrs`/`servlet`. Khắc phục yêu cầu mở whitelist tương ứng trong chu kỳ sửa Java tiếp theo.
+- **Mức Recall cao nhưng Precision chưa cao trên `Blind Holdout` & lỗi `ThingsBoard TOPOLOGY_FAST Warm`:** `sock-shop` (`0.6522`) và `robot-shop` (`0.7586`) cho thấy bộ trích xuất K8s mặc định lấy cả các dịch vụ giám sát/logging (`16 FP` và `6 FP`), còn *ThingsBoard* (`1.95M` LOC, `-Xmx6g`) mới ổn định ở `SYNTAX_FAST` (`194.51 s` / `24.23 s`), trong khi `TOPOLOGY_FAST Warm` gặp `ANALYSIS_FAILED`.
+- **Bốn cổng kiểm chứng ngoài chưa thực hiện:** (1) Thực đo lặp `n >= 5` trên **Ubuntu 24.04 LTS** bare-metal (`cpupower`, không ảo hóa WSL2/NTFS); (2) Đánh giá `45-Q` *Shopizer* [25], `RepoProbe 500-Q` [32] và `SWE-Refactor 1,099` / `GitBug-Java` [31, 46] với LLM API trả phí; (3) Mở rộng đối chuẩn sang trọn `415` cấu hình `Boot 3.4`, `Micans` [9], `DeathStarBench`, `MeCheck 70` [42] và `ArchStudio`/`Hadoop` [36, 37]; và (4) Thí điểm người dùng `U5.3` (`n = 12–20`).
 
-### 4.3. Kết luận khách quan và thứ tự hoàn thiện tiếp theo
+### 4.3. Kết luận khách quan
 
-Sau đợt khắc phục toàn diện ngày `30/11/2026` trên nền `87c92a0`, toàn bộ **`4` khiếm khuyết hợp đồng nội bộ**, lỗi **`Run analysis`** trên Web Workbench và vòng khép kín **`FSE 2027` demo (`MAY` + `minimalWitness` + `SARIF` + `CONFIG_ONLY_RESOLUTION`)** đều đã **đạt trạng thái xanh trong kiểm chứng nội bộ/local**, giúp Evo sẵn sàng hoàn chỉnh để **trình diễn trực tiếp cho giảng viên hướng dẫn và thí điểm có người giám sát**. Để hoàn tất nốt phần công bố học thuật CORE A*/Q1, hệ thống chỉ còn `2` nhóm việc thực nghiệm bên ngoài:
+Tại mốc `fff2cf8` + Wave F, **Evo** đạt trạng thái kiểm chứng nội bộ toàn diện trên đồng thời các trục phân tích tĩnh, Spring `Projected #SAT`, khôi phục microservice đa ngôn ngữ, `GraphRAG` quy mô lớn, giao thức `MCP 2025-11-25` và sửa lỗi cô lập `4-JDK` — đáp ứng vững chắc cho trình diễn trực tiếp (`FSE 2027` Demo `6/6 PASS`) và thí điểm kỹ thuật. Việc chốt công bố CORE A*/Q1 tiếp theo tập trung vào: (a) mở whitelist `jaxrs`/`servlet` trong `describeEvidence` và xử lý ổn định `ThingsBoard TOPOLOGY_FAST`; và (b) chạy trọn `4` cổng thực nghiệm độc lập trên hạ tầng `Ubuntu 24.04 LTS` và bộ dữ liệu ngoài.
 
-- **Bước 1 — Hoàn thiện biên nhận sửa lỗi qua sandbox trong smoke demo (tùy chọn nâng cao):** Mở rộng `verify-demo.py` gọi trực tiếp bước patch -> worker sandbox -> tái phân tích để tự động kiểm chứng `finding` `JSpecify` biến mất trên JAR.
-- **Bước 2 — Chốt thực nghiệm ngoài không thiên vị (Track B):** Chạy trên **Ubuntu 24.04 LTS** vật lý (`cpupower`, `n ≥ 5`), đo ít nhất `1` tập mù hoàn toàn mới (`Micans` [9] hoặc Spring Boot OSS với trọn `415` cấu hình `Boot`), `1` bộ tái cấu trúc thật (`SWE-Refactor` [46]) và chạy pilot người dùng (`n=12–20`) với `Actuator` làm đối chứng.
+---
 
 ### Tài liệu tham khảo (IEEE Format)
 

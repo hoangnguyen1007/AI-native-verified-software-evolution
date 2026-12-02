@@ -78,6 +78,30 @@ class AntiOverfittingAuditTest(unittest.TestCase):
             self.assertEqual(0, report["files_scanned"])
             self.assertEqual(0, report["leaks_count"])
 
+    def test_audit_scans_sh_and_resource_configs_and_blind_holdout_candidates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            res = root / "backend" / "src" / "main" / "resources" / "scripts"
+            res.mkdir(parents=True)
+            (res / "run.sh").write_text("#!/bin/sh\necho train-ticket\n", encoding="utf-8")
+            (res / "rules.yml").write_text("target: robot-shop\n", encoding="utf-8")
+            (res / "cfg.json").write_text('{"repo": "fudanselab"}\n', encoding="utf-8")
+            (res / "beans.xml").write_text("<bean id='sock-shop'/>\n", encoding="utf-8")
+            # Non-resource YAML outside src/main/resources should not be scanned as resource config
+            other = root / "docs" / "fse-2027-tool-demo" / "src" / "main" / "resources"
+            other.mkdir(parents=True)
+            (other / "application.yml").write_text("demo: petclinic\n", encoding="utf-8")
+
+            report = anti_overfitting_audit.scan_repository(
+                root,
+                manifest_path=SUITE_DIR / "corpus_manifest.json",
+                split_path=SUITE_DIR / "blind_holdout_split.json",
+            )
+            self.assertEqual(4, report["files_scanned"])
+            rules = {f["rule"] for f in report["findings"]}
+            for tok in ("train-ticket", "robot-shop", "FudanSELab", "sock-shop"):
+                self.assertIn(tok, rules, f"Missing expected blind leak rule {tok}, got {rules}")
+
 
 class BlindHoldoutProtocolTest(unittest.TestCase):
     def test_split_definition_is_disjoint_complete_and_stratified(self) -> None:

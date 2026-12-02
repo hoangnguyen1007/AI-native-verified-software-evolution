@@ -23,7 +23,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-PROD_EXTENSIONS = {".java", ".py", ".kt", ".ts", ".tsx", ".js", ".jsx"}
+PROD_EXTENSIONS = {".java", ".py", ".kt", ".ts", ".tsx", ".js", ".jsx", ".sh"}
+RESOURCE_CONFIG_EXTENSIONS = {".yml", ".yaml", ".json", ".xml"}
 PRUNE_DIRS = {".git", "node_modules", "target", "build", "dist", ".idea", ".gradle", "__pycache__", "graphify-out", ".venv", "venv"}
 
 # 1. Benchmark repository & author identifiers (from microSecEnD 17 + flagship benchmarks)
@@ -147,16 +148,19 @@ STRING_LITERAL_RE = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"|\'([^\'\\]*(?:\\.[^\
 
 
 def is_prod_source(path: Path, repo_root: Path) -> bool:
-    if path.suffix.lower() not in PROD_EXTENSIONS:
-        return False
     rel = "/" + path.relative_to(repo_root).as_posix().lower()
-    if rel.startswith("/benchmarks/"):
+    if rel.startswith(("/benchmarks/", "/docs/")):
         return False
     if "/src/main/" not in rel:
         return False
     if any(seg in rel for seg in ("/target/", "/build/", "/node_modules/", "/.git/", "/dist/")):
         return False
-    return True
+    ext = path.suffix.lower()
+    if ext in PROD_EXTENSIONS:
+        return True
+    if "/src/main/resources/" in rel and ext in RESOURCE_CONFIG_EXTENSIONS:
+        return True
+    return False
 
 
 def load_manifest_banned_tokens(manifest_path: Path | None) -> list[str]:
@@ -184,6 +188,33 @@ def load_manifest_banned_tokens(manifest_path: Path | None) -> list[str]:
                         tokens.append(repo)
                 elif len(val) >= 8 and val.lower() not in {"microservice", "microservices", "java-microservice", "spring-cloud-gateway"}:
                     tokens.append(val)
+    return sorted(set(tokens))
+
+
+def load_blind_split_banned_tokens(split_path: Path | None) -> list[str]:
+    if not split_path or not split_path.is_file():
+        return []
+    data = json.loads(split_path.read_text(encoding="utf-8"))
+    tokens: list[str] = []
+    generic_owners = {"dotnet", "googlecloudplatform", "spring-cloud", "spring-projects", "flowable"}
+    generic_repos = {"eshop", "microservice", "microservices", "microservices-demo"}
+    for entry in data.get("zero_touch_blind_candidates", []):
+        if not isinstance(entry, dict):
+            continue
+        raw_id = str(entry.get("id", "")).strip()
+        if not raw_id:
+            continue
+        if "/" in raw_id:
+            owner, repo = raw_id.split("/", 1)
+            if len(owner) >= 5 and owner.lower() not in generic_owners:
+                tokens.append(owner)
+            if len(repo) >= 5 and repo.lower() not in generic_repos:
+                tokens.append(repo)
+        elif len(raw_id) >= 5 and raw_id.lower() not in generic_repos:
+            tokens.append(raw_id)
+        stack = str(entry.get("stack", "")).lower()
+        if "sock-shop" in stack:
+            tokens.append("sock-shop")
     return sorted(set(tokens))
 
 
@@ -229,8 +260,13 @@ def scan_repository(
     repo_root: Path,
     manifest_path: Path | None = None,
     gt_dir: Path | None = None,
+    split_path: Path | None = None,
 ) -> dict[str, Any]:
     files = iter_prod_sources(repo_root)
+    if split_path is None and manifest_path is not None:
+        candidate_split = manifest_path.parent / "blind_holdout_split.json"
+        if candidate_split.is_file():
+            split_path = candidate_split
 
     exact_by_lower: dict[str, tuple[str, str]] = {}
 
@@ -244,6 +280,8 @@ def scan_repository(
         register_exact("benchmark-repo", t)
     for t in load_manifest_banned_tokens(manifest_path):
         register_exact("manifest-repo", t)
+    for t in load_blind_split_banned_tokens(split_path):
+        register_exact("blind-holdout-candidate", t)
     for t in BANNED_SERVICE_NAMES:
         register_exact("benchmark-service", t)
     for t in BANNED_DATASET_HACKS:
@@ -333,12 +371,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Anti-overfitting & benchmark-leak audit over src/main/.")
     parser.add_argument("--repo-root", type=Path, default=Path("."))
     parser.add_argument("--manifest", type=Path, default=Path("benchmarks/e0-publication-suite/corpus_manifest.json"))
+    parser.add_argument("--split-file", type=Path, default=Path("benchmarks/e0-publication-suite/blind_holdout_split.json"))
     parser.add_argument("--ground-truth-dir", type=Path, default=None)
     parser.add_argument("--json", dest="json_out", type=Path, default=None)
     args = parser.parse_args(argv)
 
     manifest = args.manifest if args.manifest.is_file() else None
-    report = scan_repository(args.repo_root.resolve(), manifest, args.ground_truth_dir)
+    split_file = args.split_file if args.split_file.is_file() else None
+    report = scan_repository(args.repo_root.resolve(), manifest, args.ground_truth_dir, split_path=split_file)
 
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)

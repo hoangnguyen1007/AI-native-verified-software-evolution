@@ -160,6 +160,12 @@ class TestE0BenchmarkHarness(unittest.TestCase):
         self.assertTrue(native_ubuntu["is_native_ubuntu_lts"])
         self.assertEqual("", native_ubuntu["publication_caveat"])
 
+        plain_win = envp.classify_environment(host_system="Windows", execution_target="host")
+        self.assertEqual("windows-host", plain_win["environment_class"])
+        self.assertIn("Executed on windows-host.", plain_win["publication_caveat"])
+        self.assertNotIn(" (", plain_win["publication_caveat"])
+        self.assertEqual(plain_win["publication_caveat"].count("("), plain_win["publication_caveat"].count(")"))
+
     def test_micro_and_macro_f1_scoring(self) -> None:
         app1 = ({"a", "b", "c"}, {"a", "b", "d"})  # tp=2, fp=1, fn=1 -> P=2/3, R=2/3, F1=2/3
         app2 = ({"x"}, {"x"})  # tp=1, fp=0, fn=0 -> P=1, R=1, F1=1
@@ -253,6 +259,41 @@ class TestE0BenchmarkHarness(unittest.TestCase):
         self.assertIn("rm -rf '/tmp/bench-repo/.git'", chown_cmd[6])
         self.assertIn("chown -R", chown_cmd[6])
         self.assertNotIn("|| true", chown_cmd[6])
+
+    def test_f1_raw_gt_preserves_self_loops_and_submit_sends_projection_profile(self) -> None:
+        from unittest import mock
+
+        scored = micro.score_app_predictions(
+            gt_comps_raw={"consul", "svc_a"},
+            gt_conns_raw={("consul", "consul"), ("svc_a", "consul")},
+            gt_endpoints_raw=set(),
+            pred_names=["consul", "svc-a"],
+            pred_edges=[("svc-a", "consul")],
+            pred_endpoints=[],
+            app_dir="demo-self-loop",
+        )
+        raw_conn = scored["raw_gt_metrics"]["connections"]
+        self.assertEqual(2, raw_conn["tp"] + raw_conn["fn"])
+        self.assertEqual((1, 0, 1), (raw_conn["tp"], raw_conn["fp"], raw_conn["fn"]))
+
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_http(base_url: str, method: str, path: str, body=None, timeout_s: int = 90):
+            calls.append((method, path, body))
+            if method == "POST" and path == "/api/v1/analysis/jobs":
+                return {"data": {"id": "job-1"}}
+            return {"data": {"state": "SUCCEEDED", "elapsedMillis": 12}}
+
+        with mock.patch.object(micro, "http_json", side_effect=fake_http):
+            _, st = micro.submit_and_wait(
+                "http://127.0.0.1:18081", "setup-1", "key-1", False, 30,
+                projection_profile="dfd-export", mode="TOPOLOGY_FAST",
+            )
+        self.assertEqual("SUCCEEDED", st["state"])
+        post_body = calls[0][2]
+        assert post_body is not None
+        self.assertEqual("dfd-export", post_body["projectionProfile"])
+        self.assertEqual("TOPOLOGY_FAST", post_body["mode"])
 
 
 class TestOnlineMicroSecEnDHarnessWP05(unittest.TestCase):

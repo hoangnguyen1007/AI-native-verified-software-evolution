@@ -63,6 +63,54 @@ class Phase5StatisticalLedgerTest(unittest.TestCase):
             self.assertIn("`EXP-7`", md)
             self.assertIn("`AB-10`", md)
             self.assertIn("`M1`", md)
+            for stale in ("88.141", "21.41", "repairRecipeCount=22", "2026-11-28"):
+                self.assertNotIn(stale, md)
+
+    def test_dynamic_endp_pairing_and_artifact_ingestion(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path = root / "e6_per_app.csv"
+            with csv_path.open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.writer(fh)
+                writer.writerow([
+                    "profile", "app_id", "status", "completion",
+                    "cold_elapsed_ms", "warm_elapsed_ms",
+                    "cold_vs_warm1_sha256", "steady_state_sha256",
+                    "comp_f1", "conn_f1", "endp_f1",
+                ])
+                for i in range(17):
+                    app = f"org/app-{i:02d}"
+                    writer.writerow(["strict", app, "PARTIAL", "PARTIAL", 12000 + i * 100, 1500, "True", "True", 0.90, 0.78, 0.88])
+                    writer.writerow(["dfd-export", app, "PARTIAL", "PARTIAL", 11800 + i * 100, 1450, "True", "True", 0.98, 0.94, 0.88])
+
+            oracle_json = root / "oracle.json"
+            oracle_json.write_text(json.dumps({
+                "boot34_configs_evaluated": 120,
+                "boot34_worlds_executed": 410,
+                "false_must": 0,
+                "false_never": 0,
+                "projected_sat_models_verified": "5,000/5,000",
+                "coi_slice_median_ms": 31.4,
+            }), encoding="utf-8")
+            repair_json = root / "repair.json"
+            repair_json.write_text(json.dumps({
+                "repair_recipe_count": 30,
+                "verify_demo_jar_passed": True,
+                "verify_demo_online_passed": True,
+                "multijdk_passed_count": 4,
+                "multijdk_total_count": 4,
+            }), encoding="utf-8")
+
+            stats = p5_ledger.analyze_e6_paired(csv_path)
+            self.assertIn("endp_f1", {c["metric"] for c in stats["comparisons"]})
+            arts = p5_ledger.load_optional_artifacts(oracle_json=oracle_json, repair_json=repair_json)
+            ledger = p5_ledger.build_closed_denominator_ledger(e6_stats=stats, artifacts=arts)
+            md = p5_ledger.render_markdown_report(stats, ledger, artifacts=arts)
+            self.assertIn("120 configs / 410 worlds", md)
+            self.assertIn("30 recipes", md)
+            self.assertIn("READY_FOR_SUBMISSION_ARTIFACT", md)
 
 
 if __name__ == "__main__":

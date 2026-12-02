@@ -28,12 +28,19 @@ import datetime as dt
 import json
 import re
 import statistics
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
+
+SUITE_DIR = Path(__file__).resolve().parent
+if str(SUITE_DIR) not in sys.path:
+    sys.path.insert(0, str(SUITE_DIR))
+
+import env_provenance  # noqa: E402
 
 
 EDGE_KINDS = ["CALLS_SERVICE", "INVOKES_RPC", "PUBLISHES_TO", "CONSUMES_FROM", "PUBLISHES_EVENT"]
@@ -678,7 +685,7 @@ def score_app_predictions(
             pred_e_strict,
             gt_conns_raw,
             strict_key_fn=lambda e: (norm_strict(e[0]), norm_strict(e[1]))
-            if norm_strict(e[0]) and norm_strict(e[1]) and norm_strict(e[0]) != norm_strict(e[1])
+            if norm_strict(e[0]) and norm_strict(e[1])
             else None,
             collapsed_key_fn=lambda e: (
                 norm_collapsed(e[0], app_dir, shared_prefix),
@@ -895,14 +902,25 @@ def fetch_paged(base_url: str, graph_id: str, op: str, request_obj: dict[str, An
     return items
 
 
-def submit_and_wait(base_url: str, setup: str, key: str, force: bool, timeout_s: int) -> tuple[float, dict[str, Any]]:
+def submit_and_wait(
+    base_url: str,
+    setup: str,
+    key: str,
+    force: bool,
+    timeout_s: int,
+    projection_profile: str | None = None,
+    mode: str = "FULL",
+) -> tuple[float, dict[str, Any]]:
     t0 = time.perf_counter()
-    job = http_json(base_url, "POST", "/api/v1/analysis/jobs", {
+    payload: dict[str, Any] = {
         "setup": setup,
         "idempotencyKey": key,
-        "mode": "FULL",
+        "mode": mode,
         "force": force,
-    })["data"]
+    }
+    if projection_profile:
+        payload["projectionProfile"] = projection_profile
+    job = http_json(base_url, "POST", "/api/v1/analysis/jobs", payload)["data"]
     job_id = job["id"]
     deadline = time.monotonic() + timeout_s
     while True:
@@ -1302,6 +1320,7 @@ def evaluate_app(
     gt_dir: Path,
     timeout_s: int,
     run_tag: str,
+    analysis_mode: str = "FULL",
 ) -> dict[str, Any]:
     app_id = app["id"]
     app_dir = app["dir"]
@@ -1340,7 +1359,10 @@ def evaluate_app(
             try:
                 conn = http_json(base_url, "POST", "/api/v1/analysis/connections", {"source": app["url"]}, timeout_s=timeout_s)["data"]
                 setup = conn["setup"]
-                cold_wall, cold_st = submit_and_wait(base_url, setup, f"e6-{p_code}c-{idx}-{run_tag}-{tag_suffix}", False, timeout_s)
+                cold_wall, cold_st = submit_and_wait(
+                    base_url, setup, f"e6-{p_code}c-{idx}-{run_tag}-{tag_suffix}", False, timeout_s,
+                    projection_profile=profile_label, mode=analysis_mode,
+                )
                 break
             except Exception:
                 if attempt_idx == 1:
@@ -1359,7 +1381,10 @@ def evaluate_app(
         row["gap_count"] = int(cold_res.get("gapCount") or 0)
         row["cold_graph"] = cold_graph
 
-        warm1_wall, warm1_st = submit_and_wait(base_url, setup, f"e6-{p_code}w1-{idx}-{run_tag}", True, timeout_s)
+        warm1_wall, warm1_st = submit_and_wait(
+            base_url, setup, f"e6-{p_code}w1-{idx}-{run_tag}", True, timeout_s,
+            projection_profile=profile_label, mode=analysis_mode,
+        )
         row["warm_wall_ms"] = round(warm1_wall, 1)
         row["warm_elapsed_ms"] = float(warm1_st.get("elapsedMillis") or 0)
         warm1_res = warm1_st.get("result") or {}
@@ -1371,7 +1396,10 @@ def evaluate_app(
         if row["cold_vs_warm1_sha256_match"]:
             row["steady_state_sha256_match"] = True
         elif warm1_graph:
-            _, warm2_st = submit_and_wait(base_url, setup, f"e6-{p_code}w2-{idx}-{run_tag}", True, timeout_s)
+            _, warm2_st = submit_and_wait(
+                base_url, setup, f"e6-{p_code}w2-{idx}-{run_tag}", True, timeout_s,
+                projection_profile=profile_label, mode=analysis_mode,
+            )
             warm2_res = warm2_st.get("result") or {}
             warm2_graph = warm2_res.get("graph")
             row["warm2_graph"] = warm2_graph
@@ -1534,8 +1562,12 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
         "# E6 17-App microSecEnD Online Benchmark Summary",
         "",
         f"- **Timestamp (UTC):** `{summary.get('timestamp_utc', '')}`",
+        f"- **Analysis Mode:** `{summary.get('analysis_mode', 'FULL')}`",
         f"- **Applications Evaluated:** `{summary.get('apps_count', 0)}`",
     ]
+    if isinstance(summary.get("environment"), dict):
+        lines.append("")
+        lines.extend(env_provenance.format_provenance_markdown(summary["environment"]))
     gt_den = summary.get("gt_denominators") or {}
     if gt_den:
         raw_d = gt_den.get("raw", {})
@@ -1637,6 +1669,7 @@ def run_profile_suite(
     resume: bool = False,
     start_idx: int = 1,
     total_apps: int | None = None,
+    analysis_mode: str = "FULL",
 ) -> dict[str, dict[str, Any]]:
     by_app: dict[str, dict[str, Any]] = dict(existing_by_app or {})
     total = total_apps if total_apps is not None else len(apps)
@@ -1656,7 +1689,7 @@ def run_profile_suite(
                 flush=True,
             )
             continue
-        row = evaluate_app(idx, app, base_url, profile_label, gt_dir, timeout_s, run_tag)
+        row = evaluate_app(idx, app, base_url, profile_label, gt_dir, timeout_s, run_tag, analysis_mode=analysis_mode)
         if not (resume and not is_complete_steady_row(row) and is_complete_steady_row(by_app.get(app_id))):
             by_app[app_id] = row
         if checkpoint_path is not None and checkpoint_lock is not None:
@@ -1707,6 +1740,9 @@ def main() -> int:
     parser.add_argument("--split", choices=["all", "dev", "holdout"], default="all",
                         help="Run full 17-app corpus or stratified dev_10 / holdout_7 split from --split-file.")
     parser.add_argument("--split-file", type=Path, default=Path("benchmarks/e0-publication-suite/blind_holdout_split.json"))
+    parser.add_argument("--mode", choices=["FULL", "TOPOLOGY_FAST", "SYNTAX_FAST"], default="FULL")
+    parser.add_argument("--execution-target", default="docker")
+    parser.add_argument("--docker-image", default="evo-workbench-online:latest")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
@@ -1751,17 +1787,17 @@ def main() -> int:
                 if prev is None or is_complete_steady_row(r_copy) or not is_complete_steady_row(prev):
                     dest[a_id] = r_copy
 
-    print(f"=== Running apps {start_idx}..{end_idx} ({len(apps)}/{len(all_apps)}) concurrently on strict ({args.strict_url}) & dfd-export ({args.dfd_url}) ===", flush=True)
+    print(f"=== Running apps {start_idx}..{end_idx} ({len(apps)}/{len(all_apps)}) mode={args.mode} concurrently on strict ({args.strict_url}) & dfd-export ({args.dfd_url}) ===", flush=True)
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_strict = pool.submit(
             run_profile_suite, "strict", args.strict_url, apps, args.ground_truth_dir,
             args.timeout_s, run_tag, checkpoint_path, ckpt_lock, ckpt_existing.get("strict"), args.resume,
-            start_idx, len(all_apps),
+            start_idx, len(all_apps), args.mode,
         )
         f_dfd = pool.submit(
             run_profile_suite, "dfd-export", args.dfd_url, apps, args.ground_truth_dir,
             args.timeout_s, run_tag, checkpoint_path, ckpt_lock, ckpt_existing.get("dfd-export"), args.resume,
-            start_idx, len(all_apps),
+            start_idx, len(all_apps), args.mode,
         )
         merged_maps = {
             "strict": f_strict.result(),
@@ -1810,9 +1846,16 @@ def main() -> int:
         for r in rows:
             r.pop("_sets", None)
 
+    env_meta = env_provenance.collect_environment_provenance(
+        execution_target=args.execution_target,
+        include_docker=(args.execution_target == "docker"),
+        docker_image=args.docker_image,
+    )
     summary = {
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "analysis_mode": args.mode,
         "apps_count": max((len(v) for v in results_by_profile.values()), default=0),
+        "environment": env_meta,
         "gt_denominators": top_gt_denominators,
         "profiles": summary_profiles,
         "emse2025sar_baselines": baselines,

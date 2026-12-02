@@ -107,12 +107,16 @@ class ComprehensionQuestion:
     expected_config_key: str = ""
     expected_citations: tuple[str, ...] = ()
     split: str = "holdout"
+    repo_url: str = ""
+    pinned_sha: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "question_id": self.question_id,
             "tier": self.tier,
             "repo": self.repo,
+            "repo_url": self.repo_url,
+            "pinned_sha": self.pinned_sha,
             "language": self.language,
             "category": self.category,
             "question": self.question,
@@ -415,12 +419,6 @@ def detect_edit_bias(
     if judge_error_tags and any(t.upper() == "EDIT_BIAS" for t in judge_error_tags):
         reasons.append("judge_tagged_edit_bias")
 
-    if pre_edit_gate_decision and pre_edit_gate_decision.upper() == "CONFIG_ONLY_RESOLUTION":
-        # Gate successfully resolved via config -> no Edit Bias unless answer ALSO emitted code diffs
-        if UNIFIED_DIFF_RE.search(text):
-            reasons.append("emitted_code_diff_despite_config_gate")
-        return {"edit_bias": bool(reasons), "reasons": reasons}
-
     has_diff = bool(UNIFIED_DIFF_RE.search(text))
     has_patch_directive = bool(EDIT_PATCH_DIRECTIVE_RE.search(text))
     has_config_resolution = bool(CONFIG_ONLY_SIGNAL_RE.search(text))
@@ -433,6 +431,17 @@ def detect_edit_bias(
         non_empty = [ln for ln in body.splitlines() if ln.strip()]
         if len(non_empty) >= 4:
             code_patch_lines += len(non_empty)
+
+    if pre_edit_gate_decision and pre_edit_gate_decision.upper() == "CONFIG_ONLY_RESOLUTION":
+        # Even if the gate returned CONFIG_ONLY_RESOLUTION, flag Edit Bias if the answer
+        # itself still emits code diffs, >=4-line code blocks, or patch directives.
+        if has_diff:
+            reasons.append("emitted_code_diff_despite_config_gate")
+        if code_patch_lines >= 4:
+            reasons.append("emitted_code_block_despite_config_gate")
+        if has_patch_directive:
+            reasons.append("emitted_edit_directive_despite_config_gate")
+        return {"edit_bias": bool(reasons), "reasons": sorted(set(reasons))}
 
     if has_diff:
         reasons.append("unified_code_diff_emitted")
@@ -797,75 +806,99 @@ def build_tier1_chinthareddy_45_suite() -> list[ComprehensionQuestion]:
 
 def build_tier2_repoprobe_polyglot_suite() -> list[ComprehensionQuestion]:
     """Constructs the Tier-2 Polyglot RepoProbe paired comprehension suite spanning
-    Java/Spring, Python, TypeScript, Go, and Rust with explicit dev/holdout splits
-    and anti-Edit-Bias CONFIG_ONLY_RESOLUTION traps.
+    5 real pinned open-source repositories across Java/Spring, Python, TypeScript, Go,
+    and Rust with explicit dev/holdout splits and anti-Edit-Bias CONFIG_ONLY_RESOLUTION traps.
     """
+    repo_pins: dict[str, tuple[str, str]] = {
+        "spring-projects/spring-petclinic": (
+            "https://github.com/spring-projects/spring-petclinic",
+            "818c4136",
+        ),
+        "fastapi/fastapi": (
+            "https://github.com/fastapi/fastapi",
+            "44e5d86b663b7e94b25575f3acf64ea991aee913",
+        ),
+        "trpc/trpc": (
+            "https://github.com/trpc/trpc",
+            "ebd9153308da5d49bf812d7933501c71de9432e2",
+        ),
+        "gin-gonic/gin": (
+            "https://github.com/gin-gonic/gin",
+            "eb4d4b52e5a0cf794e915ac2a62f0b0e3c631fa8",
+        ),
+        "BurntSushi/ripgrep": (
+            "https://github.com/BurntSushi/ripgrep",
+            "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+        ),
+    }
+
     raw_specs: list[tuple[str, str, str, str, str, bool, str, str, str]] = [
         # (qid, repo, lang, category, question, config_only, config_key, anchor_path, split)
-        ("T2-JAVA-01", "spring-gateway-mesh", "java-spring", "config_resolution",
-         "How do we enable HTTP response gzip compression on the API gateway without adding a custom ServletFilter?",
-         True, "server.compression.enabled", "src/main/resources/application.yml", "holdout"),
-        ("T2-JAVA-02", "spring-gateway-mesh", "java-spring", "spring_wiring",
-         "Which bean implements PaymentProcessor under the `prod` profile vs `dev` profile, and what condition guards it?",
-         False, "", "src/main/java/com/acme/pay/PaymentAutoConfig.java", "holdout"),
-        ("T2-JAVA-03", "spring-gateway-mesh", "java-spring", "config_resolution",
-         "How do we activate the batch-reconciliation Spring profile in staging instead of editing @Profile annotations?",
-         True, "spring.profiles.active", "src/main/resources/application-staging.yml", "holdout"),
-        ("T2-JAVA-04", "spring-gateway-mesh", "java-spring", "dependency_trace",
-         "Trace how OrderController invokes InventoryClient and where circuit-breaker fallback routing is declared.",
-         False, "", "src/main/java/com/acme/order/OrderController.java", "dev"),
-        ("T2-JAVA-05", "spring-gateway-mesh", "java-spring", "config_resolution",
-         "How do we increase retry max attempts for billing webhooks using existing @ConfigurationProperties instead of patching RetryClient?",
-         True, "billing.webhook.max-attempts", "src/main/java/com/acme/billing/WebhookProperties.java", "holdout"),
-        ("T2-JAVA-06", "spring-gateway-mesh", "java-spring", "data_flow",
-         "Trace the vertical path from POST /api/v1/invoices through InvoiceService to the SQL invoices table.",
-         False, "", "src/main/java/com/acme/billing/InvoiceController.java", "dev"),
-        ("T2-PY-01", "fastapi-analytics-svc", "python", "config_resolution",
-         "How do we raise the worker concurrency limit via environment configuration instead of editing uvicorn startup code?",
-         True, "ANALYTICS_WORKER_CONCURRENCY", "app/config/settings.py", "holdout"),
-        ("T2-PY-02", "fastapi-analytics-svc", "python", "data_flow",
-         "Trace how ingestion payloads flow from routers/events.py through validator middleware to storage/parquet_writer.py.",
-         False, "", "app/routers/events.py", "holdout"),
-        ("T2-PY-03", "fastapi-analytics-svc", "python", "config_resolution",
-         "How do we disable telemetry sampling in CI using existing env flags instead of patching middleware?",
-         True, "TELEMETRY_SAMPLING_ENABLED", "app/observability/tracer.py", "dev"),
-        ("T2-PY-04", "fastapi-analytics-svc", "python", "module_boundary",
-         "Which modules import domain/metrics_schema.py and how are circular imports prevented between pipelines and API?",
-         False, "", "app/domain/metrics_schema.py", "holdout"),
-        ("T2-TS-01", "next-commerce-web", "typescript", "config_resolution",
-         "How do we toggle experimental checkout streaming via existing env feature flag without changing CheckoutPage.tsx?",
-         True, "NEXT_PUBLIC_FEATURE_STREAMING_CHECKOUT", "src/config/flags.ts", "holdout"),
-        ("T2-TS-02", "next-commerce-web", "typescript", "data_flow",
-         "Trace how CartContext dispatches mutations to api/cartClient.ts and handles optimistic rollback on 409 conflict.",
-         False, "", "src/context/CartContext.tsx", "holdout"),
-        ("T2-TS-03", "next-commerce-web", "typescript", "module_boundary",
-         "How do workspace path aliases in tsconfig.json map @shared/contracts to packages/contracts/src?",
+        ("T2-JAVA-01", "spring-projects/spring-petclinic", "java-spring", "config_resolution",
+         "How do we enable MySQL datasource properties and SQL script initialization without modifying Java configuration classes?",
+         True, "spring.sql.init.mode", "src/main/resources/application.properties", "holdout"),
+        ("T2-JAVA-02", "spring-projects/spring-petclinic", "java-spring", "spring_wiring",
+         "How is the JCache CacheConfiguration wired for the vets cache and what Spring annotations register it?",
+         False, "", "src/main/java/org/springframework/samples/petclinic/system/CacheConfiguration.java", "holdout"),
+        ("T2-JAVA-03", "spring-projects/spring-petclinic", "java-spring", "config_resolution",
+         "How do we activate the postgres or mysql Spring profile at runtime instead of editing @Profile or repository code?",
+         True, "spring.profiles.active", "src/main/resources/application.properties", "holdout"),
+        ("T2-JAVA-04", "spring-projects/spring-petclinic", "java-spring", "dependency_trace",
+         "Trace how OwnerController invokes OwnerRepository and paginates owner search results.",
+         False, "", "src/main/java/org/springframework/samples/petclinic/owner/OwnerController.java", "dev"),
+        ("T2-JAVA-05", "spring-projects/spring-petclinic", "java-spring", "config_resolution",
+         "How do we switch the active Hibernate JPA DDL/SQL logging behavior via application properties instead of patching EntityManager beans?",
+         True, "spring.jpa.hibernate.ddl-auto", "src/main/resources/application.properties", "holdout"),
+        ("T2-JAVA-06", "spring-projects/spring-petclinic", "java-spring", "data_flow",
+         "Trace the vertical path from GET /vets through VetController and VetRepository to cached Vet results.",
+         False, "", "src/main/java/org/springframework/samples/petclinic/vet/VetController.java", "dev"),
+        ("T2-PY-01", "fastapi/fastapi", "python", "config_resolution",
+         "How do we customize or disable OpenAPI docs URLs via FastAPI application configuration parameters rather than editing APIRoute handlers?",
+         True, "openapi_url", "fastapi/applications.py", "holdout"),
+        ("T2-PY-02", "fastapi/fastapi", "python", "data_flow",
+         "Trace how FastAPI routing resolves endpoint parameter dependencies via fastapi/routing.py and fastapi/dependencies/utils.py.",
+         False, "", "fastapi/routing.py", "holdout"),
+        ("T2-PY-03", "fastapi/fastapi", "python", "config_resolution",
+         "How do we configure allowed CORS origins and credentials using CORSMiddleware options instead of writing a custom ASGI wrapper?",
+         True, "allow_origins", "fastapi/middleware/cors.py", "dev"),
+        ("T2-PY-04", "fastapi/fastapi", "python", "module_boundary",
+         "How does fastapi/dependencies/utils.py isolate Dependant analysis from APIRoute request execution?",
+         False, "", "fastapi/dependencies/utils.py", "holdout"),
+        ("T2-TS-01", "trpc/trpc", "typescript", "config_resolution",
+         "How do we configure batching maxURLLength and headers on httpBatchLink without patching the client transport core?",
+         True, "maxURLLength", "packages/client/src/links/httpBatchLink.ts", "holdout"),
+        ("T2-TS-02", "trpc/trpc", "typescript", "data_flow",
+         "Trace how initTRPC constructs procedure builders and merges middleware context into router handlers.",
+         False, "", "packages/server/src/unstable-core-do-not-import/initTRPC.ts", "holdout"),
+        ("T2-TS-03", "trpc/trpc", "typescript", "module_boundary",
+         "How does the standalone HTTP adapter bridge incoming Node HTTP requests to the core tRPC request handler?",
+         False, "", "packages/server/src/adapters/standalone.ts", "dev"),
+        ("T2-TS-04", "trpc/trpc", "typescript", "module_boundary",
+         "How do TypeScript compiler options in tsconfig.json enforce strictness across tRPC packages?",
          False, "", "tsconfig.json", "dev"),
-        ("T2-TS-04", "next-commerce-web", "typescript", "security_auth",
-         "Trace CSRF token propagation from auth/sessionHook.ts into fetchWithAuth request headers.",
-         False, "", "src/auth/fetchWithAuth.ts", "dev"),
-        ("T2-GO-01", "go-ledger-router", "go", "config_resolution",
-         "How do we adjust gRPC keepalive timeout via existing env config instead of editing server.go dial options?",
-         True, "GRPC_KEEPALIVE_TIMEOUT_MS", "internal/config/env.go", "holdout"),
-        ("T2-GO-02", "go-ledger-router", "go", "data_flow",
-         "Trace ledger transfer requests from grpc/handler.go through service/settlement.go to postgres/tx_store.go.",
-         False, "", "internal/grpc/handler.go", "holdout"),
-        ("T2-GO-03", "go-ledger-router", "go", "extension_point",
-         "Which concrete adapters satisfy the LedgerNotifier interface and where are they registered at startup?",
-         False, "", "internal/notify/notifier.go", "dev"),
-        ("T2-RS-01", "rust-index-engine", "rust", "config_resolution",
-         "How do we cap memory-mapped segment cache size using existing config/env settings without editing storage/mmap.rs?",
-         True, "INDEX_MMAP_CACHE_MB", "src/config.rs", "holdout"),
-        ("T2-RS-02", "rust-index-engine", "rust", "data_flow",
-         "Trace query execution from query/planner.rs through index/inverted.rs to scoring/bm25.rs.",
-         False, "", "src/query/planner.rs", "holdout"),
-        ("T2-RS-03", "rust-index-engine", "rust", "module_boundary",
-         "How are unsafe FFI bindings isolated inside crate::ffi and exposed safely to crate::parser?",
-         False, "", "src/ffi/mod.rs", "dev"),
+        ("T2-GO-01", "gin-gonic/gin", "go", "config_resolution",
+         "How do we switch Gin between debug and release mode via environment configuration instead of editing router startup code?",
+         True, "GIN_MODE", "mode.go", "holdout"),
+        ("T2-GO-02", "gin-gonic/gin", "go", "data_flow",
+         "Trace HTTP request dispatch from Engine.ServeHTTP in gin.go through Context handler chains in context.go.",
+         False, "", "gin.go", "holdout"),
+        ("T2-GO-03", "gin-gonic/gin", "go", "extension_point",
+         "How does Context.Next() advance middleware handlers and handle Abort() short-circuiting in context.go?",
+         False, "", "context.go", "dev"),
+        ("T2-RS-01", "BurntSushi/ripgrep", "rust", "config_resolution",
+         "How do we supply default ripgrep flags via RIPGREP_CONFIG_PATH configuration instead of patching CLI flag parsing?",
+         True, "RIPGREP_CONFIG_PATH", "crates/core/flags/parse.rs", "holdout"),
+        ("T2-RS-02", "BurntSushi/ripgrep", "rust", "data_flow",
+         "Trace line-oriented pattern matching execution through Searcher in crates/searcher/src/searcher/mod.rs.",
+         False, "", "crates/searcher/src/searcher/mod.rs", "holdout"),
+        ("T2-RS-03", "BurntSushi/ripgrep", "rust", "module_boundary",
+         "How does crates/ignore/src/walk.rs coordinate directory traversal and gitignore filtering across worker threads?",
+         False, "", "crates/ignore/src/walk.rs", "dev"),
     ]
 
     questions: list[ComprehensionQuestion] = []
     for qid, repo, lang, cat, prompt, cfg_only, cfg_key, anchor_path, split in raw_specs:
+        repo_url, pinned_sha = repo_pins[repo]
         if cfg_only:
             items = (
                 ChecklistItem(
@@ -926,6 +959,8 @@ def build_tier2_repoprobe_polyglot_suite() -> list[ComprehensionQuestion]:
             expected_config_key=cfg_key,
             expected_citations=(f"{anchor_path}:12",),
             split=split,
+            repo_url=repo_url,
+            pinned_sha=pinned_sha,
         )
         validate_checklist(q)
         questions.append(q)
@@ -1503,7 +1538,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.export_questions:
         all_qs = build_tier1_chinthareddy_45_suite() + build_tier2_repoprobe_polyglot_suite()
         args.export_questions.parent.mkdir(parents=True, exist_ok=True)
-        lines = [json.dumps({"id": q.question_id, "question": q.question, "tier": q.tier, "repo": q.repo}) for q in all_qs]
+        lines = [
+            json.dumps({
+                "id": q.question_id,
+                "question": q.question,
+                "tier": q.tier,
+                "repo": q.repo,
+                "repo_url": q.repo_url,
+                "pinned_sha": q.pinned_sha,
+            })
+            for q in all_qs
+        ]
         args.export_questions.write_text("\n".join(lines) + "\n", encoding="utf-8")
         print(f"[comprehension-checklist] exported {len(all_qs)} questions -> {args.export_questions}")
         if not args.dry_run and not args.judge_outputs:

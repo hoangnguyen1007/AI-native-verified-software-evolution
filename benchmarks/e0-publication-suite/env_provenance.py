@@ -134,10 +134,14 @@ def classify_environment(
             detail_bits.append(f"kernel={docker_kernel}")
         elif container_uname:
             detail_bits.append(f"container_uname={container_uname}")
+        detail_str = (
+            f"{detail_bits[0]} ({'; '.join(detail_bits[1:])})"
+            if len(detail_bits) > 1
+            else detail_bits[0]
+        )
         caveat = (
-            "NON-NATIVE-UBUNTU-LTS: Executed on "
-            + " (".join([detail_bits[0], "; ".join(detail_bits[1:])]) + (")" if len(detail_bits) > 1 else "")
-            + ". Do NOT label these timings as native Ubuntu LTS bare-metal/VM results; "
+            f"NON-NATIVE-UBUNTU-LTS: Executed on {detail_str}. "
+            "Do NOT label these timings as native Ubuntu LTS bare-metal/VM results; "
             "final camera-ready wall-clock tables require re-running this harness on native Ubuntu LTS hardware."
         )
 

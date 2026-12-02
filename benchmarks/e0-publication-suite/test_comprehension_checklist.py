@@ -250,6 +250,25 @@ class TestComprehensionChecklistBenchmark(unittest.TestCase):
             ]
         )
 
+        # F1 Edit-Bias gate fix: even when gate=CONFIG_ONLY_RESOLUTION, >=4-line code fence or edit directive is flagged
+        gated_code_leak = (
+            "CONFIG_ONLY_RESOLUTION: Modify the class and add a new method:\n"
+            "```java\n"
+            "public class OverrideCfg {\n"
+            "    void run() {\n"
+            "        init();\n"
+            "        apply();\n"
+            "    }\n"
+            "}\n"
+            "```"
+        )
+        eb_gated = bench.detect_edit_bias(
+            gated_code_leak, config_only_expected=True, pre_edit_gate_decision="CONFIG_ONLY_RESOLUTION"
+        )
+        self.assertTrue(eb_gated["edit_bias"])
+        self.assertIn("emitted_code_block_despite_config_gate", eb_gated["reasons"])
+        self.assertIn("emitted_edit_directive_despite_config_gate", eb_gated["reasons"])
+
         # SKG path:line verification catches hallucinated path and out-of-bounds line while ignoring URLs
         manifest = {
             "src/main/resources/application.yml": 10,
@@ -293,6 +312,11 @@ class TestComprehensionChecklistBenchmark(unittest.TestCase):
         self.assertEqual({"java-spring", "python", "typescript", "go", "rust"}, langs)
         self.assertTrue(any(q.config_only_expected for q in t2))
         self.assertTrue(any(q.split == "holdout" for q in t2))
+        fake_repos = {"spring-gateway-mesh", "fastapi-analytics-svc", "next-commerce-web", "go-ledger-router", "rust-index-engine"}
+        for q in t2:
+            self.assertNotIn(q.repo, fake_repos)
+            self.assertTrue(q.repo_url.startswith("https://github.com/"), f"{q.question_id} missing GitHub URL")
+            self.assertRegex(q.pinned_sha, r"^[0-9a-f]{7,40}$", f"{q.question_id} invalid pinned SHA")
 
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "reports"
