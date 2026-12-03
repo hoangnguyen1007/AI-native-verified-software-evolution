@@ -1,100 +1,81 @@
-# AI-Native Verified Software Evolution
+# Evo — Deterministic Software Architecture Intelligence & Verified Evolution
 
-This platform turns repository snapshots into an evidence-backed architecture workbench: build and language context, conditional Spring facts, graph, metrics, policy findings, impact and compatible snapshot comparison.
+**Evo** analyzes Java/Spring and polyglot repositories passively (`--build=off`) into deterministic, SHA-256 content-addressed Software Knowledge Graphs (SKGs), verifies conditional Spring Boot configurations via SAT/Projected `#SAT`, and validates automated refactorings inside isolated multi-JDK containers.
 
-The pinned full-pipeline demo connects repository analysis, model-assisted diagnosis, a reviewable repair, isolated verification and local PR/CI output. The active work extends repair to analyzed repositories. See the [demo roadmap](docs/roadmap.md#full-pipeline-demo), [current state](docs/current-state.md) and [product and research assessment](docs/research/2026-11-22-architecture-workbench-assessment.md).
+## Core Capabilities
 
-## Architecture chat
+- **Passive Multi-Language Analysis:** `SYNTAX_FAST`, `TOPOLOGY_FAST`, and `FULL` modes combining JavaParser 3.28.2, ASM bytecode inspection, and Tree-sitter (16 languages) without running untrusted target builds on the host.
+- **Conditional Spring Reasoning:** Models `MUST`/`MAY`/`NEVER`/`UNKNOWN` bean truth using Cone-of-Influence (COI) slicing, Pseudo-Boolean CDCL, and Projected `#SAT` (`d-DNNF`), plus Spring Data REST / MVC route recovery.
+- **Epistemic Separation & Replay:** Keeps `strict` source-evidenced graphs separate from `dfd-export` projections, preserves typed capability gaps (`PARTIAL`/`UNKNOWN`), and guarantees bit-identical SHA-256 replay.
+- **Web Workbench & MCP (`2025-11-25`):** Browser workbench (`backend/src/main/resources/web/`), Architecture Chat / Graph-RAG (`ADVISORY_UNVERIFIED` quarantine), OASIS SARIF 2.1.0 export, and Streamable HTTP MCP (`/mcp`, 28 tools, 8 resources, 3 prompts).
+- **Isolated Multi-JDK Repair Verification:** 30 deterministic OpenRewrite/AST recipes and 4-gate verification (`Compile & Test`, `JaCoCo`, `AST Purity`, `Negative Control`) in networkless containers (JDK 8/11/17/21).
 
-Open a published analysis in Workbench and choose **Architecture chat**. Ask about its dependencies, compare design choices, or open a finding in chat to plan a repair. Evidence mode works locally without a model. To connect a provider or enable model-generated Java patches, start with the [.env example](.env.example) and follow the [configuration guide](docs/architecture/workbench-architecture-chat.md).
+## Project Structure
 
-## Try evo
+| Module | Role |
+|---|---|
+| `analyzer` | Core contracts, canonical identities, Spring condition/route/SAT engines, SKG queries & assessment v2 |
+| `analyzer-maven` | Passive Maven model & classpath resolution |
+| `analyzer-filesystem` | Content-addressed snapshot acquisition & `EVOGBIN2` storage |
+| `analyzer-execution` | Isolated Docker/sandbox execution adapters & multi-JDK runners |
+| `analyzer-javaparser` | Java 21 semantic frontend & incremental cache |
+| `analyzer-treesitter` | Polyglot syntax indexing across 16 languages |
+| `backend` | Online Web Workbench server, job orchestration, Graph-RAG, MCP & repair pipeline |
+| `cli` | Terminal command palette (`evo`) |
+| `benchmarks` | Reproducible accuracy, runtime, 3-way timing & anti-overfitting evaluation suites |
 
-After the [targeted CLI build](cli/README.md#build-and-launch):
+## Quick Start
+
+### Prerequisites
+
+- **JDK 21** (`JAVA_HOME` pointing to JDK 21)
+- **Docker** (optional, for containerized deployment and isolated multi-JDK repair sandboxes)
+
+### Option 1: Docker Compose (Recommended)
+
+```bash
+docker compose up -d --build
+```
+
+Open `http://127.0.0.1:8080`.
+
+### Option 2: Standalone Workbench JAR
 
 ```powershell
-.\evo.cmd --lang vi --color always
-.\evo.cmd scan . --repo https://example.org/team/application.git
-.\evo.cmd show
-.\evo.cmd find Controller
-.\evo.cmd impact <exact-symbol-id>
+.\mvnw.cmd -B -ntp -pl backend -am package -DskipTests
+java -Xms512m -Xmx4g -jar backend/target/evo-workbench.jar --online
 ```
 
-The palette keeps terminal scrollback; direct commands support `--json`, exact context/configuration selection and bounded results. `evo help` shows the short guide; `evo COMMAND --help` lists options. The [CLI guide](cli/README.md) defines input defaults, scope, installation, automation exit codes and remaining limits.
+On Linux/macOS, replace `.\mvnw.cmd` with `./mvnw`.
 
-## Build prerequisites
-
-- A Java Development Kit (JDK), version 21.
-- `JAVA_HOME` set to that JDK. A JRE is not sufficient.
-- Network access on the first wrapper/dependency download, or a previously populated Maven cache.
-- No system Maven installation is required or supported for the canonical build.
-
-The repository Maven Wrapper pins Maven 3.9.16 and verifies its binary distribution before execution.
-
-## Optional full verification
-
-This is the broad platform check. For routine work use the [smallest sufficient check](docs/testing.md#lean-verification-for-the-demo).
-
-From the repository root on Windows PowerShell:
+### Option 3: CLI
 
 ```powershell
-$env:JAVA_HOME = 'C:\path\to\jdk-21'
-.\mvnw.cmd --version
-.\mvnw.cmd -B -ntp clean verify
+.\mvnw.cmd -B -ntp -pl cli -am package -DskipTests
+.\evo.cmd --lang vi
 ```
 
-From the repository root on a POSIX shell:
+## Verification
 
-```sh
-export JAVA_HOME=/path/to/jdk-21
-sh ./mvnw --version
-sh ./mvnw -B -ntp clean verify
+Run Java module tests:
+
+```powershell
+.\mvnw.cmd -B -ntp -pl .,analyzer,backend -am test
 ```
 
-Do not replace the wrapper commands with `mvn`; the build intentionally enforces the wrapper's exact Maven version.
+Run Web UI checks (Node.js):
 
-**Test scope:** default `test` / `verify` runs all self-contained tests, including Spring integration tests. Captured native acceptance is **NOT RUN** by that selection. Use `-Pfast-tests` for local iteration or the explicit `-Pnative-campaign` with provisioned captures for native replay. Missing campaign inputs and zero-test selections fail rather than silently passing. See [test selection and required handoff checks](docs/testing.md) for commands, fixture requirements and the 17-test native denominator.
+```powershell
+node --test backend/src/test/js/*.test.cjs
+```
 
-## Working with multiple JDKs
+Run benchmark integrity & anti-overfitting checks:
 
-JDK 17, 21, and 25 can coexist on one machine. This repository must be opened and built with JDK 21; other repositories can select another installed JDK independently.
+```powershell
+python benchmarks/e0-publication-suite/anti_overfitting_audit.py
+python -m unittest discover -s benchmarks/e0-publication-suite -p "test_*.py"
+```
 
-- Set the project SDK and Maven runner JDK to 21 in the IDE. Do not rely only on the IDE's global default.
-- Keep each JDK in its own installation directory; do not uninstall another JDK merely to build this project.
-- For a temporary PowerShell session, select JDK 21 with `$env:JAVA_HOME = 'C:\path\to\jdk-21'` and prepend `$env:JAVA_HOME\bin` to that session's `Path`.
-- For a temporary POSIX session, use `export JAVA_HOME=/path/to/jdk-21` and `export PATH="$JAVA_HOME/bin:$PATH"`.
-- Confirm the selected runtime with the wrapper's `--version` command before `clean verify`.
+## License
 
-The Maven Enforcer configuration deliberately rejects a build JVM outside Java 21. This protects project reproducibility without preventing JDK 17 or 25 from being used by other projects.
-
-## Reactor
-
-The root reactor owns all shared build and test policy and builds in this order:
-
-1. `software-evolution-platform` (root aggregator)
-2. `analyzer` (M1 contracts, Unicode-safe Java identities and the neutral semantic frontend port)
-3. `analyzer-maven` (isolated Maven Model Builder/classpath adapters and bounded exact release-POM/JAR acquisition from explicitly configured credential-free HTTPS repositories; no target lifecycle or ambient discovery)
-4. `analyzer-filesystem` (isolated passive repository and configured-JDK acquisition; no link following, execution or network access)
-5. `analyzer-javaparser` (isolated JavaParser/SymbolSolver adapter and semantic fixtures)
-6. `backend` (local job orchestration over existing passive adapters, canonical query/report HTTP/JSON and its own test boundary)
-7. `cli` (`evo` composition root and presentation, using existing adapters/services without starting a backend server)
-
-The adapter accepts exact supplied source bytes and verified resolution inputs; it does not execute target builds. Bounded Spring, canonical graph, conditional query/metric, typed policy compilation, configuration-qualified findings, Evidence Bundles, policy metrics and scoring are implemented. The score baseline is human-approved; presentation preserves emitted calibration/status unchanged. M7 supplies query/report HTTP APIs and `evo`; M8 supplies asynchronous local backend jobs and the scoped visual workbench. M9 evaluated a bounded candidate; M10 accepted Track A within its release reservations.
-
-The Maven adapter implements `BuildModelProvider` in the neutral `com.evolution.analysis.buildmodel` package. It models root/nested modules, relative parents, supplied artifact parents/BOMs, inheritance, properties, explicit/property/default profiles, dependency management, scopes, optional flags and exclusions. M3.2 adds per-module main/test candidate source plans with inherited directories, separate syntax/bytecode/API requirements, encoding declarations, plugin configuration and provenance. Result schema `build-model-result-v2` includes source-plan gaps in `hasGaps()`.
-
-M3.3 adds neutral immutable acquisition/ownership contracts and the isolated `analyzer-filesystem` adapter. It reads an explicitly selected directory under finite file/directory/byte/depth limits, preserves exact bytes and digests, withholds incomplete snapshots, rejects links/escapes, and records exclusions or failures without raw host paths. Acquired POM bytes feed M3.1/M3.2; `.java` files remain candidates classified as owned, overlapping or unowned until later decoding. See the [M3.3 contract](docs/architecture/m3-workspace-build-model.md#implemented-slice-m33--safe-filesystem-acquisition-and-candidate-ownership) and [verification evidence](docs/reproducibility/m3-filesystem-acquisition-2026-09-07/README.md).
-
-M3.4 adds neutral exact-classpath contracts and `MavenLocalClasspathProvider`. It resolves independent main/test dependency closures using Maven mediation, scope, exclusion, optional and reactor precedence rules; binds every acquired POM/JAR to exact bytes, digest and portable cache-relative evidence; and preserves missing, unsafe, unsupported, ambiguous or bounded outcomes. The cache reader accepts one explicitly selected standard Maven2 layout and rejects links/escapes and mutable/non-regular inputs, while the embedded model builder has no network, settings, transport, plugin processing or lifecycle execution. Reactor outputs remain explicit requirements rather than fabricated binaries. Dynamic/range versions, relocation and Gradle/split/custom caches remain open. See the [M3.4 contract](docs/architecture/m3-workspace-build-model.md#implemented-slice-m34--passive-exact-classpath-manifests) and [verification evidence](docs/reproducibility/m3-classpath-2026-09-07/README.md).
-
-M3.5 decodes the complete candidate ledger under strict declared or explicit-policy charsets, preserving raw bytes/digests, BOM and LF/CRLF/CR provenance. It passively acquires an explicitly configured Java 8 `rt.jar` or Java 9+ JMOD symbol view with release/vendor/version/digest evidence, and JavaParser can resolve those symbols independently of its Java 21 process. The assembler binds each module/source-set to exactly its decoded sources, analyzed platform, ordered external JARs and explicit reactor-output JARs; missing, mismatched, partial or extra inputs withhold the request. Generated sources and class-directory reactor outputs remain open; the former cross-release `ct.sym` limitation is superseded by M3.7. See the [M3.5 contract](docs/architecture/m3-workspace-build-model.md#implemented-slice-m35--decoded-source-platform-views-and-frontend-inputs) and [verification evidence](docs/reproducibility/m3-frontend-inputs-2026-09-07/README.md).
-
-M3.6 adds the storage-neutral `com.evolution.analysis.evidence` core. It content-addresses capability gaps without circular analysis identity, preserves exact provider-observation references, maps every registered degraded M2/M3 outcome through a versioned mechanism/reason catalog, retains typed evidence requirements and acquisition outcomes, represents provider conflicts explicitly, and adds later evidence through immutable resolution records. Candidate providers never imply authorization and the normalizer performs no I/O or provider execution. M3.8 extends the current catalog/normalizer to `m3.8-v2` / `m3.8` for dependency acquisition while preserving the M3.6 checkpoint identifiers as historical evidence. See the [evidence contract](docs/architecture/evidence-acquisition.md) and [M3.6 verification evidence](docs/reproducibility/m3-capability-gaps-2026-09-08/README.md).
-
-M3.7 adds progressive exact parent/BOM POM resolution in the order supplied/workspace → one selected Maven2 cache → explicitly configured credential-free HTTPS release repositories, with finite passes, counts, bytes and timeouts. Target-declared repositories, redirects, snapshots, settings, credentials, plugins and lifecycles remain inert. Undecided environment profiles now qualify a deterministic inactive baseline instead of erasing unrelated model facts. A newer configured JDK can supply an older requested release through its verified `ct.sym` view.
-
-M3.8 adds `dependency-acquisition-request-v1` / `dependency-acquisition-result-v1`, the `dependency.artifact-cache:m3.8` provider and a bounded Maven classpath-acquisition fixpoint. It resolves exact release POM/JAR requirements through one explicit cache and authorized credential-free HTTPS repositories, validates digests plus secure POM or complete archive content, rejects links/escapes/mutation/redirects/authentication/snapshots, and atomically promotes only verified bytes. Multi-release JARs receive a deterministic target-release class view; manifest `Class-Path` is diagnosed but not expanded. Two isolated-cache Spring PetClinic runs produced byte-identical 20,150,259-byte outputs at `sha256:8806702323d9bc307aef7795bee0b10bdf15e43da65353f75015517b46eb2796`, with all 629 dependency requests accounted for and both source sets analyzed. This completes M3 implementation; [Gate G2 remains withheld](docs/reproducibility/g2-petclinic-check-2026-09-09/README.md) pending independent semantic adjudication. POM-less/non-Maven plans, version ranges, relocation, snapshots, manifest-classpath expansion, generated sources and reactor-output acquisition remain explicit boundaries.
-
-For a Windows sandbox with the user Maven cache, explicitly configure `MAVEN_USER_HOME` and pass `-Dmaven.repo.local=C:/Users/Admin/.m2/repository`. If recompilation reports cache access denial, use the host's supported execution approval. Do not copy caches around a denial. Focused reactor builds use `-pl analyzer-javaparser -am test`; the parent is required by reactor-convergence enforcement.
-
-See [M0 foundation and reproducibility evidence](docs/reproducibility/m0-foundation.md) for pinned versions, checksum provenance, negative enforcement checks, exact environment evidence, and current limitations.
+See [LICENSE](LICENSE).

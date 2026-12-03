@@ -1,73 +1,24 @@
-# Local architecture workbench API
+# Backend Workbench API & Web Server
 
-Operator embeddings can register `PreparedJavaAnalysisRunner` for one exact captured Java context. It consumes an already validated `JavaEvidenceAssembler.Prepared` plus optional protected semantic/compiler bundles; the runner performs no target build and creates no authority keys. Registries that can change supply their current authority-policy identity, checked on dispatch and before publication. The default constructor uses the immutable pinned policy. Saved graph queries support `gaps` arguments with `view` equal to `CURRENT`, `HISTORY` or `ALL`; closed native history remains auditable while genuine provider/Spring gaps continue to qualify the job. This does not register a general native validator or claim root-wide completion.
+Spring-free HTTP workbench server, asynchronous analysis job orchestration, Graph-RAG/MCP (`POST /mcp`), and isolated multi-JDK repair verification.
 
-M8.1 adds asynchronous analysis to the existing query/report API. JDK 21 is required. Analysis reads an explicit source directory, configured JDK and Maven2 cache through passive providers; it never executes the target build or application.
+## Build & Run
 
-Build the standalone runtime using the trusted-module commands in the [CLI build guide](../cli/README.md#build-and-launch). Its shaded JAR also contains the backend launcher and all required adapters. With an existing output directory:
-
-```powershell
-java -Xmx2g -cp cli/target/evo.jar com.evolution.backend.analysis.WorkbenchApiMain C:/sources/application https://example.org/team/application.git "C:/Program Files/Java/jdk-21" 21 C:/Users/me/.m2/repository C:/analysis/graphs 8080 C:/policies/architecture.yaml
-```
-
-The final policy argument is optional (supply the port before it). The output directory must exist and differ from the source root. A nested output directory is excluded from source capture. For a local directory, the launcher records conservative caller-dirty provenance. The server binds only `127.0.0.1` and registers one setup named `local`. Ctrl+C closes server/job resources. Embeddings can register up to 32 named setups, exact Spring configuration evidence and alternative trusted runners.
-
-Workbench uses Maven Central on cache misses by default. Operators can replace the repository list before `-cp`, for example with `'-Devo.workbench.artifactRepositories=https://repo.maven.apache.org/maven2/ https://dl.google.com/dl/android/maven2/'`. Multiple space-separated HTTPS bases must be passed in one JVM argument. This setting applies to all connections managed by that Workbench process. HTTPS requests carry exact artifact coordinates. Choose an operator-controlled mirror when those coordinates require confidential handling. [Artifact policy and durable job behavior](../docs/architecture/m8-analysis-jobs.md#registered-inputs)
+From the repository root (JDK 21 required):
 
 ```powershell
-$base = 'http://127.0.0.1:8080/api/v1'
-Invoke-RestMethod "$base/analysis/setups"
-$job = Invoke-RestMethod "$base/analysis/jobs" -Method Post -ContentType 'application/json' -Body '{"setup":"local","idempotencyKey":"scan-001"}'
-Invoke-RestMethod "$base/analysis/jobs/$($job.data.id)"
-Invoke-RestMethod "$base/analysis/jobs/$($job.data.id)/cancel" -Method Post -ContentType 'application/json' -Body '{}'
-Invoke-RestMethod "$base/analysis/jobs/history" -Method Post -ContentType 'application/json' -Body '{"size":10}'
+.\mvnw.cmd -B -ntp -pl backend -am package -DskipTests
+java -Xms512m -Xmx4g -jar backend/target/evo-workbench.jar --online
 ```
 
-Poll until the job reaches a terminal state. `CANCELLING` means the worker is still draining; it retains its slot. Retry the same key and options to recover the same job after an interrupted HTTP request; use a new key for a new input check. `PARTIAL`, `FAILED`, `CANCELLED` and `TIMED_OUT` cannot be interpreted as clean architecture. Even a `FAILED` analysis may expose a useful diagnostic graph with explicit gaps.
+Open `http://127.0.0.1:8080`.
 
-The durable passive Workbench can return an earlier result after verifying the selected snapshot, build and platform inputs, program bytes and policy. A hit has a `REUSED` event and a `reuse` receipt naming the original job and verification time. The new job refers to the same graph, report and evidence records and retains the original completion state. Unverified inputs, unavailable results and retryable gaps take the normal analysis path. `reuseDecision` records the lookup outcome. Set `"force":true` with a new idempotency key to recompute on the current inputs. The Git connection still verifies the remote capture before lookup.
+### Common Options
 
-When `data.result.graph` is present, `GET /api/v1/graphs/{graph}` supplies the exact contexts and published report IDs. Use the [existing query/report calls](../docs/architecture/m7-query-http-api.md) for inventory, provenance, metrics, findings, witnesses, assessment, visual graphs and policy impact. Supplemental job gaps and original acquisition problems are available with POST `{}` to `/analysis/jobs/{id}/gaps` and `/analysis/jobs/{id}/input-diagnostics`. These pages retain explicit totals/continuations. No policy produces no assessment artifact, rather than a fabricated healthy score.
+- `--online` — enables Online Web App mode (disables local filesystem checkouts, reads public/authenticated Git repositories passively with `--build=off`).
+- `--host <addr>` / `--port <port>` — bind address and port (default `0.0.0.0:8080` in `--online` mode, or `127.0.0.1:8080` for local launches).
+- `--state-dir <dir>` — persistent SQLite/CAS storage directory (default `.evo-online`).
+- `-Devo.workbench.buildMode=off` — enforces passive analysis without executing target repository builds.
+- `EVO_PROJECTION_PROFILE=strict|dfd-export` — switches between direct source-evidenced edges (`strict`) and derived DFD projection edges (`dfd-export`).
 
-The Workbench publishes the canonical graph before preparing the raw page index. The first `/api/v1/graph-pages/{graph}/partitions` request starts preparation and returns HTTP 503 with `PARTITION_INDEX_PREPARING`. Retry the same request to read the completed page. A different graph may return `PARTITION_INDEX_BUSY` while the worker is occupied. History, reuse and graph queries can proceed during preparation. The new job gap store reads the authenticated blocks intersecting each page. Existing graph files and v2/v3 job receipts remain readable.
-
-The API accepts JSON with strict finite limits and same-origin/Host controls. It has no remote authentication or arbitrary path/upload endpoint. The Workbench launcher stores jobs, retry keys, reports and graph files in its configured state directory. Embeddings without durable job storage keep the bounded, process-local history (64 jobs by default); a full queue/history in that mode returns 503. See the [M8.1 contract](../docs/architecture/m8-analysis-jobs.md) and packaged [OpenAPI](src/main/resources/api/openapi.yaml) for states, provenance, cancellation boundaries and exact limits.
-
-The original `com.evolution.backend.query.QueryApiMain <snapshot.json> [port]` remains available for a read-only snapshot server with jobs explicitly disabled.
-
-## Browser workbench
-
-The [M8.3 workbench](../docs/architecture/m8-structure-and-configurations.md) adds Structure breadcrumbs/Back and member/source navigation; Configurations compares captured views with explicit unknown/partial states; Metrics & score exposes canonical definitions, supported scopes and score reasons. Missing policy offers **Configure rules & scoring**, including an editable cycle-check example. Insert an example only into an empty policy field, review it, connect and run again; it is not a complete architecture policy. Missing evidence can still withhold a score.
-
-Recorded Spring worlds/solver examples require an operator-registered `LocalAnalysisRunner.SpringInput`; ordinary local/Git connections do not manufacture configuration-space evidence. Finding actions replay the captured Boolean/world model, not a running Spring application. Graph node/path controls provide keyboard alternatives to the canvas and export exact JSON or a PNG. New generic queries are `children`, `realizations`, `metric-definition`; published findings support `replay` with `identity` and optional Boolean `counterWitness`. Query version is `architecture.query:m8.3-v1`.
-
-In **Rules & findings**, open a finding and choose **Diagnose finding**. The [diagnosis contract](../docs/architecture/demo-finding-diagnosis.md) describes the labeled local replay, clickable source citations, and the reasons a diagnosis may be withheld.
-
-From a validated diagnosis, **Review repair proposal** opens the plan and patch for the registered `client.no-store` fixture. **Download patch** exports the exact bytes recorded in the proposal. The preview shows the proposal as unverified. [Repair proposal contract and fixture walkthrough](../docs/architecture/demo-repair-proposal.md)
-
-**View verification** shows the local PR preview and each check's status. The preview can attach published candidate and negative-control reports by digest. `evo verify-repair` queries the same verifier for CI. [Verification contract and exit codes](../docs/architecture/demo-repair-verification.md)
-
-For **Live model** diagnosis on the pinned fixture, start the offline loopback model and opt in with the three JVM properties in [Step 4](../docs/architecture/demo-live-diagnosis.md). The model selects citations; the backend validates them and renders the explanation from graph evidence.
-
-Open the server root, for example [http://127.0.0.1:8080](http://127.0.0.1:8080). The English workbench reads actual API results and has no demo fallback. Select a registered repository or use **Connect repository** with an absolute local folder or an HTTPS repository URL allowed by the endpoint policy. Optional policy YAML enables actual findings/assessment; without a policy no score is displayed. Choose **Run analysis** to check the current inputs and reuse a matching result when possible. While it checks, a previous result remains available with a label identifying it as unverified against the current inputs. **Run from scratch** requests a full recomputation. Several contexts require an explicit selection before viewing results.
-
-The launcher explicitly enables the opt-in `/api/v1/analysis/connections` adapter; existing embedding constructors keep it disabled. Git 2.53+ captures the pinned full tree into streaming CAS without checkout or target execution. Public HTTPS hosts use checked/pinned endpoints and TLS verification; private access and SSH require explicit operator credentials/host keys. Submodule/LFS closure and typed acquisition requirements remain visible. Total repository size, file count and elapsed time are not admission ceilings. Native configuration/helpers/hooks/proxies/ambient authentication are disabled. See the [M8.4.1 acquisition contract](../docs/architecture/m8-streaming-acquisition.md) for recovery, limits and verification qualifications.
-
-All navigation, graph zoom/fit/export, canonical search/pagination, evidence dialogs, theme and cancellation use real state. Missing Spring evidence, failed/partial analysis and withheld assessments remain visible. The launcher persists job history, connection selections, reports, inventory and graph files. Interrupted accepted work resumes when its setup is restored. Inventory pages and explicit continuation are available through the additive v2 routes in the acquisition contract; the existing visual views still consume the bounded Java semantic projection. Build the latest backend and shaded CLI using the module commands above before launching, so the JAR contains the repaired UI and vendored graph asset.
-
-During analysis, **Build structure preview** reads the already published passive readiness plan. It displays candidate roots, modules and context totals, with unresolved configuration dimensions visible. This preview makes no semantic or policy verdict. The full paged plan remains available under `/api/v2/acquisitions/{revision}/readiness`.
-
-`POST /api/v2/acquisitions/{revision}/readiness` accepts `{section,size,cursor}` for the persisted passive readiness plan. It exposes roots/modules, candidate contexts, pending requirements, recipes, joint compilation groups, selection and unknown dimensions in bounded pages. Analysis binds the readiness digest, retains nested independent roots and preserves healthy-root source results beside a malformed independent POM. Step 3 is accepted at its registered Hyper-V Core MVP build/export scope; this does not qualify arbitrary native semantic methods. Operator composition can use `PreparedJavaAnalysisRunner` for one protected captured context and `PreparedJavaRepositoryRunner` to index selected contexts with separate child snapshots and durable pending frontiers. These runners do not launch target builds or create production validator authority from HTTP requests. See the [M8.4.2 contract](../docs/architecture/m8-build-readiness-planner.md) and [Java evidence contract](../docs/architecture/m8-java-evidence-closure.md).
-
-
-### Registered captured Java replay
-
-`CapturedJavaReader` consumes an operator-selected `registration.json` outside analyzed sources. The canonical record pins a CAS capture handle, content directory, public controller/validator keys, registered methods/tool digests, policy, launch/profile/fence and qualification. Its capture references exact base sources/decoding, readiness/model, platform artifacts, overlay/resolution/correspondence, signed claim envelopes, semantic census and pre/post ledgers with exact closed-producer/revocation sets. No private keys, uploaded class names, mutable target directory or executable recipe are consumed. Existing fixture envelopes are supported only under their PUBLIC_TEST_POLICY_ONLY label.
-
-`CapturedJavaExecution` composes this reader with PreparedJavaAnalysisRunner, jobs, file graph storage, atomic publication and a root coverage index. Each dispatch reauthenticates captured claims and revalidates bytes; immutable previous ledger heads remain referenced by an append-only replay revision. Cancellation and missing/invalid evidence cannot trigger a build. Gap query counts are a checked union of IDs from separate graph-context pages (`ALL_CONTEXT_GAP_VIEW_IDS`); they do not fuse Spring worlds. Query qualifiers and absent exact totals remain explicit. The output separates captured result references from operational job UUID/time bindings. Full graph/publication addresses still retain capture audit bindings.
-
-`java -cp <production-classpath> com.evolution.backend.analysis.CapturedJavaExecution <registered-directory>` is a non-building product entry point. The CLI exposes the same composition as `evo captured-java <registered-directory> --json`. The registration writer accepts already validated acquired inputs through the public typed capture record or an opaque Prepared export; it cannot grant authority. Runtime only verifies existing attestations. These operational bootstrap records do not alter the 17-record Java evidence union or M1 identity preimages.
-
-Verified `java.readiness-requirement` proofs are retained by the reader and forwarded unchanged to both context and root runners. A proof scoped to another selected context must match that exact readiness plan/module scope. Current-byte/policy checks still reopen withdrawn proofs; semantic completion does not follow from readiness closure alone.
-
-The additive `java.evidence.spring-semantic-projection` replays the real Spring engines over verified, typed Java semantic facts for `DEFAULT_SCOPE_TRUTH_NONE`. It retains full component/constructor/plan bodies, condition metadata, native framework tuple, order/UNKNOWN/gaps, work policy and implementation bytes. It runs no frontend/build and never rewrites the original graph or audit. Explicit container scopes/configuration truth and reactor-source inputs currently produce an explicit projection-withheld record; the normal analysis remains available. The registered paired-capture acceptance additionally compares actual product Spring observables and root/current-gap populations, rather than using the additive replay alone as a proxy for the product result.
+The packaged OpenAPI specification is located at [src/main/resources/api/openapi.yaml](src/main/resources/api/openapi.yaml).
