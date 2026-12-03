@@ -1,0 +1,117 @@
+{
+  "schema": "evo.e6-source-lock:v1",
+  "benchmark_index": {
+    "url": "https://github.com/M3SOulu/EMSE2025SAR-Benchmarks",
+    "commit": "bc21234b64f8cf55a181fe8d86a3632fe1234eec"
+  },
+  "ground_truth": {
+    "url": "https://github.com/M3SOulu/EMSE2025SAR-Replication",
+    "commit": "1b8994471e9df0d32e22b31415eead8511078125",
+    "path": "tool_comparison/groundtruth_textual",
+    "tree": "6c2e7f176f2be62137280325cc0aafddf80409ee"
+  },
+  "apps": {
+    "anilallewar/microservices-basics-spring-boot": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-microservices-basics-spring-boot",
+      "commit": "c1b9dc9d6f0346befa04db1b73d9099f5c397d70",
+      "tree": "fae7a0a3139aeb1cb6f4205412ecb15c0decaf2b",
+      "replication_tree": "fae7a0a3139aeb1cb6f4205412ecb15c0decaf2b"
+    },
+    "apssouza22/java-microservice": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-java-microservice",
+      "commit": "69bee7a254c7de565ee3c02d4e5103b6b1b52416",
+      "tree": "da006fa415c5beaafcf9d7904036d32ffe701a96",
+      "replication_tree": "8f571fd78b21a8ea821118b0eeb8e40daa2dc038"
+    },
+    "callistaenterprise/blog-microservices": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-blog-microservices",
+      "commit": "960d822456b1b4475091c0719f1a1c4e63014117",
+      "tree": "70612c0f52c80e0890dd903caea47d223c62966b",
+      "replication_tree": "9e819f29c7d4cc87f8e99c7c24cfc00fe651c562"
+    },
+    "ewolff/microservice": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-microservice",
+      "commit": "84f12d9223e468306e2c0b1243fa803583cba3f0",
+      "tree": "257da0bc782fa48f439377994ef6af3b2b830a9a",
+      "replication_tree": "257da0bc782fa48f439377994ef6af3b2b830a9a"
+    },
+    "ewolff/microservice-kafka": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-microservice-kafka",
+      "commit": "feb567053febae3dc73556f2fc87c424d1e98c35",
+      "tree": "31236ec9e02de4c2980e73cf2dcd7bca591545fe",
+      "replication_tree": "31236ec9e02de4c2980e73cf2dcd7bca591545fe"
+    },
+    "fernandoabcampos/spring-netflix-oss-microservices": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-spring-netflix-oss-microservices",
+      "commit": "cd4c9376069a0ef802859679af76db64656aa6fa",
+      "tree": "55d11278d2aa9272aca76696de8e9963a2a27b32",
+      "replication_tree": "684425cbf5f886dd78ced20efb6916c2015e4148"
+    },
+    "georgwittberger/apache-spring-boot-microservice-example": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-apache-spring-boot-microservice-example",
+      "commit": "7b32618ade84dd75190c3cad6063b6f82fd5dc99",
+      "tree": "368f28644afee79d514dcb4b640b92d1e59b1c18",
+      "replication_tree": "368f28644afee79d514dcb4b640b92d1e59b1c18"
+    },
+    "jferrater/tap-and-eat-microservices": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-Tap-And-Eat-MicroServices",
+      "commit": "458728ab1ff2055da348a478ff150c6132934b0f",
+      "tree": "7764e277e7fd3acd0f885e1365785034f1d7e385",
+      "replication_tree": "e8ecb94ff7f2c9f350a55a7637e899cbfc1fb955"
+    },
+    "koushikkothagal/spring-boot-microservices-workshop": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-spring-boot-microservices-workshop",
+      "commit": "672d73a3b71aed4584d516ac8a102a5a2b12c245",
+      "tree": "fab68db8e3d498041b3fd879cfa58569e4cf2e81",
+      "replication_tree": "3e755f4f542cef2971ec14a1ad78e13eccf422e3"
+    },
+    "mdeket/spring-cloud-movie-recommendation": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-spring-cloud-movie-recommendation",
+      "commit": "7d09c7c5c141fb6a028580868a160ff464f06d9c",
+      "tree": "607f6a1a7705736bc041e258150bdc4a5786b868",
+      "replication_tree": "607f6a1a7705736bc041e258150bdc4a5786b868"
+    },
+    "mudigal-technologies/microservices-sample": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-microservices-sample",
+      "commit": "e8b734c324b55854610ee2bbabbd2abcb6c669ad",
+      "tree": "95ea9c92f2f5069246abee55dfaf9007b19978f3",
+      "replication_tree": "95ea9c92f2f5069246abee55dfaf9007b19978f3"
+    },
+    "piomin/sample-spring-oauth2-microservices": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-sample-spring-oauth2-microservices",
+      "commit": "f15b2f3bca718f9919a2e994eb6b5df310616de2",
+      "tree": "38ebd4a343c36cc593611841cf316900dd5fb7e7",
+      "replication_tree": "38ebd4a343c36cc593611841cf316900dd5fb7e7"
+    },
+    "rohitghatol/spring-boot-microservices": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-spring-boot-microservices",
+      "commit": "46db8e19564ae20cbc2c8fab0325909c37fa5b74",
+      "tree": "0eb983752e9ef32ee798f3524068608b0210252e",
+      "replication_tree": "a057f934e404a6b1112f658b1be4787ed99ac75c"
+    },
+    "shabbirdwd53/springboot-microservice": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-Springboot-Microservice",
+      "commit": "c4aaaeda349f904417ee2cf2f43aff980052229c",
+      "tree": "71502d12604327b5d7f3b7af5fc0144c4c5d6853",
+      "replication_tree": "71502d12604327b5d7f3b7af5fc0144c4c5d6853"
+    },
+    "spring-petclinic/spring-petclinic-microservices": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-spring-petclinic-microservices",
+      "commit": "090b56aa3926e7d99d475257d1e8e156cc4b14a0",
+      "tree": "ca49b4e5ab4e315e46ae0a9c1815386618ed0f5a",
+      "replication_tree": "ca49b4e5ab4e315e46ae0a9c1815386618ed0f5a"
+    },
+    "sqshq/piggymetrics": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-piggymetrics",
+      "commit": "7633844d48c575237a2f6039e63d3088288ad929",
+      "tree": "098b978b5a71b1275ec776621b4c918a5e58b508",
+      "replication_tree": "098b978b5a71b1275ec776621b4c918a5e58b508"
+    },
+    "yidongnan/spring-cloud-netflix-example": {
+      "url": "https://github.com/M3SOulu/EMSE2025SAR-spring-cloud-netflix-example",
+      "commit": "44724b94158c2fba22d20c16331506aa20f35713",
+      "tree": "ca040e825cb841df71d054a1507959831691ee87",
+      "replication_tree": "ca040e825cb841df71d054a1507959831691ee87"
+    }
+  }
+}

@@ -5482,7 +5482,8 @@ public final class ArchitectureQueryApi {
                     var ev = graph.evidence(ref).orElse(null);
                     if (ev == null || ev.canonicalJson().length() > 131_072) continue;
                     if (!"java.declaration".equals(ev.family()) && !"polyglot.source-syntax".equals(ev.family())
-                            && !"spring.endpoint-declaration".equals(ev.family())) {
+                            && !Set.of("spring.endpoint-declaration", "jaxrs.endpoint-declaration",
+                                    "servlet.endpoint-declaration").contains(ev.family())) {
                         continue;
                     }
                     try {

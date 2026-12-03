@@ -147,10 +147,32 @@ public final class RepairVerificationReport {
             String logTail,
             Optional<ContentDigest> captureDigest,
             Optional<ContentDigest> imageDigest,
-            Optional<ContentDigest> inputsDigest) {
+            Optional<ContentDigest> inputsDigest,
+            Optional<Map<String, Object>> jacocoCoverage) {
+        public SandboxEvidence(
+                boolean executed,
+                String isolationMode,
+                String buildTool,
+                List<String> modules,
+                int compileExit,
+                int testExit,
+                int testsRun,
+                int testsFailed,
+                int testsErrors,
+                int classCount,
+                List<CapturedRepairExecution.TestFailure> failingTests,
+                String logTail,
+                Optional<ContentDigest> captureDigest,
+                Optional<ContentDigest> imageDigest,
+                Optional<ContentDigest> inputsDigest) {
+            this(executed, isolationMode, buildTool, modules, compileExit, testExit, testsRun, testsFailed,
+                    testsErrors, classCount, failingTests, logTail, captureDigest, imageDigest, inputsDigest,
+                    Optional.empty());
+        }
         public SandboxEvidence {
             modules = List.copyOf(modules);
             failingTests = List.copyOf(failingTests);
+            jacocoCoverage = jacocoCoverage == null ? Optional.empty() : jacocoCoverage;
         }
     }
 
@@ -758,7 +780,7 @@ public final class RepairVerificationReport {
     private static SandboxEvidence buildSandboxEvidence(Optional<CapturedRepairVerification.IsolatedProof> proof) {
         if (proof.isEmpty()) {
             return new SandboxEvidence(false, "NONE", "none", List.of(), -1, -1, 0, 0, 0, 0,
-                    List.of(), "", Optional.empty(), Optional.empty(), Optional.empty());
+                    List.of(), "", Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         }
         var p = proof.orElseThrow();
         var sanitizedFailures = p.failingTests().stream()
@@ -771,7 +793,8 @@ public final class RepairVerificationReport {
                 : com.evolution.backend.query.llm.LlmTransport.redactSecrets(p.logTail()).text();
         return new SandboxEvidence(true, p.isolationMode(), p.buildTool(), p.modules(),
                 p.compileExit(), p.testExit(), p.testsRun(), p.testsFailed(), p.testsErrors(), p.classCount(),
-                sanitizedFailures, sanitizedLogTail, Optional.of(p.capture()), Optional.of(p.image()), Optional.of(p.inputs()));
+                sanitizedFailures, sanitizedLogTail, Optional.of(p.capture()), Optional.of(p.image()), Optional.of(p.inputs()),
+                p.jacocoCoverage());
     }
 
     private static TrustLabel determineTrustLabel(CapturedRepairVerification.Result verification, boolean hasCandidateGraph) {

@@ -1,231 +1,231 @@
 {
   "schemaVersion": "0.1",
-  "generatedAtUtc": "2026-12-01T16:48:20.526504600Z",
+  "generatedAtUtc": "2026-12-03T09:24:37.558490200Z",
   "javaVersion": "21.0.12.1",
   "javaVendor": "Oracle Corporation",
   "results": {
     "CONFIG_A_SOURCE_AND_JDK": [
       {
         "frontendId": "javaparser-symbolsolver-3.28.2",
-        "elapsedMillis": 658,
+        "elapsedMillis": 1042,
         "diagnostics": [],
         "observations": [
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               51
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.String.trim()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.String.trim()",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               44
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.util.List.get(int)"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.util.List.get(int)",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "UNKNOWN",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "UnsolvedSymbolException: Unsolved symbol : We are unable to find the method declaration corresponding to dependency.process(inferred)",
             "span": [
               15,
               13,
               15,
               41
             ],
-            "diagnostic": "UnsolvedSymbolException: Unsolved symbol in dependency.process(inferred) : dependency",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "dependency.process(inferred)"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "dependency.process(inferred)",
+            "state": "UNRESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "UNKNOWN",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "UnsolvedSymbolException: Unsolved symbol : We are unable to find the method declaration corresponding to optional.optional()",
             "span": [
               16,
               13,
               16,
               32
             ],
-            "diagnostic": "UnsolvedSymbolException: Unsolved symbol in optional.optional() : optional",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "optional.optional()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "optional.optional()",
+            "state": "UNRESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "UNKNOWN",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "UnsolvedSymbolException: Unsolved symbol : We are unable to find the method declaration corresponding to dependency.ping()",
             "span": [
               18,
               37,
               18,
               54
             ],
-            "diagnostic": "UnsolvedSymbolException: Unsolved symbol in dependency.ping() : dependency",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "dependency.ping()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "dependency.ping()",
+            "state": "UNRESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               19,
               13,
               19,
               34
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run()",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               20,
               13,
               20,
               25
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run()",
+            "state": "RESOLVED"
           }
         ]
       },
       {
         "frontendId": "openrewrite-java-8.87.7",
-        "elapsedMillis": 3667,
+        "elapsedMillis": 3087,
         "diagnostics": [],
         "observations": [
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               44
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.util.List.get([int])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.util.List.get([int])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               51
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.String.trim([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.String.trim([])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "UNKNOWN",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "missing OpenRewrite method attribution",
             "span": [
               15,
               13,
               15,
               41
             ],
-            "diagnostic": "missing OpenRewrite method attribution",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "dependency.process(inferred)"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "dependency.process(inferred)",
+            "state": "UNRESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "UNKNOWN",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "missing OpenRewrite method attribution",
             "span": [
               16,
               13,
               16,
               32
             ],
-            "diagnostic": "missing OpenRewrite method attribution",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "optional.optional()"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "optional.optional()",
+            "state": "UNRESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "UNKNOWN",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "missing OpenRewrite method attribution",
             "span": [
               18,
               37,
               18,
               54
             ],
-            "diagnostic": "missing OpenRewrite method attribution",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "dependency.ping()"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "dependency.ping()",
+            "state": "UNRESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               19,
               13,
               19,
               34
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run([])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               20,
               13,
               20,
               25
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run([])",
+            "state": "RESOLVED"
           }
         ]
       }
@@ -233,225 +233,225 @@
     "CONFIG_B_EXACT_COMPILE_CLASSPATH": [
       {
         "frontendId": "javaparser-symbolsolver-3.28.2",
-        "elapsedMillis": 94,
+        "elapsedMillis": 101,
         "diagnostics": [],
         "observations": [
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               51
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.String.trim()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.String.trim()",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               44
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.util.List.get(int)"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.util.List.get(int)",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "DEPENDENCY",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               15,
               13,
               15,
               41
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "DEPENDENCY",
-            "state": "RESOLVED",
-            "target": "external.api.ExternalService.process(java.lang.String)"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "external.api.ExternalService.process(java.lang.String)",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "DEPENDENCY",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               16,
               13,
               16,
               32
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "DEPENDENCY",
-            "state": "RESOLVED",
-            "target": "optional.api.OptionalService.optional()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "optional.api.OptionalService.optional()",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "DEPENDENCY",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               18,
               37,
               18,
               54
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "DEPENDENCY",
-            "state": "RESOLVED",
-            "target": "external.api.ExternalService.ping()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "external.api.ExternalService.ping()",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               19,
               13,
               19,
               34
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run()",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               20,
               13,
               20,
               25
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run()",
+            "state": "RESOLVED"
           }
         ]
       },
       {
         "frontendId": "openrewrite-java-8.87.7",
-        "elapsedMillis": 676,
+        "elapsedMillis": 537,
         "diagnostics": [],
         "observations": [
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               44
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.util.List.get([int])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.util.List.get([int])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               51
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.String.trim([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.String.trim([])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "DEPENDENCY",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               15,
               13,
               15,
               41
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "DEPENDENCY",
-            "state": "RESOLVED",
-            "target": "external.api.ExternalService.process([java.lang.String])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "external.api.ExternalService.process([java.lang.String])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "DEPENDENCY",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               16,
               13,
               16,
               32
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "DEPENDENCY",
-            "state": "RESOLVED",
-            "target": "optional.api.OptionalService.optional([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "optional.api.OptionalService.optional([])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "DEPENDENCY",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               18,
               37,
               18,
               54
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "DEPENDENCY",
-            "state": "RESOLVED",
-            "target": "external.api.ExternalService.ping([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "external.api.ExternalService.ping([])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               19,
               13,
               19,
               34
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run([])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               20,
               13,
               20,
               25
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run([])",
+            "state": "RESOLVED"
           }
         ]
       }
@@ -459,225 +459,225 @@
     "CONFIG_C_CONTROLLED_PARTIAL_CLASSPATH": [
       {
         "frontendId": "javaparser-symbolsolver-3.28.2",
-        "elapsedMillis": 59,
+        "elapsedMillis": 46,
         "diagnostics": [],
         "observations": [
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               51
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.String.trim()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.String.trim()",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               44
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.util.List.get(int)"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.util.List.get(int)",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "DEPENDENCY",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               15,
               13,
               15,
               41
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "DEPENDENCY",
-            "state": "RESOLVED",
-            "target": "external.api.ExternalService.process(java.lang.String)"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "external.api.ExternalService.process(java.lang.String)",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "UNKNOWN",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "UnsolvedSymbolException: Unsolved symbol : We are unable to find the method declaration corresponding to optional.optional()",
             "span": [
               16,
               13,
               16,
               32
             ],
-            "diagnostic": "UnsolvedSymbolException: Unsolved symbol in optional.optional() : optional",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "optional.optional()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "optional.optional()",
+            "state": "UNRESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "DEPENDENCY",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               18,
               37,
               18,
               54
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "DEPENDENCY",
-            "state": "RESOLVED",
-            "target": "external.api.ExternalService.ping()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "external.api.ExternalService.ping()",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               19,
               13,
               19,
               34
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run()",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture/ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               20,
               13,
               20,
               25
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run()"
+            "source": "fixture/ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run()",
+            "state": "RESOLVED"
           }
         ]
       },
       {
         "frontendId": "openrewrite-java-8.87.7",
-        "elapsedMillis": 371,
+        "elapsedMillis": 269,
         "diagnostics": [],
         "observations": [
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               44
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.util.List.get([int])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.util.List.get([int])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               14,
               31,
               14,
               51
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.String.trim([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.String.trim([])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "DEPENDENCY",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               15,
               13,
               15,
               41
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "DEPENDENCY",
-            "state": "RESOLVED",
-            "target": "external.api.ExternalService.process([java.lang.String])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "external.api.ExternalService.process([java.lang.String])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "UNKNOWN",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "missing OpenRewrite method attribution",
             "span": [
               16,
               13,
               16,
               32
             ],
-            "diagnostic": "missing OpenRewrite method attribution",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "UNKNOWN",
-            "state": "UNRESOLVED",
-            "target": "optional.optional()"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "optional.optional()",
+            "state": "UNRESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "DEPENDENCY",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               18,
               37,
               18,
               54
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "DEPENDENCY",
-            "state": "RESOLVED",
-            "target": "external.api.ExternalService.ping([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "external.api.ExternalService.ping([])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               19,
               13,
               19,
               34
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run([])",
+            "state": "RESOLVED"
           },
           {
-            "category": "CALLS",
-            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "origin": "JDK",
+            "sourceFile": "fixture/ArchitectureFixture.java",
+            "diagnostic": "",
             "span": [
               20,
               13,
               20,
               25
             ],
-            "diagnostic": "",
-            "sourceFile": "fixture/ArchitectureFixture.java",
-            "origin": "JDK",
-            "state": "RESOLVED",
-            "target": "java.lang.Runnable.run([])"
+            "source": "fixture\\ArchitectureFixture.java#call-site",
+            "category": "CALLS",
+            "target": "java.lang.Runnable.run([])",
+            "state": "RESOLVED"
           }
         ]
       }

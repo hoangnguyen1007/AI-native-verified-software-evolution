@@ -34,6 +34,7 @@ public final class GraphBinaryCache {
     private static final int FORMAT_VERSION_V1 = 1;
     private static final int FORMAT_VERSION_V2 = 2;
     public static final int EVOGBIN2_VERSION = 2;
+    public static final int MAX_EVOGBIN2_LEAF_BYTES = 1024 * 1024 * 1024;
     public static final String CROSS_CONTEXT_PARTITION_KEY = "__cross_context__";
     private static final byte LEAF_TYPE_CONTEXT = 1;
     private static final byte LEAF_TYPE_CROSS_CONTEXT = 2;
@@ -1305,7 +1306,8 @@ public final class GraphBinaryCache {
         for (int i = 0; i < sortedDigests.size(); i++) digestIdx.put(sortedDigests.get(i), i);
 
         try {
-            var rawOut = new ByteArrayOutputStream(Math.max(256, evRows.size() * 96 + nodes.size() * 24 + edges.size() * 32));
+            var rawOut = new DirectByteArrayOutputStream(
+                    Math.max(256, evRows.size() * 96 + nodes.size() * 24 + edges.size() * 32));
             rawOut.write(LEAF_TYPE_CONTEXT);
             writeSortedTables(rawOut, sortedStrings, sortedDigests);
 
@@ -1342,11 +1344,11 @@ public final class GraphBinaryCache {
                 writeEncodedEdge(rawOut, e, false, stringIdx, digestIdx);
             }
 
-            byte[] uncompressed = rawOut.toByteArray();
-            ContentDigest leafHash = ContentDigest.sha256(uncompressed);
-            byte[] compressed = deflateDeterministic(uncompressed);
+            int rawLen = rawOut.length();
+            ContentDigest leafHash = sha256Slice(rawOut.buffer(), rawLen);
+            byte[] compressed = deflateDeterministic(rawOut.buffer(), rawLen);
             List<GapOccurrence> gaps = extractGapOccurrences(nodes, evById);
-            return new MerkleLeaf(ctx.identity(), leafHash, uncompressed.length, compressed.length, compressed,
+            return new MerkleLeaf(ctx.identity(), leafHash, rawLen, compressed.length, compressed,
                     nodes.size(), edges.size(), evRows.size(), gaps);
         } catch (IOException impossible) {
             throw new IllegalStateException(impossible);
@@ -1442,7 +1444,7 @@ public final class GraphBinaryCache {
         for (int i = 0; i < sortedDigests.size(); i++) digestIdx.put(sortedDigests.get(i), i);
 
         try {
-            var rawOut = new ByteArrayOutputStream(Math.max(64, edges.size() * 32 + evRows.size() * 64));
+            var rawOut = new DirectByteArrayOutputStream(Math.max(64, edges.size() * 32 + evRows.size() * 64));
             rawOut.write(LEAF_TYPE_CROSS_CONTEXT);
             writeSortedTables(rawOut, sortedStrings, sortedDigests);
             writeVarInt(rawOut, evRows.size());
@@ -1455,10 +1457,10 @@ public final class GraphBinaryCache {
             for (var e : edges) {
                 writeEncodedEdge(rawOut, e, true, stringIdx, digestIdx);
             }
-            byte[] uncompressed = rawOut.toByteArray();
-            ContentDigest leafHash = ContentDigest.sha256(uncompressed);
-            byte[] compressed = deflateDeterministic(uncompressed);
-            return new MerkleLeaf(CROSS_CONTEXT_PARTITION_KEY, leafHash, uncompressed.length, compressed.length,
+            int rawLen = rawOut.length();
+            ContentDigest leafHash = sha256Slice(rawOut.buffer(), rawLen);
+            byte[] compressed = deflateDeterministic(rawOut.buffer(), rawLen);
+            return new MerkleLeaf(CROSS_CONTEXT_PARTITION_KEY, leafHash, rawLen, compressed.length,
                     compressed, 0, edges.size(), evRows.size(), List.of());
         } catch (IOException impossible) {
             throw new IllegalStateException(impossible);
@@ -1637,6 +1639,65 @@ public final class GraphBinaryCache {
         return new DecodedEvogbin2(restored, recomputedRoot, contextHashes, crossHash, recomputedSummary);
     }
 
+    /**
+     * Decodes and Merkle-authenticates an already-assembled {@link MerkleDecomposition} directly
+     * from its verified leaves without serializing/copying an intermediate monolithic EVOGBIN2 buffer.
+     */
+    public static DecodedEvogbin2 decodeMerkleDecomposition(MerkleDecomposition decomp) throws IOException {
+        Objects.requireNonNull(decomp, "decomp");
+        SnapshotIdentity snapshot = decomp.snapshot();
+        var contexts = new ArrayList<KnowledgeGraph.Context>(decomp.contextLeaves().size());
+        var nodes = new ArrayList<KnowledgeGraph.Node>();
+        var edges = new ArrayList<KnowledgeGraph.Edge>();
+        var evidenceById = new TreeMap<ContentDigest, GraphEvidence>();
+        var contextHashes = new TreeMap<String, ContentDigest>();
+        var allGaps = new ArrayList<GapOccurrence>();
+
+        String prevCtx = null;
+        for (var entry : decomp.contextLeaves().entrySet()) {
+            String ctxId = entry.getKey();
+            if (prevCtx != null && prevCtx.compareTo(ctxId) >= 0) {
+                throw new IOException("EVOGBIN2_NONCANONICAL_CONTEXT_ORDER");
+            }
+            prevCtx = ctxId;
+            MerkleLeaf leaf = entry.getValue();
+            ContextPartitionData part = decodeContextLeaf(leaf, snapshot);
+            if (!part.context().identity().equals(ctxId)) {
+                throw new IOException("EVOGBIN2_CONTEXT_ID_MISMATCH");
+            }
+            contexts.add(part.context());
+            nodes.addAll(part.nodes());
+            edges.addAll(part.intraContextEdges());
+            var localEvById = new HashMap<ContentDigest, GraphEvidence>(hashCapacity(part.evidence().size()));
+            for (var ev : part.evidence()) {
+                localEvById.put(ev.identity(), ev);
+                evidenceById.putIfAbsent(ev.identity(), ev);
+            }
+            allGaps.addAll(extractGapOccurrences(part.nodes(), localEvById));
+            contextHashes.put(ctxId, leaf.leafHash());
+        }
+
+        MerkleLeaf crossLeaf = decomp.crossContextLeaf();
+        CrossContextPartitionData cross = decodeCrossContextLeaf(crossLeaf);
+        edges.addAll(cross.crossContextEdges());
+        for (var ev : cross.evidence()) {
+            evidenceById.putIfAbsent(ev.identity(), ev);
+        }
+
+        CapabilitySummary recomputedSummary = computeCapabilitySummary(allGaps);
+        if (!recomputedSummary.equals(decomp.capabilitySummary())) {
+            throw new IOException("EVOGBIN2_CAPABILITY_SUMMARY_MISMATCH");
+        }
+        ContentDigest crossHash = crossLeaf.leafHash();
+        ContentDigest recomputedRoot = computeMerkleRoot(contextHashes, crossHash, recomputedSummary.digest());
+        if (!recomputedRoot.equals(decomp.merkleGraphIdentity())) {
+            throw new IOException("EVOGBIN2_MERKLE_ROOT_MISMATCH");
+        }
+
+        var restored = new KnowledgeGraph(snapshot, contexts, nodes, edges, List.copyOf(evidenceById.values()));
+        return new DecodedEvogbin2(restored, recomputedRoot, contextHashes, crossHash, recomputedSummary);
+    }
+
     /** Lazily materializes the exact canonical {@code .graph.json} document from EVOGBIN2 bytes for audit. */
     public static KnowledgeGraph materializeCanonicalJson(byte[] evogbin2Bytes, Writer out) throws IOException {
         Objects.requireNonNull(out, "out");
@@ -1793,11 +1854,15 @@ public final class GraphBinaryCache {
     }
 
     static byte[] deflateDeterministic(byte[] raw) {
+        return deflateDeterministic(raw, raw.length);
+    }
+
+    static byte[] deflateDeterministic(byte[] raw, int length) {
         var deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true);
         try {
-            deflater.setInput(raw);
+            deflater.setInput(raw, 0, length);
             deflater.finish();
-            byte[] buf = new byte[Math.max(64, raw.length / 2 + 64)];
+            byte[] buf = new byte[Math.max(64, Math.min(length / 2 + 64, 16 * 1024 * 1024))];
             int total = 0;
             while (!deflater.finished()) {
                 if (total == buf.length) {
@@ -1813,8 +1878,32 @@ public final class GraphBinaryCache {
         }
     }
 
+    private static ContentDigest sha256Slice(byte[] buf, int length) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(buf, 0, length);
+            return new ContentDigest("sha256:" + HexFormat.of().formatHex(md.digest()));
+        } catch (NoSuchAlgorithmException impossible) {
+            throw new IllegalStateException(impossible);
+        }
+    }
+
+    private static final class DirectByteArrayOutputStream extends ByteArrayOutputStream {
+        DirectByteArrayOutputStream(int initialCapacity) {
+            super(initialCapacity);
+        }
+
+        byte[] buffer() {
+            return buf;
+        }
+
+        int length() {
+            return count;
+        }
+    }
+
     static byte[] inflateDeterministic(byte[] compressed, int expectedUncompressedLen) throws IOException {
-        if (expectedUncompressedLen < 0 || expectedUncompressedLen > 256 * 1024 * 1024) {
+        if (expectedUncompressedLen < 0 || expectedUncompressedLen > MAX_EVOGBIN2_LEAF_BYTES) {
             throw new IOException("EVOGBIN2_INVALID_UNCOMPRESSED_LEN:" + expectedUncompressedLen);
         }
         var inflater = new Inflater(true);
@@ -1913,7 +2002,7 @@ public final class GraphBinaryCache {
     }
 
     static byte[] readExactBytes(InputStream in, int length) throws IOException {
-        if (length < 0 || length > 256 * 1024 * 1024) throw new IOException("EVOGBIN2_INVALID_BYTE_LEN:" + length);
+        if (length < 0 || length > MAX_EVOGBIN2_LEAF_BYTES) throw new IOException("EVOGBIN2_INVALID_BYTE_LEN:" + length);
         byte[] bytes = in.readNBytes(length);
         if (bytes.length != length) throw new EOFException("EVOGBIN2_UNEXPECTED_EOF");
         return bytes;

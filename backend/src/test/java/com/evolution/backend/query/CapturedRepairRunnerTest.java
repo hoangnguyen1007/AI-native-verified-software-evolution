@@ -116,10 +116,26 @@ final class CapturedRepairRunnerTest {
                 Optional.of("com.acme.alpha.AlphaServiceTest"),
                 Optional.of("mod-alpha,mod-beta"));
         assertTrue(cmd.contains("--m2-readonly-mount"));
+        assertTrue(cmd.contains("--prebuilt-image"));
+        assertTrue(cmd.contains("auto"));
+        assertTrue(cmd.contains("--collect-jacoco"));
         assertTrue(cmd.contains("--selected-tests"));
         assertTrue(cmd.contains("com.acme.alpha.AlphaServiceTest"));
         assertTrue(cmd.contains("--selected-modules"));
         assertTrue(cmd.contains("mod-alpha,mod-beta"));
+
+        var autoCfg = new CapturedRepairRunner.Config(
+                "python3", Optional.empty(), "auto",
+                Optional.of(temp.resolve("apache-maven.zip")), Optional.of(temp.resolve("m2-repo")),
+                Optional.empty(), Optional.empty(), Optional.empty(),
+                false, temp.resolve("work"), Duration.ofMinutes(5),
+                CapturedRepairRunner.IsolationMode.DOCKER_HARDENED_CONTAINER,
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), true);
+        var autoCmd = CapturedRepairRunner.buildCommand(
+                temp.resolve("run.py"), temp.resolve("repo"), temp.resolve("proposal.json"),
+                temp.resolve("verification.json"), temp.resolve("out"), autoCfg);
+        assertTrue(autoCmd.contains("--prebuilt-image"));
+        assertTrue(autoCmd.contains("--collect-jacoco"));
 
         assertThrows(IllegalArgumentException.class, () -> CapturedRepairRunner.buildCommand(
                 temp.resolve("run.py"), temp.resolve("repo"), temp.resolve("proposal.json"),

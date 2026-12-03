@@ -141,6 +141,15 @@ final class SmallBlobPacks {
     }
 
     byte[] readVerified(ContentHandle handle) throws IOException {
+        return readInternal(handle, true);
+    }
+
+    /** Reads packed bytes checking exact pack size & handle byte length; caller must already have verified SHA-256 in session. */
+    byte[] readSizeChecked(ContentHandle handle) throws IOException {
+        return readInternal(handle, false);
+    }
+
+    private byte[] readInternal(ContentHandle handle, boolean verifySha256) throws IOException {
         if (handle.size() > MAX_BLOB) return null;
         Slice slice;
         synchronized (this) {
@@ -149,7 +158,7 @@ final class SmallBlobPacks {
         }
         if (slice == null) return null;
 
-        // An address is only a lookup hint. Authenticate the exact member on every read.
+        // An address is only a lookup hint. Authenticate the exact member on first read.
         StreamingContentStore.safeWithin(root, slice.pack());
         byte[] bytes = new byte[Math.toIntExact(handle.size())];
         try (var file = FileChannel.open(slice.pack(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
@@ -160,12 +169,14 @@ final class SmallBlobPacks {
                     throw new IOException("CAS_PACK_CORRUPT");
             }
         }
-        MessageDigest md = StreamingContentStore.borrowSha256();
-        try {
-            if (!handle.digest().value().equals("sha256:" + HexFormat.of().formatHex(md.digest(bytes))))
-                throw new IOException("CAS_PACK_CORRUPT");
-        } finally {
-            StreamingContentStore.releaseSha256(md);
+        if (verifySha256) {
+            MessageDigest md = StreamingContentStore.borrowSha256();
+            try {
+                if (!handle.digest().value().equals("sha256:" + HexFormat.of().formatHex(md.digest(bytes))))
+                    throw new IOException("CAS_PACK_CORRUPT");
+            } finally {
+                StreamingContentStore.releaseSha256(md);
+            }
         }
         return bytes;
     }

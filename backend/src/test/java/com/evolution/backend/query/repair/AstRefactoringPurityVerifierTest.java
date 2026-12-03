@@ -1259,4 +1259,75 @@ class AstRefactoringPurityVerifierTest {
         assertTrue(txRes.outOfScopeMutations().stream().anyMatch(m -> m.contains("TxService.Inner#sibling")),
                 () -> "Expected nested Inner#sibling mutation caught cleanly, got: " + txRes.outOfScopeMutations());
     }
+
+    @Test
+    void interfaceAbstractAndNativeBodylessMethodsAreNotFlaggedAsHollowStubs() {
+        var ifaceCu = com.github.javaparser.StaticJavaParser.parse("""
+                package com.acme.demo;
+                public interface OrderRoutingServicePort {
+                    String submitOrder(String orderId, long amountCents);
+                    default int ping() { return 1; }
+                }
+                """);
+        var ifaceMethod = ifaceCu.findFirst(com.github.javaparser.ast.body.MethodDeclaration.class,
+                m -> "submitOrder".equals(m.getNameAsString())).orElseThrow();
+        assertFalse(AstRefactoringPurityVerifier.isHollowStubMethod(ifaceMethod),
+                "Interface method declarations have no body by Java syntax and must not be flagged as HOLLOW_STUB");
+
+        var abstractCu = com.github.javaparser.StaticJavaParser.parse("""
+                package com.acme.demo;
+                public abstract class AbstractHandler {
+                    public abstract void handle(String id);
+                    protected static native void nativeHook();
+                }
+                """);
+        for (var md : abstractCu.findAll(com.github.javaparser.ast.body.MethodDeclaration.class)) {
+            assertFalse(AstRefactoringPurityVerifier.isHollowStubMethod(md),
+                    "Abstract/native bodyless declarations must not be flagged as HOLLOW_STUB: " + md.getNameAsString());
+        }
+
+        String callerPath = "src/main/java/com/acme/demo/OrderRoutingController.java";
+        String targetPath = "src/main/java/com/acme/demo/OrderRoutingService.java";
+        String portPath = "src/main/java/com/acme/demo/OrderRoutingServicePort.java";
+        String callerBefore = """
+                package com.acme.demo;
+                public class OrderRoutingController {
+                    private final OrderRoutingService service;
+                    public OrderRoutingController(OrderRoutingService service) { this.service = service; }
+                    public String submit(String id, long cents) { return service.submitOrder(id, cents); }
+                }
+                """;
+        String targetBefore = """
+                package com.acme.demo;
+                public class OrderRoutingService {
+                    public String submitOrder(String orderId, long amountCents) { return orderId + ":" + amountCents; }
+                }
+                """;
+        String portAfter = """
+                package com.acme.demo;
+                public interface OrderRoutingServicePort {
+                    String submitOrder(String orderId, long amountCents);
+                }
+                """;
+        String callerAfter = """
+                package com.acme.demo;
+                public class OrderRoutingController {
+                    private final OrderRoutingServicePort service;
+                    public OrderRoutingController(OrderRoutingServicePort service) { this.service = service; }
+                    public String submit(String id, long cents) { return service.submitOrder(id, cents); }
+                }
+                """;
+        String targetAfter = """
+                package com.acme.demo;
+                public class OrderRoutingService implements OrderRoutingServicePort {
+                    public String submitOrder(String orderId, long amountCents) { return orderId + ":" + amountCents; }
+                }
+                """;
+        var sccRes = AstRefactoringPurityVerifier.verify(
+                AstRefactoringPurityVerifier.RefactoringSpec.breakSccCycle(callerPath, portPath, Set.of("submitOrder")),
+                Map.of(callerPath, callerBefore, targetPath, targetBefore),
+                Map.of(portPath, portAfter, callerPath, callerAfter, targetPath, targetAfter));
+        assertTrue(sccRes.passed(), () -> "BREAK_SCC_CYCLE interface extraction must pass purity verification: " + sccRes);
+        assertFalse(sccRes.hollowStubDetected());
+    }
 }

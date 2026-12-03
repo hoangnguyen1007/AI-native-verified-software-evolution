@@ -20,12 +20,9 @@ import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
- * Milestone M4E: Formal Empirical Adjudication and Acceptance Test Suite for Gate G3.
- * Evaluates the UniversalArchitecturePipeline across all 4 corpus layers (L0 Microfixtures,
- * L1 Interactions, L2 Representative Cohorts, L3 Adversarial Envelopes) in strict adherence to:
- * - AGENTS.md Invariants: Execution Safety, Zero Hallucination, Closed Denominator, Deterministic Replay.
- * - docs/research/m4-universal-v2-evaluation.md (Protocol, Denominators, Metrics, >= 99% Target).
- * - docs/research/m4-universal-v2-l2-cohort.md (The 7 Registered Representative Archetypes).
+ * Formal empirical adjudication and acceptance suite across 4 corpus layers
+ * (microfixtures, interactions, representative cohorts, and adversarial envelopes),
+ * enforcing execution safety, zero hallucination, closed denominators, and deterministic replay.
  */
 public class UniversalArchitectureM4EAdjudicationTest {
 

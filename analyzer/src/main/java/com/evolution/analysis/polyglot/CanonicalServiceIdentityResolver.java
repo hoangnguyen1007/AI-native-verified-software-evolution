@@ -27,6 +27,7 @@ public final class CanonicalServiceIdentityResolver {
         AGGREGATOR,
         DEPLOYABLE_BUILD_COMPONENT,
         SERVICE_COMPONENT,
+        OBSERVABILITY_COMPONENT,
         SHARED_LIBRARY_MODULE,
         TEST_ONLY_MODULE
     }
@@ -246,6 +247,35 @@ public final class CanonicalServiceIdentityResolver {
         return nodeId != null && dockerfileNodeIds.contains(nodeId);
     }
 
+    private boolean isSameLayerDistinctInfra(String candidateNodeId, DeclarationSignal signal) {
+        if (candidateNodeId == null) {
+            return false;
+        }
+        String norm = signal.normName() == null ? "" : signal.normName();
+        String existingName = canonicalNameByNodeId.getOrDefault(candidateNodeId, "");
+        String strippedNorm = stripSharedPrefix(norm, sharedDeclPrefix);
+        boolean differentName = !norm.isEmpty() && !existingName.isEmpty()
+                && !existingName.equals(norm) && !existingName.equals(strippedNorm);
+        if (codeBuildNodeIds.contains(candidateNodeId)) {
+            if (!signal.infraImageOrName() || !differentName) {
+                return false;
+            }
+            // Merge a single non-hyphenated Compose infra declaration (e.g. mongodb -> build: ./mongo)
+            // when the build dir has not yet been claimed by another declaration in the same layer,
+            // while keeping multi-instance hyphenated Compose datastores separate.
+            if (signal.layer() != null && !hasLayer(candidateNodeId, signal.layer())
+                    && !norm.contains("-")
+                    && (norm.startsWith(existingName) || existingName.startsWith(norm))) {
+                return false;
+            }
+            return true;
+        }
+        if (signal.layer() == null || !hasLayer(candidateNodeId, signal.layer())) {
+            return false;
+        }
+        return differentName;
+    }
+
     /**
      * Resolves a declarative workload (Compose / K8s / Proxy) against registered logical services
      * using O(1) indexed signals: {@code buildContextDir | dockerfilePath | exactName |
@@ -256,14 +286,15 @@ public final class CanonicalServiceIdentityResolver {
             return Optional.empty();
         }
         // 1. Build context directory (exact, enclosing parent, or unique basename)
+        // Guard against collapsing distinct same-layer infra instances sharing a generic Dockerfile dir (e.g. build: ./db).
         if (signal.buildContextDir() != null && !signal.buildContextDir().isEmpty()) {
             String byDir = resolveNearestDir(signal.buildContextDir(), nodeIdByDir);
-            if (byDir != null) {
+            if (byDir != null && !isSameLayerDistinctInfra(byDir, signal)) {
                 return Optional.of(byDir);
             }
             if (!signal.buildContextDir().contains("/")) {
                 String byBase = getUnique(uniqueNodeIdByDirBase, normalizeName(signal.buildContextDir()));
-                if (byBase != null) {
+                if (byBase != null && !isSameLayerDistinctInfra(byBase, signal)) {
                     return Optional.of(byBase);
                 }
             }
@@ -272,7 +303,7 @@ public final class CanonicalServiceIdentityResolver {
         if (signal.dockerfilePath() != null && !signal.dockerfilePath().isEmpty()) {
             String dfDir = parentDirOf(signal.dockerfilePath());
             String byDf = resolveNearestDir(dfDir.isEmpty() ? signal.dockerfilePath() : dfDir, nodeIdByDockerfileDir);
-            if (byDf != null) {
+            if (byDf != null && !isSameLayerDistinctInfra(byDf, signal)) {
                 return Optional.of(byDf);
             }
         }
@@ -299,8 +330,10 @@ public final class CanonicalServiceIdentityResolver {
             if (byImgNode != null && signal.layer() != null && !hasLayer(byImgNode, signal.layer())) {
                 String existingName = canonicalNameByNodeId.getOrDefault(byImgNode, "");
                 String strippedNorm = stripSharedPrefix(norm, sharedDeclPrefix);
-                if (existingName.equals(norm) || existingName.equals(strippedNorm)
-                        || norm.endsWith("-" + existingName) || existingName.endsWith("-" + norm)) {
+                boolean exactMatch = existingName.equals(norm) || existingName.equals(strippedNorm);
+                boolean suffixMatch = !signal.infraImageOrName()
+                        && (norm.endsWith("-" + existingName) || existingName.endsWith("-" + norm));
+                if (exactMatch || suffixMatch) {
                     return Optional.of(byImgNode);
                 }
             }
@@ -516,7 +549,9 @@ public final class CanonicalServiceIdentityResolver {
         String best = "";
         int bestCount = 0;
         for (var e : counts.entrySet()) {
-            if (e.getValue() >= 2 && (e.getValue() > bestCount
+            boolean qualifies = (e.getValue() >= 3 || (unique.size() == 2 && e.getValue() == 2))
+                    && e.getValue() * 2 >= unique.size();
+            if (qualifies && (e.getValue() > bestCount
                     || (e.getValue() == bestCount && e.getKey().length() > best.length()))) {
                 best = e.getKey();
                 bestCount = e.getValue();

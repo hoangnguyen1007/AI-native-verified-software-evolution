@@ -23,6 +23,7 @@ import java.io.IOException;
  * connections.
  */
 public final class WorkbenchApiMain {
+    private static final System.Logger LOG = System.getLogger(WorkbenchApiMain.class.getName());
     static final int MAX_CAS_READ_BYTES = 16 * 1024 * 1024;
 
     static Optional<byte[]> readBoundedCasContent(
@@ -914,8 +915,10 @@ public final class WorkbenchApiMain {
                     manifestCache.put(id, merkleManifest.orElseThrow());
                     return merkleManifest;
                 }
-            } catch (IOException | RuntimeException ignored) {
-                /* Fall through to full load if legacy JSON exists. */
+            } catch (IOException | RuntimeException failure) {
+                LOG.log(System.Logger.Level.WARNING,
+                        "EVOGBIN2 manifest load failed for {0} ({1}: {2})",
+                        id.value(), failure.getClass().getSimpleName(), failure.getMessage());
             }
             if (!hasLegacyJson) {
                 return Optional.empty();

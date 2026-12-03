@@ -31,7 +31,11 @@ public final class CapturedRepairVerification {
             "RULE_COVERAGE_UNPROVED", "ROUTE_TRUTH_UNPROVED", "ROUTE_REGION_UNPROVED",
             "RULE_PROJECTION_UNAVAILABLE", "EXPECTED_CENSUS_UNAVAILABLE", "COVERAGE_UNPROVED",
             "SUBJECT_COVERAGE_UNPROVED", "ROUTE_CORRESPONDENCE_UNPROVED",
-            "PROFILE_UNPROVED", "REPORT_SCOPE_UNPROVED", "CONTEXT_UNAVAILABLE");
+            "PROFILE_UNPROVED", "REPORT_SCOPE_UNPROVED", "CONTEXT_UNAVAILABLE",
+            "DOMAIN_CORRESPONDENCE_UNPROVED", "REGISTRATION_ORDER_UNPROVED",
+            "REGION_COVERAGE_UNPROVED", "FACT_CORRESPONDENCE_UNPROVED",
+            "LINEAGE_UNPROVED", "CONTEXT_CORRESPONDENCE_UNPROVED",
+            "POLICY_NAMESPACE_UNPROVED", "RULE_DENOMINATOR_UNAVAILABLE");
 
     public enum Verdict { VERIFIED, UNVERIFIED, REJECTED }
     public enum Status { PASSED, FAILED, NOT_RUN, INCONCLUSIVE }
@@ -52,19 +56,20 @@ public final class CapturedRepairVerification {
                                 int testsErrors, ContentDigest classCensusDigest, int classCount, List<String> checks,
                                 String isolationMode, List<CapturedRepairExecution.TestFailure> failingTests, String logTail,
                                 Optional<CapturedRepairExecution.BehavioralDiffCapture> behavioralDiff,
-                                boolean testsSkipped) {
+                                boolean testsSkipped,
+                                Optional<Map<String, Object>> jacocoCoverage) {
         public IsolatedProof(ContentDigest capture, ContentDigest image, ContentDigest inputs, String buildTool,
                              List<String> modules, int compileExit, int testExit, int testsRun, int testsFailed,
                              int testsErrors, ContentDigest classCensusDigest, int classCount, List<String> checks) {
             this(capture, image, inputs, buildTool, modules, compileExit, testExit, testsRun, testsFailed,
-                    testsErrors, classCensusDigest, classCount, checks, "QEMU_IN_DOCKER", List.of(), "", Optional.empty(), false);
+                    testsErrors, classCensusDigest, classCount, checks, "QEMU_IN_DOCKER", List.of(), "", Optional.empty(), false, Optional.empty());
         }
         public IsolatedProof(ContentDigest capture, ContentDigest image, ContentDigest inputs, String buildTool,
                              List<String> modules, int compileExit, int testExit, int testsRun, int testsFailed,
                              int testsErrors, ContentDigest classCensusDigest, int classCount, List<String> checks,
                              String isolationMode, List<CapturedRepairExecution.TestFailure> failingTests, String logTail) {
             this(capture, image, inputs, buildTool, modules, compileExit, testExit, testsRun, testsFailed,
-                    testsErrors, classCensusDigest, classCount, checks, isolationMode, failingTests, logTail, Optional.empty(), false);
+                    testsErrors, classCensusDigest, classCount, checks, isolationMode, failingTests, logTail, Optional.empty(), false, Optional.empty());
         }
         public IsolatedProof(ContentDigest capture, ContentDigest image, ContentDigest inputs, String buildTool,
                              List<String> modules, int compileExit, int testExit, int testsRun, int testsFailed,
@@ -72,7 +77,16 @@ public final class CapturedRepairVerification {
                              String isolationMode, List<CapturedRepairExecution.TestFailure> failingTests, String logTail,
                              Optional<CapturedRepairExecution.BehavioralDiffCapture> behavioralDiff) {
             this(capture, image, inputs, buildTool, modules, compileExit, testExit, testsRun, testsFailed,
-                    testsErrors, classCensusDigest, classCount, checks, isolationMode, failingTests, logTail, behavioralDiff, false);
+                    testsErrors, classCensusDigest, classCount, checks, isolationMode, failingTests, logTail, behavioralDiff, false, Optional.empty());
+        }
+        public IsolatedProof(ContentDigest capture, ContentDigest image, ContentDigest inputs, String buildTool,
+                             List<String> modules, int compileExit, int testExit, int testsRun, int testsFailed,
+                             int testsErrors, ContentDigest classCensusDigest, int classCount, List<String> checks,
+                             String isolationMode, List<CapturedRepairExecution.TestFailure> failingTests, String logTail,
+                             Optional<CapturedRepairExecution.BehavioralDiffCapture> behavioralDiff,
+                             boolean testsSkipped) {
+            this(capture, image, inputs, buildTool, modules, compileExit, testExit, testsRun, testsFailed,
+                    testsErrors, classCensusDigest, classCount, checks, isolationMode, failingTests, logTail, behavioralDiff, testsSkipped, Optional.empty());
         }
     }
     public record Result(String version, Verdict verdict, ContentDigest proposal, ContentDigest planIdentity, Plan plan,
@@ -217,8 +231,11 @@ public final class CapturedRepairVerification {
         var candidateSnapshot = intact
                 ? RepositorySnapshotOf(baselineTree.repository(), baselineTree.revision(), candidateFiles)
                 : value.baseline().snapshot();
-        var controlSnapshot = intact
-                ? RepositorySnapshotOf(baselineTree.repository(), baselineTree.revision(), applyControl(baselineTree.files(), edits.getFirst(), baseline))
+        var controlEdit = edits.stream()
+                .filter(e -> !CapturedRepair.ABSENT_DIGEST.equals(e.before()))
+                .findFirst();
+        var controlSnapshot = (intact && controlEdit.isPresent())
+                ? RepositorySnapshotOf(baselineTree.repository(), baselineTree.revision(), applyControl(baselineTree.files(), controlEdit.orElseThrow(), baseline))
                 : value.baseline().snapshot();
         var modules = affectedModules(value.edits(), baseline);
         var requiredChecks = List.of("baseline-and-patch", "candidate-compile", "candidate-test", "candidate-finding");
@@ -262,7 +279,7 @@ public final class CapturedRepairVerification {
         var isolatedView = vmProof.map(p -> new IsolatedProof(p.capture(), p.image(), p.inputs(), p.buildTool(),
                 p.modules(), p.compileExit(), p.testExit(), p.testsRun(), p.testsFailed(), p.testsErrors(),
                 p.classCensusDigest(), p.classCensus().classCount(), p.checks(),
-                p.isolationMode(), p.failingTests(), p.logTail(), p.behavioralDiff(), p.testsSkipped()));
+                p.isolationMode(), p.failingTests(), p.logTail(), p.behavioralDiff(), p.testsSkipped(), p.jacocoCoverage()));
         var result = new Result(VERSION, verdict, proposal.identity(), plan.identity(), plan, checks,
                 candidateAssessment.comparison(), controlAssessment.comparison(), isolatedView, value.patch());
         notifyOutcomeListener(result, baselineTree);
@@ -290,8 +307,11 @@ public final class CapturedRepairVerification {
         var candidateSnapshot = intact
                 ? RepositorySnapshotOf(baselineTree.repository(), baselineTree.revision(), candidateFiles)
                 : value.baseline().snapshot();
-        var controlSnapshot = (intact && !edits.isEmpty() && !CapturedRepair.ABSENT_DIGEST.equals(edits.getFirst().before()))
-                ? RepositorySnapshotOf(baselineTree.repository(), baselineTree.revision(), applyControl(baselineTree.files(), edits.getFirst(), baseline))
+        var controlEdit = edits.stream()
+                .filter(e -> !CapturedRepair.ABSENT_DIGEST.equals(e.before()))
+                .findFirst();
+        var controlSnapshot = (intact && controlEdit.isPresent())
+                ? RepositorySnapshotOf(baselineTree.repository(), baselineTree.revision(), applyControl(baselineTree.files(), controlEdit.orElseThrow(), baseline))
                 : value.baseline().snapshot();
         var modules = affectedModules(value.edits(), baseline);
         var requiredChecks = List.of("baseline-and-patch", "candidate-compile", "candidate-test");
@@ -352,7 +372,7 @@ public final class CapturedRepairVerification {
         var isolatedView = vmProof.map(p -> new IsolatedProof(p.capture(), p.image(), p.inputs(), p.buildTool(),
                 p.modules(), p.compileExit(), p.testExit(), p.testsRun(), p.testsFailed(), p.testsErrors(),
                 p.classCensusDigest(), p.classCensus().classCount(), p.checks(),
-                p.isolationMode(), p.failingTests(), p.logTail(), p.behavioralDiff(), p.testsSkipped()));
+                p.isolationMode(), p.failingTests(), p.logTail(), p.behavioralDiff(), p.testsSkipped(), p.jacocoCoverage()));
         var result = new Result(VERSION, verdict, proposal.identity(), plan.identity(), plan, checks,
                 Optional.empty(), Optional.empty(), isolatedView, value.patch());
         notifyOutcomeListener(result, baselineTree);
@@ -629,6 +649,14 @@ public final class CapturedRepairVerification {
     }
 
     private static boolean allSourcesProcessed(KnowledgeGraph graph, String context) {
+        var acceptedAnalysisIds = new HashSet<String>();
+        acceptedAnalysisIds.add(context);
+        for (var c : graph.contexts()) {
+            if (context.equals(c.identity()) || c.analysis().map(a -> context.equals(a.value())).orElse(false)) {
+                acceptedAnalysisIds.add(c.identity());
+                c.analysis().ifPresent(a -> acceptedAnalysisIds.add(a.value()));
+            }
+        }
         boolean found = false;
         for (var ev : graph.evidence()) {
             if (!ev.family().equals("frontend.result-index")) continue;
@@ -637,7 +665,8 @@ public final class CapturedRepairVerification {
                         Math.max(GraphJson.Limits.defaults().maxCharacters(), ev.canonicalJson().length() + 1024),
                         128, Integer.MAX_VALUE - 8);
                 var row = GraphJson.object(GraphJson.read(ev.canonicalJson(), limits));
-                if (!context.equals(row.get("analysis"))) continue;
+                Object analysisObj = row.get("analysis");
+                if (!(analysisObj instanceof String analysisId) || !acceptedAnalysisIds.contains(analysisId)) continue;
                 found = true;
                 if (row.containsKey("sources")) {
                     for (var s : GraphJson.array(row.get("sources"))) {

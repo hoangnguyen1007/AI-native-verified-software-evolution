@@ -205,9 +205,12 @@ public final class CandidateRepairReanalysis implements RepairReanalysis.Port {
             final Map<String, AcquiredFile> finalBaseFiles = baseFiles;
             CompletableFuture<AnalysisJobs.Outcome> ctrlFuture = null;
             if (needControl) {
-                var firstEdit = candidate.edits().getFirst();
-                AcquiredFile origFile = finalBaseFiles.get(firstEdit.path());
-                if (origFile != null && origFile.contentDigest().equals(firstEdit.before())) {
+                var controlEdit = candidate.edits().stream()
+                        .filter(e -> !e.isCreate())
+                        .findFirst()
+                        .orElse(null);
+                AcquiredFile origFile = controlEdit == null ? null : finalBaseFiles.get(controlEdit.path());
+                if (origFile != null && origFile.contentDigest().equals(controlEdit.before())) {
                     Path ctrlDir = finalWorkRoot.resolve("control");
                     Files.createDirectories(ctrlDir);
                     byte[] orig = origFile.bytes();
@@ -215,7 +218,7 @@ public final class CandidateRepairReanalysis implements RepairReanalysis.Port {
                     byte[] ctrlEdited = Arrays.copyOf(orig, orig.length + suffix.length);
                     System.arraycopy(suffix, 0, ctrlEdited, orig.length, suffix.length);
                     for (var file : tree.files()) {
-                        byte[] bytes = file.path().equals(firstEdit.path())
+                        byte[] bytes = file.path().equals(controlEdit.path())
                                 ? ctrlEdited
                                 : finalBaseFiles.get(file.path()).bytes();
                         writeRelative(ctrlDir, file.path(), bytes);
@@ -327,19 +330,23 @@ public final class CandidateRepairReanalysis implements RepairReanalysis.Port {
             }
         }
 
+        boolean springAutoMultiConfig = baselineUsesAutoMultiConfigSpring(baseline);
         CompletableFuture<AnalysisJobs.Outcome> ctrlFuture = null;
         if (needControl) {
-            var firstEdit = candidate.edits().getFirst();
-            AcquiredFile origFile = baseFiles.get(firstEdit.path());
-            if (origFile != null && origFile.contentDigest().equals(firstEdit.before())) {
+            var controlEdit = candidate.edits().stream()
+                    .filter(e -> !e.isCreate())
+                    .findFirst()
+                    .orElse(null);
+            AcquiredFile origFile = controlEdit == null ? null : baseFiles.get(controlEdit.path());
+            if (origFile != null && origFile.contentDigest().equals(controlEdit.before())) {
                 byte[] orig = origFile.bytes();
                 byte[] suffix = CONTROL_COMMENT.getBytes(StandardCharsets.UTF_8);
                 byte[] ctrlEdited = Arrays.copyOf(orig, orig.length + suffix.length);
                 System.arraycopy(suffix, 0, ctrlEdited, orig.length, suffix.length);
-                var ctrlAcquisition = buildInMemoryAcquisition(tree, baseFiles, Map.of(firstEdit.path(), ctrlEdited));
+                var ctrlAcquisition = buildInMemoryAcquisition(tree, baseFiles, Map.of(controlEdit.path(), ctrlEdited));
                 ctrlFuture = CompletableFuture.supplyAsync(() -> {
                     try {
-                        return analyzeInMemory(ctrlAcquisition, includeTests, policy, cancelled);
+                        return analyzeInMemory(ctrlAcquisition, includeTests, policy, springAutoMultiConfig, cancelled);
                     } catch (Exception e) {
                         throw new CompletionException(e);
                     }
@@ -351,7 +358,7 @@ public final class CandidateRepairReanalysis implements RepairReanalysis.Port {
             var candAcquisition = buildInMemoryAcquisition(tree, baseFiles, patchedTexts);
             AnalysisJobs.Outcome candOutcome;
             try {
-                candOutcome = analyzeInMemory(candAcquisition, includeTests, policy, cancelled);
+                candOutcome = analyzeInMemory(candAcquisition, includeTests, policy, springAutoMultiConfig, cancelled);
             } catch (Throwable err) {
                 if (ctrlFuture != null) ctrlFuture.cancel(true);
                 throw err;
@@ -417,6 +424,7 @@ public final class CandidateRepairReanalysis implements RepairReanalysis.Port {
             RepositoryAcquisitionResult acquisition,
             boolean includeTests,
             LocalAnalysisRunner.PolicyInput policyInput,
+            boolean springAutoMultiConfig,
             BooleanSupplier cancelled) throws Exception {
         if (cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()) throw new CancellationException();
         var platform = LocalAnalysisRunner.acquireCachedPlatform(jdk, release);
@@ -448,7 +456,7 @@ public final class CandidateRepairReanalysis implements RepairReanalysis.Port {
                 : List.of(CapabilityGapNormalizer.normalize(
                         EvidenceContext.forSnapshot(snapshotId),
                         EvidenceNormalizationInput.builder().platformResults(additionalPlatforms).build()));
-        var depPolicy = new DependencyAcquisitionPolicy(1024, 64_000_000, 256_000_000, 64, List.of(), 5000, 15000, 0);
+        var depPolicy = LocalAnalysisRunner.CACHE_ONLY;
         var mavenBase = MavenScan.inputs(acquisition, models, mavenCache, platform.platform(), depPolicy, availablePlatforms);
         var dependencies = GradleScan.augment(mavenBase, acquisition, gradleModel, mavenCache, platform.platform(), depPolicy, availablePlatforms);
         var frontend = new JavaParserFrontend();
@@ -469,6 +477,9 @@ public final class CandidateRepairReanalysis implements RepairReanalysis.Port {
                 UniversalArchitecturePipeline.TruthEvaluationMode.AUTO, Map.of(), Optional.empty(), Optional.empty(),
                 TruthRegionEvaluation.Limits.conservative())
                 .withPrecomputedBuild(dependencies.externalPoms().isEmpty() ? gradleModel.orElse(null) : null);
+        if (springAutoMultiConfig) {
+            pipelinePolicy = pipelinePolicy.withSpringSatMode(UniversalArchitecturePipeline.SpringSatMode.AUTO_MULTI_CONFIG_SAT);
+        }
 
         var detailed = new UniversalArchitecturePipeline().runWithEvidence(decoded, pipelinePolicy);
         var allPlatforms = new ArrayList<PlatformSymbolResult>();
@@ -698,7 +709,6 @@ public final class CandidateRepairReanalysis implements RepairReanalysis.Port {
         for (var edit : candidate.edits()) {
             if (edit.isCreate()) {
                 encodings.put(edit.path(), StandardCharsets.UTF_8);
-                originals.put(edit.path(), "");
                 continue;
             }
             byte[] raw = bytesByDigest.get(edit.before());
@@ -727,6 +737,23 @@ public final class CandidateRepairReanalysis implements RepairReanalysis.Port {
         } catch (IllegalArgumentException invalid) {
             return null;
         }
+    }
+
+    private static boolean baselineUsesAutoMultiConfigSpring(KnowledgeGraph baseline) {
+        if (baseline == null) return false;
+        for (var ev : baseline.evidence()) {
+            if (!"analysis.manifest".equals(ev.family())) continue;
+            if (!ev.canonicalJson().contains("AUTO_MULTI_CONFIG_SAT")) continue;
+            try {
+                var row = GraphJson.object(GraphJson.read(ev.canonicalJson(), GraphJson.Limits.defaults()));
+                if (row.get("configuration") instanceof Map<?, ?> cfg
+                        && cfg.get("values") instanceof Map<?, ?> values
+                        && "AUTO_MULTI_CONFIG_SAT".equals(values.get("spring.sat.mode"))) {
+                    return true;
+                }
+            } catch (RuntimeException ignored) {}
+        }
+        return false;
     }
 
     private static boolean isAsciiSource(KnowledgeGraph baseline, String path) {

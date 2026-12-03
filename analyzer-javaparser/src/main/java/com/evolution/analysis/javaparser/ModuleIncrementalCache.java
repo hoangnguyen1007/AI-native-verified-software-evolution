@@ -40,7 +40,7 @@ public final class ModuleIncrementalCache {
     private static final double SAFETY_CEILING_RATIO = 0.55;
     private static final byte[] MANIFEST_MAGIC = "EVOM3".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] UNIT_MAGIC = "EVOU3".getBytes(StandardCharsets.US_ASCII);
-    private static final int FORMAT_VERSION = 7;
+    private static final int FORMAT_VERSION = 8;
     private static final int IO_BUFFER_BYTES = 32768;
     private static final int PARALLEL_DISK_LOAD_MIN_UNITS = 16;
 
@@ -1231,7 +1231,10 @@ public final class ModuleIncrementalCache {
                 && obs.maxTypeArgs().isEmpty()
                 && obs.interfaceHints().isEmpty()
                 && obs.annotationHints().isEmpty()
-                && obs.wildcardUses().isEmpty());
+                && obs.wildcardUses().isEmpty()
+                && obs.throwableHints().isEmpty()
+                && obs.autoCloseableHints().isEmpty()
+                && obs.iterableHints().isEmpty());
         out.writeBoolean(!empty);
         if (empty) return;
         out.writeInt(pool.intern(obs.unitKey()));
@@ -1255,6 +1258,9 @@ public final class ModuleIncrementalCache {
             writePooledStringSet(out, pool, wu.wildcardPackages());
             out.writeBoolean(wu.isAnnotation());
         });
+        writePooledStringSet(out, pool, obs.throwableHints());
+        writePooledStringSet(out, pool, obs.autoCloseableHints());
+        writePooledStringSet(out, pool, obs.iterableHints());
     }
 
     private static ExplicitImportTypeSolver.UnitObservation readRecoveryObservation(
@@ -1278,9 +1284,13 @@ public final class ModuleIncrementalCache {
         var annHints = readPooledStringSet(in, s);
         var wildcardUses = readList(in, () -> new ExplicitImportTypeSolver.WildcardUse(
                 s[in.readInt()], readPooledStringSet(in, s), in.readBoolean()));
+        var throwableHints = readPooledStringSet(in, s);
+        var autoCloseableHints = readPooledStringSet(in, s);
+        var iterableHints = readPooledStringSet(in, s);
         return new ExplicitImportTypeSolver.UnitObservation(
                 unitKey, unitPkg, Map.copyOf(localMap), explicitFqns, qualifiedTypes,
-                Collections.unmodifiableMap(maxArgs), ifaceHints, annHints, wildcardUses);
+                Collections.unmodifiableMap(maxArgs), ifaceHints, annHints, wildcardUses,
+                throwableHints, autoCloseableHints, iterableHints);
     }
 
     private static void writeStringSet(DataOutputStream out, Set<String> items) throws IOException {

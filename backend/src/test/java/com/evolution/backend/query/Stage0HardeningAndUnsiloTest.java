@@ -2892,6 +2892,147 @@ final class Stage0HardeningAndUnsiloTest {
         }
     }
 
+    @Test
+    void multiFileCreateThenModifyCandidateReanalysisProducesCandidateAndControlGraphs(@TempDir Path tempDir) throws Exception {
+        Path repo = tempDir.resolve("repo");
+        writeText(repo.resolve("pom.xml"), """
+                <project xmlns="http://maven.apache.org/POM/4.0.0">
+                  <modelVersion>4.0.0</modelVersion>
+                  <groupId>com.acme</groupId>
+                  <artifactId>create-modify-demo</artifactId>
+                  <version>1.0.0</version>
+                  <properties><maven.compiler.source>21</maven.compiler.source><maven.compiler.target>21</maven.compiler.target></properties>
+                </project>
+                """);
+        String callerPath = "src/main/java/demo/Caller.java";
+        String servicePath = "src/main/java/demo/LegacyHelper.java";
+        String portPath = "src/main/java/demo/HelperPort.java";
+        String callerBefore = """
+                package demo;
+                public class Caller {
+                    private final LegacyHelper helper = new LegacyHelper();
+                    public String run() { return helper.ping(); }
+                }
+                """;
+        String callerAfter = """
+                package demo;
+                public class Caller {
+                    private final HelperPort helper = new LegacyHelper();
+                    public String run() { return helper.ping(); }
+                }
+                """;
+        String serviceBefore = """
+                package demo;
+                public class LegacyHelper {
+                    public String ping() { return "ok"; }
+                }
+                """;
+        String serviceAfter = """
+                package demo;
+                public class LegacyHelper implements HelperPort {
+                    public String ping() { return "ok"; }
+                }
+                """;
+        String portCreated = """
+                package demo;
+                public interface HelperPort {
+                    String ping();
+                }
+                """;
+        writeText(repo.resolve(callerPath), callerBefore);
+        writeText(repo.resolve(servicePath), serviceBefore);
+
+        String policyYaml = """
+                schema: architecture-policy:v1
+                id: test.create-modify.forbidden
+                version: "1"
+                rules:
+                  - id: forbid-caller-legacy
+                    version: "1"
+                    kind: FORBIDDEN_DEPENDENCY
+                    severity: ERROR
+                    scope: TYPE
+                    relationships: [graph.depends-on]
+                    from:
+                      names: [demo.Caller]
+                    to:
+                      names: [demo.LegacyHelper]
+                """;
+        var policy = new LocalAnalysisRunner.PolicyInput(policyYaml.getBytes(StandardCharsets.UTF_8), Scope.TYPE);
+
+        Path cache = Files.createDirectories(tempDir.resolve("cache"));
+        Path state = Files.createDirectories(tempDir.resolve("state"));
+        Path jdk = Path.of(System.getProperty("java.home"));
+        var repoId = RepositoryIdentity.fromCanonicalCoordinate("https://example.test/create-modify-demo.git");
+        var graphs = new InMemoryGraphStore();
+        var reports = new PublishedReports();
+        var runner = new LocalAnalysisRunner(new LocalAnalysisRunner.Input(
+                repo, repoId, jdk, 21, cache, Optional.of("rev-1"), false, false,
+                List.of(), Optional.of(policy), LocalAnalysisRunner.SpringInput.absent()),
+                state.resolve("acquisition"));
+
+        try (var jobs = new AnalysisJobs(List.of(runner.registration("cm")), graphs, reports,
+                new AnalysisJobs.Limits(1, 1, 4, 90_000, 1000))) {
+            var view = awaitJob(jobs, jobs.submit("cm", "base").job().id());
+            assertNotEquals(AnalysisJobs.State.FAILED, view.state(), "Baseline failed: " + view);
+            var baselineGraphId = view.result().orElseThrow().graph().orElseThrow();
+            var baselineGraph = graphs.load(baselineGraphId).orElseThrow();
+            var baselineReport = reports.forGraph(baselineGraphId).stream()
+                    .map(id -> reports.get(id).orElseThrow())
+                    .filter(r -> !r.evaluation().findings().isEmpty())
+                    .findFirst().orElseThrow();
+            var baselineReportId = baselineReport.identity();
+            var finding = baselineReport.evaluation().findings().getFirst();
+            var bundle = finding.bundle();
+
+            // Put CREATE edit FIRST (edit #0) before MODIFY edits to exercise both CandidateRepairReanalysis fixes.
+            var createEdit = new CapturedRepair.Edit(
+                    portPath,
+                    CapturedRepair.ABSENT_DIGEST,
+                    ContentDigest.sha256Utf8(portCreated),
+                    ContentDigest.sha256Utf8(portCreated),
+                    List.of());
+            var modCaller = new CapturedRepair.Edit(
+                    callerPath,
+                    ContentDigest.sha256Utf8(callerBefore),
+                    ContentDigest.sha256Utf8(callerAfter),
+                    ContentDigest.sha256Utf8(callerAfter),
+                    List.of());
+            var modService = new CapturedRepair.Edit(
+                    servicePath,
+                    ContentDigest.sha256Utf8(serviceBefore),
+                    ContentDigest.sha256Utf8(serviceAfter),
+                    ContentDigest.sha256Utf8(serviceAfter),
+                    List.of());
+            String patch = RepairPatch.createFile(portPath, portCreated)
+                    + RepairPatch.file(callerPath, callerBefore, callerAfter)
+                    + RepairPatch.file(servicePath, serviceBefore, serviceAfter);
+            var pin = new FindingDiagnosis.Pin(bundle.snapshot(), bundle.analysis(), bundle.graph(),
+                    bundle.context(), baselineReportId, finding.identity(), bundle.identity());
+            var proof = new FindingDiagnosis.Proof(
+                    new VersionedIdentifier("forbid-caller-legacy", "1"), Scope.TYPE, "demo.Caller",
+                    "demo.Caller", "Forbid LegacyHelper", List.of("graph.depends-on"),
+                    finding.classification(), ContentDigest.sha256Utf8("diag"));
+            var candidate = new CapturedRepair.Candidate(pin, ContentDigest.sha256Utf8("diag"), proof, List.of(),
+                    CapturedRepair.Strategy.RECIPE,
+                    Optional.of(new JavaRepairRecipes.Spec(JavaRepairRecipes.Recipe.EXTRACT_INTERFACE_DECOUPLE.id(), "1", "Extract port")),
+                    Optional.empty(), Optional.empty(), List.of(createEdit, modCaller, modService),
+                    List.of(), ContentDigest.sha256Utf8(patch), patch, "UNVERIFIED");
+            var proposal = new CapturedRepair.Proposal(CanonicalJson.sha256(List.of(CapturedRepair.VERSION, candidate)), candidate);
+
+            var connections = new RepositoryConnections(jobs, jdk, 21, cache, state, Optional.of(policy));
+            connections.describeLocal("cm", "create-modify-demo", repoId, repo, Optional.of(policy));
+            var reanalysis = new CandidateRepairReanalysis(jdk, 21, cache, state, graphs, reports, connections);
+            reanalysis.registerPolicy(policy);
+
+            var result = reanalysis.reanalyze(proposal, baselineGraph, baselineReport, true, () -> false);
+            assertEquals("COMPLETED", result.status(), "Multi-file CREATE+MODIFY reanalysis must succeed: " + result);
+            assertTrue(result.candidateGraph().isPresent(), "Candidate graph must be produced when CREATE is present");
+            assertTrue(result.controlGraph().isPresent(),
+                    "Negative control must run on first non-CREATE edit even when edit 0 is CREATE");
+        }
+    }
+
     private static String mintPat(HttpClient http, String root, RegisteredUser session, String label, List<String> scopes) throws Exception {
         var resp = http.send(HttpRequest.newBuilder(URI.create(root + "/api/v1/auth/tokens"))
                         .header("Content-Type", "application/json")

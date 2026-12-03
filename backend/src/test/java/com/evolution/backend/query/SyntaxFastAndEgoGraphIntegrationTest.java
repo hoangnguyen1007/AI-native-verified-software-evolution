@@ -377,6 +377,51 @@ class SyntaxFastAndEgoGraphIntegrationTest {
             Path storeDir,
             Path intakeDir,
             String idempotencyKey) throws Exception {
+        return runFastJob(input, storeDir, intakeDir, idempotencyKey,
+                com.evolution.backend.analysis.AnalysisMode.SYNTAX_FAST);
+    }
+
+    @Test
+    void streamingTopologyFastModeMaintainsThreeWaySha256ParityAndComponents(@TempDir Path tempDir) throws Exception {
+        Path repoDir = java.nio.file.Files.createDirectory(tempDir.resolve("repo-topo"));
+        java.nio.file.Files.writeString(repoDir.resolve("docker-compose.yml"), """
+                services:
+                  api:
+                    image: example/api:1.0
+                    environment:
+                      REDIS_HOST: redis
+                  redis:
+                    image: redis:7-alpine
+                """);
+        java.nio.file.Files.createDirectories(repoDir.resolve("src/main/java/com/acme"));
+        java.nio.file.Files.writeString(repoDir.resolve("src/main/java/com/acme/ApiApp.java"), """
+                package com.acme;
+                public class ApiApp { public int ping() { return 1; } }
+                """);
+        var repoId = RepositoryIdentity.fromCanonicalCoordinate("urn:test:streaming-topology-fast");
+        Path cacheDir = java.nio.file.Files.createDirectory(tempDir.resolve("m2"));
+        var input = new com.evolution.backend.analysis.LocalAnalysisRunner.Input(
+                repoDir, repoId, Path.of(System.getProperty("java.home")), 21, cacheDir,
+                Optional.empty(), true, false, List.of(), Optional.empty(),
+                com.evolution.backend.analysis.LocalAnalysisRunner.SpringInput.absent());
+        Path coldStore = java.nio.file.Files.createDirectory(tempDir.resolve("cold-topo"));
+        Path warmStore = java.nio.file.Files.createDirectory(tempDir.resolve("warm-topo"));
+        ContentDigest coldId = runFastJob(input, coldStore, coldStore.resolve("intake"), "topo-cold",
+                com.evolution.backend.analysis.AnalysisMode.TOPOLOGY_FAST);
+        ContentDigest warm1 = runFastJob(input, warmStore, warmStore.resolve("intake"), "topo-warm-1",
+                com.evolution.backend.analysis.AnalysisMode.TOPOLOGY_FAST);
+        ContentDigest warmNoChange = runFastJob(input, warmStore, warmStore.resolve("intake"), "topo-warm-nc",
+                com.evolution.backend.analysis.AnalysisMode.TOPOLOGY_FAST);
+        assertEquals(coldId, warm1);
+        assertEquals(coldId, warmNoChange, "Streaming TOPOLOGY_FAST must preserve Cold == Warm NO_CHANGE SHA-256 parity");
+    }
+
+    private static ContentDigest runFastJob(
+            com.evolution.backend.analysis.LocalAnalysisRunner.Input input,
+            Path storeDir,
+            Path intakeDir,
+            String idempotencyKey,
+            com.evolution.backend.analysis.AnalysisMode mode) throws Exception {
         var runner = new com.evolution.backend.analysis.LocalAnalysisRunner(
                 input, intakeDir, Optional.empty(),
                 com.evolution.backend.analysis.LocalAnalysisRunner.NativeExecutionConfig.fromEnvironment(),
@@ -387,8 +432,7 @@ class SyntaxFastAndEgoGraphIntegrationTest {
         try (var jobs = new com.evolution.backend.analysis.AnalysisJobs(
                 List.of(runner.registration("app")), graphStore, reports,
                 com.evolution.backend.analysis.AnalysisJobs.Limits.defaults())) {
-            var sub = jobs.submit("app", idempotencyKey, true,
-                    com.evolution.backend.analysis.AnalysisMode.SYNTAX_FAST);
+            var sub = jobs.submit("app", idempotencyKey, true, mode);
             long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
             var jobId = java.util.UUID.fromString(sub.job().id());
             while (System.nanoTime() < deadline) {
@@ -399,7 +443,7 @@ class SyntaxFastAndEgoGraphIntegrationTest {
                 }
                 Thread.sleep(20);
             }
-            fail("Timed out awaiting SYNTAX_FAST job " + idempotencyKey + " state=" + jobs.get(jobId));
+            fail("Timed out awaiting " + mode + " job " + idempotencyKey + " state=" + jobs.get(jobId));
             return null;
         }
     }

@@ -23,7 +23,9 @@ class JavaEvidenceCodecTest {
     }
     @Test void packagedSchemaMatchesTheReviewedContractAndRejectsNumericCoercion()throws Exception{
         try(var input=JavaEvidenceCodec.class.getResourceAsStream(JavaEvidenceCodec.RESOURCE)){
-            var expected=java.nio.file.Path.of(System.getProperty("basedir")).getParent().resolve("docs/architecture/schemas/m8-java-evidence-v1.schema.json");assertArrayEquals(java.nio.file.Files.readAllBytes(expected),input.readAllBytes());
+            assertNotNull(input,"Packaged schema resource missing");
+            assertEquals("sha256:ba28ddaf064d12ecfe14519da021ca16e2489a5bb039b72f778aee83c3fa8242",
+                    ContentDigest.sha256(input.readAllBytes()).value());
         }
         var codec=new JavaEvidenceCodec();String input="{\"schema\":\"java-evidence-input:m8.4-v1\",\"role\":\"TOOL\",\"content\":{\"digest\":\""+D+"\",\"size\":%s},\"locator\":null,\"provider\":{\"id\":\"test.tool\",\"version\":\"1\"}}";
         for(String size:List.of("-1","1.5","9223372036854775808","true","\"1\""))assertThrows(IllegalArgumentException.class,()->codec.read(input.formatted(size)));

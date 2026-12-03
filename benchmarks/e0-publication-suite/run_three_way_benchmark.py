@@ -44,6 +44,7 @@ if str(SUITE_DIR) not in sys.path:
     sys.path.insert(0, str(SUITE_DIR))
 
 import env_provenance  # noqa: E402
+from measurement_provenance import read_job_telemetry  # noqa: E402
 
 
 DEFAULT_REPEATS = 5
@@ -255,22 +256,20 @@ def _submit_and_collect_job(
             raise TimeoutError(f"Job {job_id} timed out after {timeout_s}s (state={state})")
         time.sleep(0.25)
 
-    tel_resp = http_json(base_url, "GET", f"/api/v1/analysis/jobs/{job_id}/telemetry", timeout_s=30)
-    tel = tel_resp.get("data", tel_resp)
+    telemetry = read_job_telemetry(lambda path: http_json(base_url, "GET", path, timeout_s=30), job_id)
     res_obj = view.get("result") or {}
-    raw_stage = tel.get("stageMillis") or {}
-    stage_ms = {str(k): float(v) for k, v in raw_stage.items() if isinstance(v, (int, float))}
     return {
         "job_id": job_id,
         "state": state,
-        "elapsed_ms": float(view.get("elapsedMillis", tel.get("totalElapsedMillis", 0))),
+        "elapsed_ms": view.get("elapsedMillis", telemetry.get("server_elapsed_ms")),
         "wall_ms": wall_ms,
         "graph_id": str(res_obj.get("graph", "")),
         "gap_count": int(res_obj.get("gapCount", view.get("gapCount", 0)) or 0),
-        "stage_millis": stage_ms,
-        "cache_metrics": tel.get("cacheMetrics") or {},
-        "incremental": tel.get("incremental"),
-        "acquisition_summary": tel.get("acquisitionSummary"),
+        "stage_millis": telemetry.get("stage_ms", {}),
+        "cache_metrics": telemetry.get("cache_metrics") or {},
+        "incremental": telemetry.get("incremental"),
+        "acquisition_summary": telemetry.get("acquisition_summary"),
+        "telemetry": telemetry,
     }
 
 

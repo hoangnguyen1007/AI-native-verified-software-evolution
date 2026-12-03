@@ -10,6 +10,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.security.*;
 import java.util.*;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
@@ -35,6 +36,7 @@ public final class StreamingContentStore implements RepositoryContentStore {
     private final Space space;
     private final SmallBlobPacks packs;
     private final AtomicIntegerArray createdShards = new AtomicIntegerArray(256);
+    private final Set<ContentHandle> verifiedInSession = ConcurrentHashMap.newKeySet();
     private volatile int loosePresence; // 0 = unknown, 1 = empty, 2 = has shard(s)
 
     private static final class DirectBytes extends ByteArrayOutputStream {
@@ -258,10 +260,12 @@ public final class StreamingContentStore implements RepositoryContentStore {
                         if (!verify(candidate, cancelled)) throw new IOException("CAS_CORRUPT");
                         if (verifiedInRun != null) verifiedInRun.add(candidate);
                     }
+                    verifiedInSession.add(candidate);
                     return candidate;
                 }
                 ContentHandle stored = writeInternal(out -> out.write(raw), cancelled);
                 if (verifiedInRun != null) verifiedInRun.add(stored);
+                verifiedInSession.add(stored);
                 return stored;
             }
         }
@@ -291,12 +295,14 @@ public final class StreamingContentStore implements RepositoryContentStore {
                     if (!verify(candidate, cancelled)) throw new IOException("CAS_CORRUPT");
                     if (verifiedInRun != null) verifiedInRun.add(candidate);
                 }
+                verifiedInSession.add(candidate);
                 return candidate;
             }
         }
         try (var input = Files.newInputStream(sourceFile, LinkOption.NOFOLLOW_LINKS)) {
             ContentHandle stored = put(input, cancelled);
             if (verifiedInRun != null) verifiedInRun.add(stored);
+            verifiedInSession.add(stored);
             return stored;
         }
     }
@@ -362,6 +368,7 @@ public final class StreamingContentStore implements RepositoryContentStore {
             if (mem[0] != null) {
                 if (hasLoose(handle) || packs.contains(handle)) {
                     if (!verify(handle, cancelled)) throw new IOException("CAS_CORRUPT");
+                    verifiedInSession.add(handle);
                     return handle;
                 }
                 ensureStaging();
@@ -378,6 +385,7 @@ public final class StreamingContentStore implements RepositoryContentStore {
             } else {
                 if (hasLoose(handle) || packs.contains(handle)) {
                     if (!verify(handle, cancelled)) throw new IOException("CAS_CORRUPT");
+                    verifiedInSession.add(handle);
                     return handle;
                 }
                 force(channel[0]);
@@ -389,6 +397,7 @@ public final class StreamingContentStore implements RepositoryContentStore {
             try { createLinkWithRetry(target, temp[0]); loosePresence = 2; }
             catch (FileAlreadyExistsException exists) { if (!verify(handle, cancelled)) throw new IOException("CAS_CORRUPT"); }
             catch (UnsupportedOperationException unavailable) { throw new IOException("ATOMIC_PUBLICATION_UNAVAILABLE"); }
+            verifiedInSession.add(handle);
             return handle;
         } catch (ArithmeticException overflow) { throw new IOException("CONTENT_SIZE_OVERFLOW"); }
         finally {
@@ -467,6 +476,26 @@ public final class StreamingContentStore implements RepositoryContentStore {
         return packs.contains(handle);
     }
 
+    /** Reads all bytes, reusing same-session SHA-256 verification when already authenticated in this store. */
+    public byte[] readSessionVerifiedBytes(ContentHandle handle) throws IOException {
+        Objects.requireNonNull(handle);
+        if (handle.size() > Integer.MAX_VALUE - 8) throw new IOException("CONTENT_SIZE_OVERFLOW");
+        if (verifiedInSession.contains(handle)) {
+            if (hasLoose(handle)) {
+                Path file = path(handle);
+                if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) || Files.size(file) != handle.size())
+                    throw new IOException("CAS_UNAVAILABLE");
+                byte[] bytes = Files.readAllBytes(file);
+                if (bytes.length != handle.size()) throw new IOException("CAS_CORRUPT");
+                return bytes;
+            }
+            byte[] packed = packs.readSizeChecked(handle);
+            if (packed == null) throw new IOException("CAS_UNAVAILABLE");
+            return packed;
+        }
+        return readVerifiedBytes(handle);
+    }
+
     /** Reads and SHA-256-authenticates all bytes of an object in a single pass. */
     public byte[] readVerifiedBytes(ContentHandle handle) throws IOException {
         Objects.requireNonNull(handle);
@@ -484,10 +513,12 @@ public final class StreamingContentStore implements RepositoryContentStore {
             } finally {
                 releaseSha256(md);
             }
+            verifiedInSession.add(handle);
             return bytes;
         }
         byte[] packed = packs.readVerified(handle);
         if (packed == null) throw new IOException("CAS_UNAVAILABLE");
+        verifiedInSession.add(handle);
         return packed;
     }
 
@@ -510,6 +541,7 @@ public final class StreamingContentStore implements RepositoryContentStore {
 
     void putSmallBatch(Map<ContentHandle, byte[]> entries, Set<ContentHandle> verifiedInRun) throws IOException {
         packs.putPrehashed(entries, verifiedInRun, this);
+        verifiedInSession.addAll(entries.keySet());
     }
 
     void force(FileChannel channel) throws IOException { force.flush(channel); }
@@ -542,7 +574,9 @@ public final class StreamingContentStore implements RepositoryContentStore {
             }
         } else if (handle.size() <= SmallBlobPacks.MAX_BLOB) {
             try {
-                return packs.readVerified(handle) != null;
+                boolean ok = packs.readVerified(handle) != null;
+                if (ok) verifiedInSession.add(handle);
+                return ok;
             } catch (IOException corrupt) {
                 if (corrupt.getMessage() != null && corrupt.getMessage().startsWith("CAS_")) {
                     return false;
@@ -558,7 +592,9 @@ public final class StreamingContentStore implements RepositoryContentStore {
                 if (cancelled.getAsBoolean()) throw new CancellationException();
                 digest.update(buffer, 0, count); bytes = Math.addExact(bytes, count);
             }
-            return bytes == handle.size() && handle.digest().value().equals("sha256:" + HexFormat.of().formatHex(digest.digest()));
+            boolean ok = bytes == handle.size() && handle.digest().value().equals("sha256:" + HexFormat.of().formatHex(digest.digest()));
+            if (ok) verifiedInSession.add(handle);
+            return ok;
         } catch (NoSuchFileException missing) {
             return false;
         } catch (IOException unavailable) {

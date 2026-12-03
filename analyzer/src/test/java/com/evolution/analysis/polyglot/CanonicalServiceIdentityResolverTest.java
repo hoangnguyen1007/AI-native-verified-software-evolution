@@ -84,6 +84,93 @@ class CanonicalServiceIdentityResolverTest {
     }
 
     @Test
+    void multiInstanceSameLayerInfraSharingBuildDirNeverCollapsesDistinctServices() throws Exception {
+        var store = GraphProjectionStore.memory();
+        String root = id("snap:multi-db-shared-build");
+
+        // Shared custom Dockerfile directory for 3 distinct Compose datastore instances
+        putNode(store, root, id("df-db"), "SOURCE_INFRA_BASE_IMAGE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "df-doc", "path", b64("db/Dockerfile"),
+                        "fact", Map.of("nodeKind", "dockerfile_from", "name", "mongo:7.0", "attributes", Map.of("image", "mongo:7.0"))))));
+
+        for (String dbName : List.of("svc-a-db", "svc-b-db", "svc-c-db")) {
+            putNode(store, root, id("dc-" + dbName), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                    Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                            "fact", Map.of("nodeKind", "compose_service", "name", dbName,
+                                    "span", Map.of("start", dbName.hashCode() & 0xFF, "end", (dbName.hashCode() & 0xFF) + 4),
+                                    "attributes", Map.of("spec", "docker-compose", "buildDir", "db", "image", "mongo:7.0"))))));
+        }
+
+        DeclarativeTopologyProjection.project(store, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
+
+        var nodes = store.records("nodes", GraphSnapshotCodec::node);
+        var evidence = store.records("evidence", GraphSnapshotCodec::evidence);
+        var infraNames = new TreeSet<String>();
+        for (var n : nodes.values()) {
+            if ("INFRA_COMPONENT".equals(n.kind())) {
+                infraNames.add(extractInfraName(n, evidence));
+            }
+        }
+        assertEquals(Set.of("svc-a-db", "svc-b-db", "svc-c-db"), infraNames,
+                "Distinct Compose infra instances sharing buildDir=db must stay separate nodes");
+    }
+
+    @Test
+    void pairedServiceAndDbNamesNeverTriggerFalseSharedPrefixAndBuildBackedSharedDirNeverCollapsesInfra() throws Exception {
+        assertEquals("", CanonicalServiceIdentityResolver.detectSharedPrefix(List.of(
+                "orders-service", "orders-db", "billing-service", "billing-db", "notify-service", "notify-db")));
+
+        var store = GraphProjectionStore.memory();
+        String root = id("snap:build-backed-shared-db");
+        putNode(store, root, id("bc-db"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "PLAIN:db", "directory", "db", "languages", List.of("shell"))));
+        for (String dbName : List.of("orders-db", "billing-db")) {
+            putNode(store, root, id("dc-" + dbName), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                    Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                            "fact", Map.of("nodeKind", "compose_service", "name", dbName,
+                                    "span", Map.of("start", dbName.hashCode() & 0xFF, "end", (dbName.hashCode() & 0xFF) + 4),
+                                    "attributes", Map.of("spec", "docker-compose", "buildDir", "db", "image", "mongo:7.0"))))));
+        }
+
+        DeclarativeTopologyProjection.project(store, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
+
+        var nodes = store.records("nodes", GraphSnapshotCodec::node);
+        var evidence = store.records("evidence", GraphSnapshotCodec::evidence);
+        var infraNames = new TreeSet<String>();
+        long distinctComponentCount = 0;
+        for (var n : nodes.values()) {
+            if ("INFRA_COMPONENT".equals(n.kind())) {
+                infraNames.add(extractInfraName(n, evidence));
+            }
+            if ("INFRA_COMPONENT".equals(n.kind()) || "BUILD_COMPONENT".equals(n.kind()) || "SERVICE_COMPONENT".equals(n.kind())) {
+                distinctComponentCount++;
+            }
+        }
+        assertEquals(Set.of("billing-db", "orders-db"), infraNames,
+                "Distinct Compose infra instances sharing a build-backed directory must both remain distinct INFRA_COMPONENTs");
+
+        // Single non-hyphenated Compose datastore (e.g. mongodb -> build: mongo) merges cleanly into 1 node.
+        var singleStore = GraphProjectionStore.memory();
+        String singleRoot = id("snap:single-compose-mongo-merge");
+        putNode(singleStore, singleRoot, id("bc-mongo"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "DOCKERFILE:mongo", "directory", "mongo", "languages", List.of("dockerfile"))));
+        putNode(singleStore, singleRoot, id("df-mongo"), "SOURCE_INFRA_BASE_IMAGE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("mongo/Dockerfile"),
+                        "fact", Map.of("nodeKind", "dockerfile_from", "name", "mongo:5.0",
+                                "attributes", Map.of("image", "mongo:5.0"))))));
+        putNode(singleStore, singleRoot, id("dc-mongodb"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yaml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "mongodb",
+                                "span", Map.of("start", 1, "end", 5),
+                                "attributes", Map.of("spec", "docker-compose", "buildDir", "mongo", "image", "rs-mongodb"))))));
+        DeclarativeTopologyProjection.project(singleStore, singleRoot, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
+        var sNodes = singleStore.records("nodes", GraphSnapshotCodec::node);
+        assertEquals(0, sNodes.values().stream().filter(n -> "INFRA_COMPONENT".equals(n.kind())).count(),
+                "Single Compose datastore matching its own buildDir prefix should merge with its build node");
+        assertEquals(1, sNodes.values().stream().filter(n -> "SERVICE_COMPONENT".equals(n.kind())).count());
+    }
+
+    @Test
     void declarativeProjectionElevatesDockerfilePlusK8sServicesAndFlagsTestOnlyModules() throws Exception {
         var store = GraphProjectionStore.memory();
         String root = id("snap:polyglot-k8s");
@@ -298,6 +385,88 @@ class CanonicalServiceIdentityResolverTest {
         DeclarativeTopologyProjection.project(store, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
         assertEquals(beforeNodes, store.records("nodes", GraphSnapshotCodec::node));
         assertEquals(beforeEdges, store.records("edges", GraphSnapshotCodec::edge));
+    }
+
+    @Test
+    void observabilityComponentsCarryExplicitObservabilityRoleWithoutDroppingCoreServices() throws Exception {
+        var store = GraphProjectionStore.memory();
+        String root = id("snap:obs-role-separation");
+
+        // Core services
+        putNode(store, root, id("dc-payment"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "payment",
+                                "span", Map.of("start", 30, "end", 34),
+                                "attributes", Map.of("image", "acme/payment:1.0", "ports", List.of("8080")))))));
+        putNode(store, root, id("dc-catalogue"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "catalogue",
+                                "span", Map.of("start", 35, "end", 39),
+                                "attributes", Map.of("image", "acme/catalogue:1.0", "ports", List.of("8081")))))));
+        putNode(store, root, id("dc-pay-log"), "SOURCE_INFRA_DEPENDENCY", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_depends_on", "name", "log-collector", "owner", "30:34",
+                                "attributes", Map.of("target", "log-collector"))))));
+        // Observability stack + helper importer (no ports, depends only on grafana)
+        putNode(store, root, id("dc-prom"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc-mon", "path", b64("docker-compose.monitoring.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "prometheus",
+                                "span", Map.of("start", 1, "end", 5),
+                                "attributes", Map.of("image", "prom/prometheus:v2.50.0", "ports", List.of("9090")))))));
+        putNode(store, root, id("dc-graf"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc-mon", "path", b64("docker-compose.monitoring.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "grafana",
+                                "span", Map.of("start", 6, "end", 10),
+                                "attributes", Map.of("image", "grafana/grafana:10.0.0", "ports", List.of("3000")))))));
+        putNode(store, root, id("dc-helper"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc-mon", "path", b64("docker-compose.monitoring.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "dashboards-importer",
+                                "span", Map.of("start", 11, "end", 15),
+                                "attributes", Map.of("image", "curlimages/curl:8.6.0"))))));
+        putNode(store, root, id("dc-helper-dep"), "SOURCE_INFRA_DEPENDENCY", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc-mon", "path", b64("docker-compose.monitoring.yml"),
+                        "fact", Map.of("nodeKind", "compose_depends_on", "name", "grafana", "owner", "11:15",
+                                "attributes", Map.of("target", "grafana"))))));
+        putNode(store, root, id("dc-log"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc-log", "path", b64("docker-compose.logging.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "log-collector",
+                                "span", Map.of("start", 16, "end", 20),
+                                "attributes", Map.of("image", "fluent/fluentd:v1.16", "ports", List.of("24224")))))));
+        putNode(store, root, id("dc-otel"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc-mon", "path", b64("docker-compose.monitoring.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "otel-collector",
+                                "span", Map.of("start", 21, "end", 25),
+                                "attributes", Map.of("image", "otel/opentelemetry-collector:0.98.0", "ports", List.of("4317")))))));
+
+        DeclarativeTopologyProjection.project(store, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
+
+        var nodes = store.records("nodes", GraphSnapshotCodec::node);
+        var evidence = store.records("evidence", GraphSnapshotCodec::evidence);
+        var roleByName = new TreeMap<String, String>();
+        var catByName = new TreeMap<String, String>();
+        for (var node : nodes.values()) {
+            if (!"INFRA_COMPONENT".equals(node.kind())) continue;
+            for (var ref : node.evidence()) {
+                var ev = evidence.get(ref.value());
+                if (ev != null && "architecture.infra-component".equals(ev.family())) {
+                    var obj = GraphJson.object(GraphJson.read(ev.canonicalJson(), GraphJson.Limits.defaults()));
+                    String n = (String) obj.get("name");
+                    roleByName.put(n, String.valueOf(obj.get("componentRole")));
+                    catByName.put(n, String.valueOf(obj.get("infraCategory")));
+                }
+            }
+        }
+        // Core services stay INFRA_COMPONENT/WORKLOAD (never misclassified as observability just for logging)
+        assertEquals("WORKLOAD", catByName.get("payment"));
+        assertEquals("INFRA_COMPONENT", roleByName.get("payment"));
+        assertEquals("WORKLOAD", catByName.get("catalogue"));
+        assertEquals("INFRA_COMPONENT", roleByName.get("catalogue"));
+
+        // All 5 observability components stay in graph (I3) with explicit OBSERVABILITY_COMPONENT role
+        for (String obs : List.of("prometheus", "grafana", "dashboards-importer", "log-collector", "otel-collector")) {
+            assertEquals("OBSERVABILITY", catByName.get(obs), () -> "Expected OBSERVABILITY category for " + obs);
+            assertEquals("OBSERVABILITY_COMPONENT", roleByName.get(obs), () -> "Expected OBSERVABILITY_COMPONENT role for " + obs);
+        }
     }
 
     private static boolean hasServiceIdentity(KnowledgeGraph.Node node, Map<String, GraphEvidence> evidence,

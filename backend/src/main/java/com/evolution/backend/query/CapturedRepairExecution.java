@@ -85,20 +85,20 @@ public final class CapturedRepairExecution {
                  int compileExit, int testExit, int testsRun, int testsFailed, int testsErrors,
                  ContentDigest classCensusDigest, ClassCensus classCensus, List<String> checks, boolean testsSkipped,
                  String isolationMode, List<TestFailure> failingTests, String logTail,
-                 Optional<BehavioralDiffCapture> behavioralDiff) {
+                 Optional<BehavioralDiffCapture> behavioralDiff, Optional<Map<String, Object>> jacocoCoverage) {
         Proof(ContentDigest capture, ContentDigest image, ContentDigest inputs, String buildTool, List<String> modules,
               int compileExit, int testExit, int testsRun, int testsFailed, int testsErrors,
               ContentDigest classCensusDigest, ClassCensus classCensus, List<String> checks) {
             this(capture, image, inputs, buildTool, modules, compileExit, testExit, testsRun, testsFailed,
                     testsErrors, classCensusDigest, classCensus, checks, classCensus.testsSkipped(),
-                    "QEMU_IN_DOCKER", List.of(), "", Optional.empty());
+                    "QEMU_IN_DOCKER", List.of(), "", Optional.empty(), Optional.empty());
         }
         Proof(ContentDigest capture, ContentDigest image, ContentDigest inputs, String buildTool, List<String> modules,
               int compileExit, int testExit, int testsRun, int testsFailed, int testsErrors,
               ContentDigest classCensusDigest, ClassCensus classCensus, List<String> checks, boolean testsSkipped) {
             this(capture, image, inputs, buildTool, modules, compileExit, testExit, testsRun, testsFailed,
                     testsErrors, classCensusDigest, classCensus, checks, testsSkipped,
-                    "QEMU_IN_DOCKER", List.of(), "", Optional.empty());
+                    "QEMU_IN_DOCKER", List.of(), "", Optional.empty(), Optional.empty());
         }
         Proof(ContentDigest capture, ContentDigest image, ContentDigest inputs, String buildTool, List<String> modules,
               int compileExit, int testExit, int testsRun, int testsFailed, int testsErrors,
@@ -106,7 +106,16 @@ public final class CapturedRepairExecution {
               String isolationMode, List<TestFailure> failingTests, String logTail) {
             this(capture, image, inputs, buildTool, modules, compileExit, testExit, testsRun, testsFailed,
                     testsErrors, classCensusDigest, classCensus, checks, testsSkipped,
-                    isolationMode, failingTests, logTail, Optional.empty());
+                    isolationMode, failingTests, logTail, Optional.empty(), Optional.empty());
+        }
+        Proof(ContentDigest capture, ContentDigest image, ContentDigest inputs, String buildTool, List<String> modules,
+              int compileExit, int testExit, int testsRun, int testsFailed, int testsErrors,
+              ContentDigest classCensusDigest, ClassCensus classCensus, List<String> checks, boolean testsSkipped,
+              String isolationMode, List<TestFailure> failingTests, String logTail,
+              Optional<BehavioralDiffCapture> behavioralDiff) {
+            this(capture, image, inputs, buildTool, modules, compileExit, testExit, testsRun, testsFailed,
+                    testsErrors, classCensusDigest, classCensus, checks, testsSkipped,
+                    isolationMode, failingTests, logTail, behavioralDiff, Optional.empty());
         }
     }
 
@@ -115,7 +124,7 @@ public final class CapturedRepairExecution {
                           int testsRun, int testsFailed, int testsErrors, ContentDigest classCensusDigest,
                           ClassCensus classCensus, Map<String, ContentDigest> manifestFiles, List<String> checks,
                           boolean testsSkipped, String isolationMode, List<TestFailure> failingTests, String logTail,
-                          Optional<BehavioralDiffCapture> behavioralDiff) {}
+                          Optional<BehavioralDiffCapture> behavioralDiff, Optional<Map<String, Object>> jacocoCoverage) {}
 
     private final Path singleCapture;
     private final ContentDigest singlePin;
@@ -144,7 +153,7 @@ public final class CapturedRepairExecution {
         return Optional.of(new Proof(loaded.captureDigest(), loaded.image(), loaded.inputs(), loaded.buildTool(),
                 loaded.modules(), loaded.compileExit(), loaded.testExit(), loaded.testsRun(), loaded.testsFailed(),
                 loaded.testsErrors(), loaded.classCensusDigest(), loaded.classCensus(), loaded.checks(), loaded.testsSkipped(),
-                loaded.isolationMode(), loaded.failingTests(), loaded.logTail(), loaded.behavioralDiff()));
+                loaded.isolationMode(), loaded.failingTests(), loaded.logTail(), loaded.behavioralDiff(), loaded.jacocoCoverage()));
     }
 
     private Loaded locate(CapturedRepairVerification.Plan plan) throws IOException {
@@ -381,9 +390,12 @@ public final class CapturedRepairExecution {
                 throw new IOException("CAPTURED_REPAIR_OBSERVED_MISMATCH");
             }
         }
+        Optional<Map<String, Object>> jacocoCoverage = json.get("jacocoCoverage") instanceof Map<?, ?> jm
+                ? Optional.of(GraphJson.object(jm))
+                : Optional.empty();
         return new Loaded(actualDigest, proposal, plan, image, inputs, buildTool, modules, compileExit, testExit,
                 testsRun, testsFailed, testsErrors, censusDigest, classCensus, Map.copyOf(inventory), checks, testsSkipped,
-                isolationMode, List.copyOf(failingTests), logTail, behavioralDiff);
+                isolationMode, List.copyOf(failingTests), logTail, behavioralDiff, jacocoCoverage);
     }
 
     private static void verifyNoDuplicateControlMarkers(List<String> observed) throws IOException {

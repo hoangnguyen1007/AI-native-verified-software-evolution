@@ -119,6 +119,32 @@ class GraphBinaryCacheV2MerkleTest {
         assertEquals(graph.identity(),
                 store.loadByCanonicalOrMerkle(graph.identity(), () -> false).orElseThrow().graph().identity());
         assertEquals(graph.manifest(), store.merkleManifestSummary(graph.identity(), () -> false).orElseThrow());
+
+        Path sidecar = storeDir.resolve("merkle-v2")
+                .resolve(pub.merkleGraphIdentity().value().substring(7) + ".graph-manifest.bin");
+        assertTrue(Files.isRegularFile(sidecar, LinkOption.NOFOLLOW_LINKS),
+                "EVOGBIN2 must write O(1) authenticated GraphManifest sidecar");
+        assertEquals(graph.manifest(),
+                store.merkleManifestSummary(pub.merkleGraphIdentity(), () -> false).orElseThrow());
+
+        byte[] validSidecar = Files.readAllBytes(sidecar);
+        validSidecar[validSidecar.length - 1] ^= 0x01;
+        Files.write(sidecar, validSidecar);
+        assertThrows(IOException.class, () -> store.merkleManifestSummary(graph.identity(), () -> false),
+                "Tampered GraphManifest sidecar must fail closed (I2)");
+
+        Files.deleteIfExists(sidecar);
+        assertEquals(graph.manifest(), store.merkleManifestSummary(graph.identity(), () -> false).orElseThrow(),
+                "Deleting optional GraphManifest sidecar must fall back cleanly to full EVOGBIN2 decode");
+
+        assertTrue(GraphBinaryCache.MAX_EVOGBIN2_LEAF_BYTES >= 1024 * 1024 * 1024,
+                "EVOGBIN2 leaf ceiling must accommodate large monolithic topology graphs (>= 1 GiB)");
+        GraphBinaryCache.DecodedEvogbin2 directLoaded = store.loadMerkleV2(pub.merkleGraphIdentity(), () -> false);
+        GraphBinaryCache.DecodedEvogbin2 exportedDecoded = GraphBinaryCache.decodeEvogbin2(
+                store.exportEvogbin2Bytes(pub.merkleGraphIdentity(), () -> false));
+        assertEquals(exportedDecoded.graph().identity(), directLoaded.graph().identity());
+        assertEquals(exportedDecoded.merkleGraphIdentity(), directLoaded.merkleGraphIdentity());
+        assertEquals(exportedDecoded.capabilitySummary(), directLoaded.capabilitySummary());
     }
 
     @Test

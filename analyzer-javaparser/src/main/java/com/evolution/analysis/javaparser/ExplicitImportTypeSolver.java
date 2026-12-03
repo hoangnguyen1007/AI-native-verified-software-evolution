@@ -4,9 +4,23 @@ import com.github.javaparser.ast.AccessSpecifier;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.ast.ImportDeclaration;
 import com.github.javaparser.ast.Node;
+import com.github.javaparser.ast.body.CallableDeclaration;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
+import com.github.javaparser.ast.body.FieldDeclaration;
+import com.github.javaparser.ast.body.Parameter;
 import com.github.javaparser.ast.expr.AnnotationExpr;
+import com.github.javaparser.ast.expr.FieldAccessExpr;
+import com.github.javaparser.ast.expr.NameExpr;
+import com.github.javaparser.ast.expr.ObjectCreationExpr;
+import com.github.javaparser.ast.expr.ThisExpr;
+import com.github.javaparser.ast.expr.VariableDeclarationExpr;
+import com.github.javaparser.ast.stmt.CatchClause;
+import com.github.javaparser.ast.stmt.ForEachStmt;
+import com.github.javaparser.ast.stmt.ThrowStmt;
+import com.github.javaparser.ast.stmt.TryStmt;
 import com.github.javaparser.ast.type.ClassOrInterfaceType;
+import com.github.javaparser.ast.type.Type;
+import com.github.javaparser.ast.type.UnionType;
 import com.github.javaparser.resolution.Context;
 import com.github.javaparser.resolution.MethodUsage;
 import com.github.javaparser.resolution.TypeSolver;
@@ -407,6 +421,9 @@ final class ExplicitImportTypeSolver implements TypeSolver {
 
     private static final Set<String> SYNTHETIC_MISSING_PACKAGES = Set.of("other", "missing", "unavailable");
 
+    // JLS §8.4.3.3 final methods on java.lang.Object cannot be overridden by subtypes.
+    private static final Set<String> FINAL_OBJECT_METHODS = Set.of("getClass", "notify", "notifyAll", "wait");
+
     static final com.github.javaparser.ast.DataKey<String> UNIT_PATH_KEY = new com.github.javaparser.ast.DataKey<>() {};
 
     record WildcardUse(String simpleName, Set<String> wildcardPackages, boolean isAnnotation) {}
@@ -425,9 +442,13 @@ final class ExplicitImportTypeSolver implements TypeSolver {
             Map<String, Integer> maxTypeArgs,
             Set<String> interfaceHints,
             Set<String> annotationHints,
-            List<WildcardUse> wildcardUses) {
+            List<WildcardUse> wildcardUses,
+            Set<String> throwableHints,
+            Set<String> autoCloseableHints,
+            Set<String> iterableHints) {
         static final UnitObservation EMPTY = new UnitObservation(
-                "", "", Map.of(), Set.of(), Set.of(), Map.of(), Set.of(), Set.of(), List.of());
+                "", "", Map.of(), Set.of(), Set.of(), Map.of(), Set.of(), Set.of(), List.of(),
+                Set.of(), Set.of(), Set.of());
     }
 
     private record PendingWildcardCandidate(
@@ -443,6 +464,9 @@ final class ExplicitImportTypeSolver implements TypeSolver {
     private final Map<String, Integer> observedMaxTypeArgs = new HashMap<>();
     private final Set<String> observedInterfaceHints = new HashSet<>();
     private final Set<String> observedAnnotationHints = new HashSet<>();
+    private final Set<String> observedThrowableHints = new HashSet<>();
+    private final Set<String> observedAutoCloseableHints = new HashSet<>();
+    private final Set<String> observedIterableHints = new HashSet<>();
     private final Map<CompilationUnit, Map<String, String>> unitSimpleToFqn = new IdentityHashMap<>();
     private final Map<String, Map<String, String>> pathSimpleToFqn = new HashMap<>();
     private final Set<String> observedExplicitFqns = new LinkedHashSet<>();
@@ -465,6 +489,9 @@ final class ExplicitImportTypeSolver implements TypeSolver {
         copy.observedMaxTypeArgs.putAll(this.observedMaxTypeArgs);
         copy.observedInterfaceHints.addAll(this.observedInterfaceHints);
         copy.observedAnnotationHints.addAll(this.observedAnnotationHints);
+        copy.observedThrowableHints.addAll(this.observedThrowableHints);
+        copy.observedAutoCloseableHints.addAll(this.observedAutoCloseableHints);
+        copy.observedIterableHints.addAll(this.observedIterableHints);
         copy.explicitlyImportedFqns.addAll(this.explicitlyImportedFqns);
         for (var e : this.pathSimpleToFqn.entrySet()) {
             copy.pathSimpleToFqn.put(e.getKey(), new HashMap<>(e.getValue()));
@@ -480,7 +507,10 @@ final class ExplicitImportTypeSolver implements TypeSolver {
                         d.getQualifiedName(),
                         d.getTypeParameters().size(),
                         d.isInterface(),
-                        d.isAnnotation());
+                        d.isAnnotation(),
+                        d.throwableHint,
+                        d.autoCloseableHint,
+                        d.iterableHint);
             } else {
                 nestedToReplay.add(d);
             }
@@ -499,6 +529,7 @@ final class ExplicitImportTypeSolver implements TypeSolver {
             var d = entry.getValue();
             sigs.put(entry.getKey(),
                     d.getTypeParameters().size() + ":" + d.isInterface() + ":" + d.isAnnotation()
+                            + ":" + d.throwableHint + ":" + d.autoCloseableHint + ":" + d.iterableHint
                             + ":" + isExplicitlyImported(entry.getKey()));
         }
         return Collections.unmodifiableMap(sigs);
@@ -697,6 +728,54 @@ final class ExplicitImportTypeSolver implements TypeSolver {
                 }
             }
         }
+        var unitThrowableHints = new TreeSet<String>();
+        var unitAutoCloseableHints = new TreeSet<String>();
+        var unitIterableHints = new TreeSet<String>();
+        for (CatchClause cc : unit.findAll(CatchClause.class)) {
+            recordJlsTypeHint(cc.getParameter().getType(), localSimpleToFqn, unitPkg, observedThrowableHints, unitThrowableHints);
+        }
+        for (CallableDeclaration<?> callable : unit.findAll(CallableDeclaration.class)) {
+            for (Type thrown : callable.getThrownExceptions()) {
+                recordJlsTypeHint(thrown, localSimpleToFqn, unitPkg, observedThrowableHints, unitThrowableHints);
+            }
+        }
+        for (ThrowStmt ts : unit.findAll(ThrowStmt.class)) {
+            if (ts.getExpression() instanceof ObjectCreationExpr oce) {
+                recordJlsTypeHint(oce.getType(), localSimpleToFqn, unitPkg, observedThrowableHints, unitThrowableHints);
+            }
+        }
+        for (TryStmt ts : unit.findAll(TryStmt.class)) {
+            for (var res : ts.getResources()) {
+                if (res instanceof VariableDeclarationExpr vde) {
+                    recordJlsTypeHint(vde.getCommonType(), localSimpleToFqn, unitPkg, observedAutoCloseableHints, unitAutoCloseableHints);
+                }
+            }
+        }
+        var varNameToType = new HashMap<String, Type>();
+        for (FieldDeclaration fd : unit.findAll(FieldDeclaration.class)) {
+            for (var vd : fd.getVariables()) {
+                varNameToType.putIfAbsent(vd.getNameAsString(), vd.getType());
+            }
+        }
+        for (Parameter p : unit.findAll(Parameter.class)) {
+            varNameToType.put(p.getNameAsString(), p.getType());
+        }
+        for (VariableDeclarationExpr vde : unit.findAll(VariableDeclarationExpr.class)) {
+            for (var vd : vde.getVariables()) {
+                varNameToType.put(vd.getNameAsString(), vd.getType());
+            }
+        }
+        for (ForEachStmt fe : unit.findAll(ForEachStmt.class)) {
+            String iterName = null;
+            if (fe.getIterable() instanceof NameExpr ne) {
+                iterName = ne.getNameAsString();
+            } else if (fe.getIterable() instanceof FieldAccessExpr fae && fae.getScope() instanceof ThisExpr) {
+                iterName = fae.getNameAsString();
+            }
+            if (iterName != null && varNameToType.containsKey(iterName)) {
+                recordJlsTypeHint(varNameToType.get(iterName), localSimpleToFqn, unitPkg, observedIterableHints, unitIterableHints);
+            }
+        }
         var localCopy = new HashMap<>(localSimpleToFqn);
         unitSimpleToFqn.put(unit, localCopy);
         if (unitKey != null && !unitKey.isEmpty()) {
@@ -711,7 +790,38 @@ final class ExplicitImportTypeSolver implements TypeSolver {
                 Collections.unmodifiableMap(unitMaxTypeArgs),
                 Collections.unmodifiableSet(unitInterfaceHints),
                 Collections.unmodifiableSet(unitAnnotationHints),
-                List.copyOf(unitWildcardUses));
+                List.copyOf(unitWildcardUses),
+                Collections.unmodifiableSet(unitThrowableHints),
+                Collections.unmodifiableSet(unitAutoCloseableHints),
+                Collections.unmodifiableSet(unitIterableHints));
+    }
+
+    private static void recordJlsTypeHint(
+            Type type,
+            Map<String, String> localSimpleToFqn,
+            String unitPkg,
+            Set<String> globalHints,
+            Set<String> unitHints) {
+        if (type instanceof UnionType ut) {
+            for (var el : ut.getElements()) {
+                recordJlsTypeHint(el, localSimpleToFqn, unitPkg, globalHints, unitHints);
+            }
+            return;
+        }
+        if (type instanceof ClassOrInterfaceType cit) {
+            String scoped = cit.getNameWithScope();
+            String fqn = cit.getScope().isPresent()
+                    ? resolveScopedFqn(scoped, localSimpleToFqn)
+                    : localSimpleToFqn.getOrDefault(cit.getNameAsString(), scoped);
+            if (!fqn.isEmpty()) {
+                globalHints.add(fqn);
+                unitHints.add(fqn);
+                if (!fqn.contains(".")) {
+                    globalHints.add(cit.getNameAsString());
+                    unitHints.add(cit.getNameAsString());
+                }
+            }
+        }
     }
 
     /** Replays a cached {@link UnitObservation} without parsing the clean file's AST (Speedup S6). */
@@ -722,6 +832,9 @@ final class ExplicitImportTypeSolver implements TypeSolver {
         obs.maxTypeArgs().forEach((k, v) -> observedMaxTypeArgs.merge(k, v, Math::max));
         observedInterfaceHints.addAll(obs.interfaceHints());
         observedAnnotationHints.addAll(obs.annotationHints());
+        observedThrowableHints.addAll(obs.throwableHints());
+        observedAutoCloseableHints.addAll(obs.autoCloseableHints());
+        observedIterableHints.addAll(obs.iterableHints());
         if (!obs.unitKey().isEmpty()) {
             pathSimpleToFqn.put(obs.unitKey(), new HashMap<>(obs.localSimpleToFqn()));
         }
@@ -852,6 +965,15 @@ final class ExplicitImportTypeSolver implements TypeSolver {
                 if (observedInterfaceHints.contains(simple)) {
                     observedInterfaceHints.add(fqn);
                 }
+                if (observedThrowableHints.contains(simple)) {
+                    observedThrowableHints.add(fqn);
+                }
+                if (observedAutoCloseableHints.contains(simple)) {
+                    observedAutoCloseableHints.add(fqn);
+                }
+                if (observedIterableHints.contains(simple)) {
+                    observedIterableHints.add(fqn);
+                }
             }
         }
         for (String fqn : observedExplicitFqns) {
@@ -868,7 +990,10 @@ final class ExplicitImportTypeSolver implements TypeSolver {
                     fqn,
                     typeParamCount,
                     observedInterfaceHints.contains(fqn),
-                    observedAnnotationHints.contains(fqn));
+                    observedAnnotationHints.contains(fqn),
+                    observedThrowableHints.contains(fqn),
+                    observedAutoCloseableHints.contains(fqn),
+                    observedIterableHints.contains(fqn));
         }
         for (String fqn : observedQualifiedTypes) {
             if (sourceTypeNames.contains(fqn) || environment.isKnownInPrimarySolvers(fqn)) {
@@ -883,7 +1008,10 @@ final class ExplicitImportTypeSolver implements TypeSolver {
                     fqn,
                     typeParamCount,
                     observedInterfaceHints.contains(fqn),
-                    observedAnnotationHints.contains(fqn));
+                    observedAnnotationHints.contains(fqn),
+                    observedThrowableHints.contains(fqn),
+                    observedAutoCloseableHints.contains(fqn),
+                    observedIterableHints.contains(fqn));
         }
 
         if (includeLombokAnnotations) {
@@ -891,7 +1019,7 @@ final class ExplicitImportTypeSolver implements TypeSolver {
                 if (!sourceTypeNames.contains(lombokFqn) && !environment.isKnownInPrimarySolvers(lombokFqn)) {
                     explicitlyImportedFqns.add(lombokFqn);
                     boolean isAnn = !lombokFqn.endsWith(".AccessLevel");
-                    registerDeclaration(lombokFqn, 0, false, isAnn);
+                    registerDeclaration(lombokFqn, 0, false, isAnn, false, false, false);
                 }
             }
         }
@@ -909,12 +1037,20 @@ final class ExplicitImportTypeSolver implements TypeSolver {
     }
 
     private ExplicitImportTypeDeclaration registerDeclaration(
-            String fqn, int typeParamCount, boolean isInterface, boolean isAnnotation) {
+            String fqn,
+            int typeParamCount,
+            boolean isInterface,
+            boolean isAnnotation,
+            boolean isThrowable,
+            boolean isAutoCloseable,
+            boolean isIterable) {
         return declarations.computeIfAbsent(fqn, key -> {
             int dot = key.lastIndexOf('.');
             String pkg = dot > 0 ? key.substring(0, dot) : "";
             String simple = dot > 0 ? key.substring(dot + 1) : key;
-            return new ExplicitImportTypeDeclaration(pkg, simple, key, Optional.empty(), typeParamCount, isInterface, isAnnotation, this);
+            return new ExplicitImportTypeDeclaration(
+                    pkg, simple, key, Optional.empty(), typeParamCount,
+                    isInterface, isAnnotation, isThrowable, isAutoCloseable, isIterable, this);
         });
     }
 
@@ -959,6 +1095,9 @@ final class ExplicitImportTypeSolver implements TypeSolver {
                     typeParamCount,
                     observedInterfaceHints.contains(key),
                     observedAnnotationHints.contains(key),
+                    observedThrowableHints.contains(key),
+                    observedAutoCloseableHints.contains(key),
+                    observedIterableHints.contains(key),
                     this));
         }
         return current;
@@ -980,6 +1119,9 @@ final class ExplicitImportTypeSolver implements TypeSolver {
         private final List<ResolvedConstructorDeclaration> constructors;
         private final boolean interfaceHint;
         private final boolean annotationHint;
+        private final boolean throwableHint;
+        private final boolean autoCloseableHint;
+        private final boolean iterableHint;
         private final TypeSolver solver;
 
         ExplicitImportTypeDeclaration(
@@ -990,6 +1132,9 @@ final class ExplicitImportTypeSolver implements TypeSolver {
                 int typeParamCount,
                 boolean interfaceHint,
                 boolean annotationHint,
+                boolean throwableHint,
+                boolean autoCloseableHint,
+                boolean iterableHint,
                 TypeSolver solver) {
             this.packageName = packageName;
             this.className = className;
@@ -999,6 +1144,9 @@ final class ExplicitImportTypeSolver implements TypeSolver {
             this.container = container;
             this.interfaceHint = interfaceHint;
             this.annotationHint = annotationHint;
+            this.throwableHint = throwableHint;
+            this.autoCloseableHint = autoCloseableHint;
+            this.iterableHint = iterableHint;
             this.solver = solver;
             var params = new ArrayList<ResolvedTypeParameterDeclaration>(typeParamCount);
             for (int i = 0; i < typeParamCount; i++) {
@@ -1006,6 +1154,16 @@ final class ExplicitImportTypeSolver implements TypeSolver {
             }
             this.typeParameters = List.copyOf(params);
             this.constructors = List.of(new ZeroArgConstructor(this));
+        }
+
+        private Optional<ResolvedReferenceTypeDeclaration> resolveRootType(String fqn) {
+            if (solver != null && solver.getRoot() != null) {
+                var ref = solver.getRoot().tryToSolveType(fqn);
+                if (ref.isSolved()) {
+                    return Optional.of(ref.getCorrespondingDeclaration());
+                }
+            }
+            return Optional.empty();
         }
 
         boolean isExplicitlyImported() {
@@ -1049,7 +1207,9 @@ final class ExplicitImportTypeSolver implements TypeSolver {
 
         @Override
         public List<ResolvedReferenceType> getAncestors(boolean acceptIncompleteList) {
-            return List.of();
+            var ancestors = new ArrayList<ResolvedReferenceType>(getAllSuperClasses());
+            ancestors.addAll(getAllInterfaces());
+            return List.copyOf(ancestors);
         }
 
         @Override
@@ -1064,7 +1224,25 @@ final class ExplicitImportTypeSolver implements TypeSolver {
 
         @Override
         public Set<MethodUsage> getAllMethods() {
-            return Set.of();
+            var out = new LinkedHashSet<MethodUsage>();
+            if (throwableHint) {
+                resolveRootType("java.lang.Throwable").ifPresent(t -> out.addAll(t.getAllMethods()));
+            } else {
+                resolveRootType("java.lang.Object").ifPresent(obj -> {
+                    for (MethodUsage mu : obj.getAllMethods()) {
+                        if (FINAL_OBJECT_METHODS.contains(mu.getName())) {
+                            out.add(mu);
+                        }
+                    }
+                });
+            }
+            if (autoCloseableHint) {
+                resolveRootType("java.lang.AutoCloseable").ifPresent(ac -> out.addAll(ac.getAllMethods()));
+            }
+            if (iterableHint) {
+                resolveRootType("java.lang.Iterable").ifPresent(it -> out.addAll(it.getAllMethods()));
+            }
+            return Collections.unmodifiableSet(out);
         }
 
         @Override
@@ -1075,6 +1253,37 @@ final class ExplicitImportTypeSolver implements TypeSolver {
         @Override
         public SymbolReference<ResolvedMethodDeclaration> solveMethod(
                 String name, List<ResolvedType> argumentsTypes, boolean staticOnly) {
+            if (staticOnly) {
+                return SymbolReference.unsolved();
+            }
+            if (throwableHint) {
+                var th = resolveRootType("java.lang.Throwable").orElse(null);
+                if (th instanceof MethodResolutionCapability cap) {
+                    var solved = cap.solveMethod(name, argumentsTypes, false);
+                    if (solved.isSolved()) return solved;
+                }
+            }
+            if (autoCloseableHint && "close".equals(name) && argumentsTypes.isEmpty()) {
+                var ac = resolveRootType("java.lang.AutoCloseable").orElse(null);
+                if (ac instanceof MethodResolutionCapability cap) {
+                    var solved = cap.solveMethod(name, argumentsTypes, false);
+                    if (solved.isSolved()) return solved;
+                }
+            }
+            if (iterableHint && ("iterator".equals(name) || "forEach".equals(name) || "spliterator".equals(name))) {
+                var it = resolveRootType("java.lang.Iterable").orElse(null);
+                if (it instanceof MethodResolutionCapability cap) {
+                    var solved = cap.solveMethod(name, argumentsTypes, false);
+                    if (solved.isSolved()) return solved;
+                }
+            }
+            if (FINAL_OBJECT_METHODS.contains(name)) {
+                var obj = resolveRootType("java.lang.Object").orElse(null);
+                if (obj instanceof MethodResolutionCapability cap) {
+                    var solved = cap.solveMethod(name, argumentsTypes, false);
+                    if (solved.isSolved()) return solved;
+                }
+            }
             return SymbolReference.unsolved();
         }
 
@@ -1084,6 +1293,33 @@ final class ExplicitImportTypeSolver implements TypeSolver {
                 List<ResolvedType> argumentsTypes,
                 Context invokationContext,
                 List<ResolvedType> typeParameters) {
+            if (throwableHint) {
+                var th = resolveRootType("java.lang.Throwable").orElse(null);
+                if (th instanceof MethodUsageResolutionCapability cap) {
+                    var solved = cap.solveMethodAsUsage(name, argumentsTypes, invokationContext, typeParameters);
+                    if (solved.isPresent()) return solved;
+                }
+            }
+            if (autoCloseableHint && "close".equals(name) && argumentsTypes.isEmpty()) {
+                var ac = resolveRootType("java.lang.AutoCloseable").orElse(null);
+                if (ac instanceof MethodUsageResolutionCapability cap) {
+                    var solved = cap.solveMethodAsUsage(name, argumentsTypes, invokationContext, typeParameters);
+                    if (solved.isPresent()) return solved;
+                }
+            }
+            if (iterableHint && ("iterator".equals(name) || "forEach".equals(name) || "spliterator".equals(name))) {
+                var it = resolveRootType("java.lang.Iterable").orElse(null);
+                if (it instanceof MethodUsageResolutionCapability cap) {
+                    var solved = cap.solveMethodAsUsage(name, argumentsTypes, invokationContext, typeParameters);
+                    if (solved.isPresent()) return solved;
+                }
+            }
+            if (FINAL_OBJECT_METHODS.contains(name)) {
+                var obj = resolveRootType("java.lang.Object").orElse(null);
+                if (obj instanceof MethodUsageResolutionCapability cap) {
+                    return cap.solveMethodAsUsage(name, argumentsTypes, invokationContext, typeParameters);
+                }
+            }
             return Optional.empty();
         }
 
@@ -1127,7 +1363,14 @@ final class ExplicitImportTypeSolver implements TypeSolver {
         public boolean canBeAssignedTo(ResolvedReferenceTypeDeclaration other) {
             if (other == null) return false;
             String otherName = other.getQualifiedName();
-            return qualifiedName.equals(otherName) || "java.lang.Object".equals(otherName);
+            if (qualifiedName.equals(otherName) || "java.lang.Object".equals(otherName)) return true;
+            if (throwableHint && ("java.lang.Throwable".equals(otherName) || "java.io.Serializable".equals(otherName))) {
+                return true;
+            }
+            if (autoCloseableHint && "java.lang.AutoCloseable".equals(otherName)) {
+                return true;
+            }
+            return iterableHint && "java.lang.Iterable".equals(otherName);
         }
 
         @Override
@@ -1156,33 +1399,66 @@ final class ExplicitImportTypeSolver implements TypeSolver {
 
         @Override
         public Optional<ResolvedReferenceType> getSuperClass() {
-            if (solver != null && solver.getRoot() != null) {
-                var obj = solver.getRoot().tryToSolveType("java.lang.Object");
-                if (obj.isSolved()) {
-                    return Optional.of(new ReferenceTypeImpl(obj.getCorrespondingDeclaration()));
-                }
-            }
-            return Optional.empty();
+            return resolveRootType(throwableHint ? "java.lang.Throwable" : "java.lang.Object")
+                    .map(ReferenceTypeImpl::new);
         }
 
         @Override
         public List<ResolvedReferenceType> getInterfaces() {
-            return List.of();
+            var ifaces = new ArrayList<ResolvedReferenceType>();
+            if (autoCloseableHint) {
+                resolveRootType("java.lang.AutoCloseable").ifPresent(ac -> ifaces.add(new ReferenceTypeImpl(ac)));
+            }
+            if (iterableHint) {
+                resolveRootType("java.lang.Iterable").ifPresent(it -> ifaces.add(new ReferenceTypeImpl(it)));
+            }
+            if (throwableHint) {
+                resolveRootType("java.io.Serializable").ifPresent(ser -> ifaces.add(new ReferenceTypeImpl(ser)));
+            }
+            return List.copyOf(ifaces);
         }
 
         @Override
         public List<ResolvedReferenceType> getAllSuperClasses() {
-            return getSuperClass().map(List::of).orElseGet(List::of);
+            var sup = getSuperClass();
+            if (sup.isEmpty()) return List.of();
+            var list = new ArrayList<ResolvedReferenceType>();
+            list.add(sup.orElseThrow());
+            if (throwableHint) {
+                try {
+                    for (ResolvedReferenceType anc : sup.orElseThrow().getAllAncestors()) {
+                        if (anc.getTypeDeclaration().map(ResolvedTypeDeclaration::isClass).orElse(false)) {
+                            list.add(anc);
+                        }
+                    }
+                } catch (RuntimeException | LinkageError ignored) {
+                    // Best-effort ancestor expansion.
+                }
+            }
+            return List.copyOf(list);
         }
 
         @Override
         public List<ResolvedReferenceType> getAllInterfaces() {
-            return List.of();
+            var ifaces = new LinkedHashMap<String, ResolvedReferenceType>();
+            for (ResolvedReferenceType direct : getInterfaces()) {
+                ifaces.putIfAbsent(direct.getQualifiedName(), direct);
+                try {
+                    for (ResolvedReferenceType anc : direct.getAllAncestors()) {
+                        if (anc.getTypeDeclaration().map(ResolvedTypeDeclaration::isInterface).orElse(false)) {
+                            ifaces.putIfAbsent(anc.getQualifiedName(), anc);
+                        }
+                    }
+                } catch (RuntimeException | LinkageError ignored) {
+                    // Best-effort ancestor expansion.
+                }
+            }
+            return List.copyOf(ifaces.values());
         }
 
         @Override
         public List<ResolvedReferenceType> getInterfacesExtended() {
-            return List.of();
+            return getAllInterfaces();
         }
 
         @Override

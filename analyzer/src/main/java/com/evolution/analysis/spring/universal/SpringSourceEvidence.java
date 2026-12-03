@@ -181,6 +181,7 @@ public final class SpringSourceEvidence {
             Map.entry("Nullable", "org.jspecify.annotations.Nullable"),
             Map.entry("NonNull", "org.jspecify.annotations.NonNull"),
             Map.entry("RepositoryRestResource", "org.springframework.data.rest.core.annotation.RepositoryRestResource"),
+            Map.entry("RestResource", "org.springframework.data.rest.core.annotation.RestResource"),
             Map.entry("RepositoryRestController", "org.springframework.data.rest.webmvc.RepositoryRestController"),
             Map.entry("BasePathAwareController", "org.springframework.data.rest.webmvc.BasePathAwareController"));
 
@@ -654,19 +655,23 @@ public final class SpringSourceEvidence {
         return i;
     }
 
-    private static Optional<String> sourceScopedSpringAnnotation(AnnotationUseRecord use, DocumentImports imports) {
+    private static String writtenAnnotationName(AnnotationUseRecord use) {
         String sp = use.spelling().stripLeading();
         if (!sp.startsWith("@"))
-            return Optional.empty();
+            return "";
         int i = 1;
         while (i < sp.length() && Character.isWhitespace(sp.charAt(i)))
             i++;
         int start = i;
         while (i < sp.length() && (Character.isJavaIdentifierPart(sp.charAt(i)) || sp.charAt(i) == '.'))
             i++;
-        if (i <= start)
+        return sp.substring(start, i);
+    }
+
+    private static Optional<String> sourceScopedSpringAnnotation(AnnotationUseRecord use, DocumentImports imports) {
+        String raw = writtenAnnotationName(use);
+        if (raw.isEmpty())
             return Optional.empty();
-        String raw = sp.substring(start, i);
         if (raw.indexOf('.') >= 0) {
             return QUALIFIED_SPRING_ANNOTATIONS.contains(raw) ? Optional.of(raw) : Optional.empty();
         }
@@ -699,6 +704,29 @@ public final class SpringSourceEvidence {
             }
         }
         return Optional.empty();
+    }
+
+    /** Declaration-only fallback for a captured explicit import in a partial classpath. */
+    Annotation webDeclarationAnnotation(Annotation annotation) {
+        if (annotation.name().isPresent() || framework.completeClasspath()
+                || validationMode != SpringFrameworkEvidence.ValidationMode.COMPATIBLE_FAMILY_OR_SOURCE_SCOPED) {
+            return annotation;
+        }
+        var use = annotation.use();
+        String written = writtenAnnotationName(use);
+        var imports = documentImports.get(use.span().document());
+        String qualified = written.contains(".") ? written
+                : imports == null ? "" : imports.explicitBySimpleName().getOrDefault(written, "");
+        if (!QUALIFIED_SPRING_ANNOTATIONS.contains(qualified)) {
+            return annotation;
+        }
+        var targets = annotationTargets.getOrDefault(List.of(use.owner(), use.span()), List.of()).stream()
+                .distinct().toList();
+        if (targets.size() > 1 || targets.stream().anyMatch(target ->
+                !qualified.equals(typeName(target)) || declarations.get(target).entity().origin() == EntityOrigin.PROJECT)) {
+            return annotation;
+        }
+        return new Annotation(use, Optional.of(qualified), annotation.evidence());
     }
 
     /**

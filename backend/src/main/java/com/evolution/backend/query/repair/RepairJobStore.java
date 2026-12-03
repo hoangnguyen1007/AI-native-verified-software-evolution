@@ -823,7 +823,7 @@ public final class RepairJobStore implements AutoCloseable {
                 sbx.executed(), sbx.isolationMode(), sbx.buildTool(), sbx.modules(),
                 sbx.compileExit(), sbx.testExit(), sbx.testsRun(), sbx.testsFailed(), sbx.testsErrors(),
                 sbx.classCount(), safeFailures, redact(sbx.logTail()),
-                sbx.captureDigest(), sbx.imageDigest(), sbx.inputsDigest());
+                sbx.captureDigest(), sbx.imageDigest(), sbx.inputsDigest(), sbx.jacocoCoverage());
         var safeBehav = r.behavioralDiff().map(bd -> new BehavioralDiffService.BehavioralDiffReport(
                 bd.verdict(), bd.executedChecksCount(),
                 bd.baselineTestsRun(), bd.baselineTestsFailed(),
@@ -1013,7 +1013,7 @@ public final class RepairJobStore implements AutoCloseable {
                 sbx.executed(), sbx.isolationMode(), sbx.buildTool(), sbx.modules(),
                 sbx.compileExit(), sbx.testExit(), sbx.testsRun(), sbx.testsFailed(), sbx.testsErrors(),
                 sbx.classCount(), failures, maxLogChars <= 0 ? "" : truncateStr(sbx.logTail(), maxLogChars),
-                sbx.captureDigest(), sbx.imageDigest(), sbx.inputsDigest());
+                sbx.captureDigest(), sbx.imageDigest(), sbx.inputsDigest(), sbx.jacocoCoverage());
     }
 
     private static Optional<BehavioralDiffService.BehavioralDiffReport> capBehavioral(

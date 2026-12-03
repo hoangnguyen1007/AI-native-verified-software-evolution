@@ -20,6 +20,10 @@ import static com.evolution.analysis.query.ArchitectureQuery.*;
  */
 public final class ArchitectureQueryService {
     public static final int DEFAULT_MEMO_CACHE_CAPACITY = 2048;
+    private static final Set<String> ENDPOINT_DECLARATION_FAMILIES = Set.of(
+            "spring.endpoint-declaration",
+            "jaxrs.endpoint-declaration",
+            "servlet.endpoint-declaration");
 
     private final KnowledgeGraph graph;
     private final ContentDigest graphIdentity;
@@ -1898,7 +1902,7 @@ public final class ArchitectureQueryService {
                         // Never leak host paths
                     }
                 }
-            } else if ("spring.endpoint-declaration".equals(family)) {
+            } else if (ENDPOINT_DECLARATION_FAMILIES.contains(family)) {
                 if (payload.get("route") instanceof Map<?, ?> routeObj) {
                     var route = GraphJson.object(routeObj);
                     String routePath = optionalText(route, "path");
@@ -3351,19 +3355,20 @@ public final class ArchitectureQueryService {
                 }
             }
         }
-        if (evidence.family().equals("spring.endpoint-declaration")) {
+        if (ENDPOINT_DECLARATION_FAMILIES.contains(evidence.family())) {
             var payload = read(evidence, budget);
             var route = GraphJson.object(payload.get("route"));
-            String label = String.join(",",
-                    GraphJson.array(route.get("methods")).stream().map(GraphJson::string).toList()) + " "
-                    + GraphJson.string(route.get("path"));
+            String methodsStr = String.join(",",
+                    GraphJson.array(route.get("methods")).stream().map(GraphJson::string).toList());
+            String routePath = GraphJson.string(route.get("path"));
+            String label = methodsStr.isEmpty() ? routePath : methodsStr + " " + routePath;
             if (label.length() <= 16512 && label.chars().noneMatch(Character::isISOControl)) {
                 name = Optional.of(label);
                 spelling = name;
             } else
                 budget.qualify("ENDPOINT_LABEL_UNAVAILABLE");
-            module = Optional.of(GraphJson.string(payload.get("module")));
-            sourceSet = Optional.of(GraphJson.string(payload.get("sourceSet")));
+            module = Optional.ofNullable(optionalText(payload, "module")).filter(s -> !s.isBlank());
+            sourceSet = Optional.ofNullable(optionalText(payload, "sourceSet")).filter(s -> !s.isBlank());
             origin = Optional.of("PROJECT");
         }
         if (evidence.family().equals("java.http-client-call") && name.isEmpty()) {
@@ -3929,12 +3934,13 @@ public final class ArchitectureQueryService {
                     .toList());
             return new EvidenceView(evidence.identity(), evidence.family(), true, metadata);
         }
-        if (evidence.family().equals("spring.endpoint-declaration")) {
+        if (ENDPOINT_DECLARATION_FAMILIES.contains(evidence.family())) {
             var payload = read(evidence, budget);
             var metadata = new TreeMap<>(
                     select(payload, Set.of("schema", "scope", "activation", "runtimeObserved", "module", "sourceSet")));
             metadata.put("route", select(GraphJson.object(payload.get("route")),
-                    Set.of("controller", "handler", "path", "methods", "implicitHead", "evidence")));
+                    Set.of("controller", "handler", "path", "methods", "implicitHead", "evidence",
+                            "kind", "spec", "consumes", "produces", "derivation")));
             return new EvidenceView(evidence.identity(), evidence.family(), true, metadata);
         }
         if (evidence.family().equals("polyglot.build-component")) {
@@ -3945,7 +3951,8 @@ public final class ArchitectureQueryService {
             return new EvidenceView(evidence.identity(), evidence.family(), true,
                     select(read(evidence, budget),
                             Set.of("serviceName", "name", "directory", "spec", "trust", "runtimeObserved",
-                                    "evidenceLayers", "hasDockerfile", "componentRole", "isTestOnlyModule")));
+                                    "evidenceLayers", "hasDockerfile", "componentRole", "isTestOnlyModule",
+                                    "infraCategory")));
         }
         if (evidence.family().equals("architecture.component-classification")) {
             return new EvidenceView(evidence.identity(), evidence.family(), true,
@@ -3956,11 +3963,11 @@ public final class ArchitectureQueryService {
         if (evidence.family().equals("architecture.infra-component")) {
             return new EvidenceView(evidence.identity(), evidence.family(), true,
                     select(read(evidence, budget), Set.of("name", "image", "spec", "trust", "runtimeObserved",
-                            "evidenceLayers")));
+                            "evidenceLayers", "infraCategory", "componentRole")));
         }
         if (evidence.family().equals("architecture.external-actor")) {
             return new EvidenceView(evidence.identity(), evidence.family(), true,
-                    select(read(evidence, budget), Set.of("name", "trust", "rule", "runtimeObserved")));
+                    select(read(evidence, budget), Set.of("name", "host", "category", "trust", "rule", "runtimeObserved")));
         }
         if (evidence.family().equals("architecture.declarative-topology")) {
             return new EvidenceView(evidence.identity(), evidence.family(), true,

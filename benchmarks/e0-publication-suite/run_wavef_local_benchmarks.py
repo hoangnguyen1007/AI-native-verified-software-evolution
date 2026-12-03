@@ -21,6 +21,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import urllib.error
@@ -36,6 +37,8 @@ if str(SUITE_DIR) not in sys.path:
 import env_provenance  # noqa: E402
 import evaluate_blind_holdout  # noqa: E402
 import run_online_microsecend_benchmark as micro  # noqa: E402
+from measurement_provenance import (git_identity, harness_identity, read_job_telemetry,
+                                    same_result, sha256_file, write_json)  # noqa: E402
 from run_three_way_benchmark import compute_distribution_stats  # noqa: E402
 
 REPO_ROOT = SUITE_DIR.parent.parent
@@ -144,6 +147,7 @@ def start_workbench(
         "-Xms256m",
         f"-Xmx{xmx}",
         "-XX:+UseG1GC",
+        "-Devo.workbench.buildMode=off",
         "-jar",
         str(jar_path),
         str(repo_dir),
@@ -194,6 +198,38 @@ def stop_workbench(proc: subprocess.Popen, log_handle) -> None:
         log_handle.close()
 
 
+def create_scratch_warmup_repo(parent: Path) -> Path:
+    warm_dir = parent / "jvm-warmup-repo"
+    src_dir = warm_dir / "src" / "main" / "java" / "com" / "acme"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    (warm_dir / "pom.xml").write_text(
+        "<project><modelVersion>4.0.0</modelVersion><groupId>com.acme</groupId>"
+        "<artifactId>warmup</artifactId><version>1.0.0</version></project>\n",
+        encoding="utf-8",
+    )
+    (src_dir / "WarmupMarker.java").write_text(
+        "package com.acme;\npublic final class WarmupMarker { public int ping() { return 1; } }\n",
+        encoding="utf-8",
+    )
+    return warm_dir
+
+
+def register_local_connection(base_url: str, repo_dir: Path) -> str:
+    code, doc = http_json(
+        f"{base_url}/api/v1/analysis/connections",
+        method="POST",
+        payload={"source": str(repo_dir)},
+        timeout=30.0,
+    )
+    if code not in (200, 201):
+        raise RuntimeError(f"Connect failed ({code}): {doc}")
+    data = doc.get("data", doc)
+    conn_id = str(data.get("setup") or data.get("id") or "")
+    if not conn_id:
+        raise RuntimeError(f"Missing connection id in response: {doc}")
+    return conn_id
+
+
 def run_job(
     base_url: str,
     *,
@@ -201,9 +237,11 @@ def run_job(
     profile: str = "strict",
     force: bool = False,
     timeout_s: float = 300.0,
+    setup_id: str | None = None,
 ) -> dict[str, Any]:
-    _, setup_doc = http_json(f"{base_url}/api/v1/analysis/setups")
-    setup_id = setup_doc["data"]["items"][0]["id"]
+    if not setup_id:
+        _, setup_doc = http_json(f"{base_url}/api/v1/analysis/setups")
+        setup_id = setup_doc["data"]["items"][0]["id"]
     t0 = time.perf_counter()
     code, post_doc = http_json(
         f"{base_url}/api/v1/analysis/jobs",
@@ -228,28 +266,76 @@ def run_job(
         view = g_doc["data"]
         last_view = view
         state = view.get("state")
-        if state in ("SUCCEEDED", "PARTIAL") and view.get("result") is not None:
+        if state in ("SUCCEEDED", "PARTIAL", "FAILED", "CANCELLED", "TIMED_OUT", "EMPTY"):
             wall_ms = (time.perf_counter() - t0) * 1000.0
-            res = view["result"]
-            return {
+            telemetry = read_job_telemetry(get_telemetry_json(base_url), job_id)
+            res = view.get("result") or {}
+            observation = {
+                "job_id": job_id,
                 "state": state,
+                "mode": mode,
+                "profile": profile,
+                "force": force,
                 "wallMs": round(wall_ms, 2),
-                "elapsedMillis": float(view.get("elapsedMillis", wall_ms)),
-                "snapshot": res["snapshot"],
-                "graph": res["graph"],
-                "gapCount": res["gapCount"],
+                "elapsedMillis": view.get("elapsedMillis"),
+                "snapshot": res.get("snapshot"),
+                "graph": res.get("graph"),
+                "gapCount": res.get("gapCount"),
                 "reuseDecision": view.get("reuseDecision"),
-                "stageMillis": view.get("stageMillis", {}),
+                "stageMillis": telemetry.get("stage_ms", {}),
+                "telemetry": telemetry,
                 "graphSummary": res.get("graphSummary") or {},
             }
-        if state in ("FAILED", "CANCELLED", "TIMED_OUT", "EMPTY"):
-            raise RuntimeError(f"Job {job_id} failed: {state} {view.get('error')}")
+            if state in ("SUCCEEDED", "PARTIAL") and observation["graph"] and observation["snapshot"]:
+                return observation
+            raise JobMeasurementError(f"JOB_{state}", observation)
         time.sleep(0.2)
     try:
         http_json(f"{base_url}/api/v1/analysis/jobs/{job_id}/cancel", method="POST", payload={})
     except Exception:
         pass
-    raise RuntimeError(f"Job {job_id} timed out after {timeout_s}s: {last_view.get('state')}/{last_view.get('stage')}")
+    raise JobMeasurementError("JOB_TIMEOUT", {
+        "job_id": job_id, "state": last_view.get("state"), "stage": last_view.get("stage"),
+        "mode": mode, "profile": profile, "force": force, "wallMs": round((time.perf_counter() - t0) * 1000, 2),
+        "telemetry": read_job_telemetry(get_telemetry_json(base_url), job_id),
+    })
+
+
+def get_telemetry_json(base_url: str):
+    def get(path: str) -> dict[str, Any]:
+        code, data = http_json(f"{base_url}{path}", timeout=30)
+        if code != 200:
+            raise RuntimeError("Telemetry HTTP request failed")
+        return data
+    return get
+
+
+class JobMeasurementError(RuntimeError):
+    def __init__(self, code: str, observation: dict[str, Any]):
+        super().__init__(code)
+        self.observation = observation
+
+
+def stage_source(src_repo: Path, frozen: dict[str, Any], destination: Path) -> dict[str, Any]:
+    destination.mkdir()
+    entries = subprocess.check_output(
+        ["git", "-C", str(src_repo), "ls-tree", "-r", "-z", frozen["commit"]]
+    )
+    gitlink_gaps = []
+    for entry in entries.split(b"\0"):
+        if entry.startswith(b"160000 commit "):
+            header, path = entry.split(b"\t", 1)
+            gitlink_gaps.append({"code": "SUBMODULE_COMMIT_REQUIRED", "commit": header.split()[2].decode("ascii"),
+                                 "path": path.decode("utf-8", errors="replace")})
+    archive = destination.parent / (destination.name + ".tar")
+    subprocess.run(["git", "-C", str(src_repo), "archive", "--format=tar", "-o", str(archive),
+                    frozen["commit"]], check=True)
+    try:
+        with tarfile.open(archive) as stream:
+            stream.extractall(path=destination, filter="data")
+        return {"archive_sha256": sha256_file(archive), "gitlink_gaps": gitlink_gaps}
+    finally:
+        archive.unlink()
 
 
 def insert_java_edit_marker(java_file: Path) -> None:
@@ -277,7 +363,8 @@ def bench_three_way(
     xmx: str = "2g",
     timeout_s: float = 300.0,
 ) -> dict[str, Any]:
-    cold_ms, warm_ms, edit_ms, cold_edit_ms = [], [], [], []
+    cold_ms, warm_ms, warm_forced_ms, edit_ms, cold_edit_ms = [], [], [], [], []
+    job_runs = []
     parity_ok = 0
     last_gaps = 0
     for i in range(repeats):
@@ -290,37 +377,54 @@ def bench_three_way(
             st2 = tpath / "state2"
             for d in (m2, st1, st2):
                 d.mkdir(parents=True, exist_ok=True)
-            proc, lh, base = start_workbench(jar_path, repo_copy, coord, m2, st1, tpath / "s1.log", find_free_port(), xmx=xmx)
+            warm_scratch = create_scratch_warmup_repo(tpath)
+            proc, lh, base = start_workbench(jar_path, warm_scratch, "https://example.test/warmup.git", m2, st1, tpath / "s1.log", find_free_port(), xmx=xmx)
             try:
-                cold = run_job(base, mode=mode, profile=profile, force=False, timeout_s=timeout_s)
-                warm = run_job(base, mode=mode, profile=profile, force=True, timeout_s=timeout_s)
+                if mode == "SYNTAX_FAST":
+                    run_job(base, mode="SYNTAX_FAST", profile=profile, force=False, timeout_s=60.0)
+                target_setup = register_local_connection(base, repo_copy)
+                cold = run_job(base, mode=mode, profile=profile, force=False, timeout_s=timeout_s, setup_id=target_setup)
+                warm = run_job(base, mode=mode, profile=profile, force=False, timeout_s=timeout_s, setup_id=target_setup)
+                warm_forced = run_job(base, mode=mode, profile=profile, force=True, timeout_s=timeout_s, setup_id=target_setup)
                 insert_java_edit_marker(repo_copy / edit_rel)
-                warm_edit = run_job(base, mode=mode, profile=profile, force=True, timeout_s=timeout_s)
+                warm_edit = run_job(base, mode=mode, profile=profile, force=False, timeout_s=timeout_s, setup_id=target_setup)
             finally:
                 stop_workbench(proc, lh)
 
-            proc2, lh2, base2 = start_workbench(jar_path, repo_copy, coord, m2, st2, tpath / "s2.log", find_free_port(), xmx=xmx)
+            proc2, lh2, base2 = start_workbench(jar_path, warm_scratch, "https://example.test/warmup.git", m2, st2, tpath / "s2.log", find_free_port(), xmx=xmx)
             try:
-                cold_edit = run_job(base2, mode=mode, profile=profile, force=False, timeout_s=timeout_s)
+                if mode == "SYNTAX_FAST":
+                    run_job(base2, mode="SYNTAX_FAST", profile=profile, force=False, timeout_s=60.0)
+                target_setup2 = register_local_connection(base2, repo_copy)
+                cold_edit = run_job(base2, mode=mode, profile=profile, force=False, timeout_s=timeout_s, setup_id=target_setup2)
             finally:
                 stop_workbench(proc2, lh2)
 
-            if cold["snapshot"] != warm["snapshot"] or cold["graph"] != warm["graph"]:
-                raise AssertionError(f"{repo_label}/{mode} Cold != Warm NO_CHANGE")
+            if not same_result(cold, warm):
+                raise AssertionError(f"{repo_label}/{mode} Cold != Warm NO_CHANGE (reuse)")
+            if not same_result(cold, warm_forced):
+                raise AssertionError(f"{repo_label}/{mode} Cold != Warm Forced Recompute")
             if warm_edit["snapshot"] == cold["snapshot"]:
                 raise AssertionError(f"{repo_label}/{mode} Edit did not change snapshot")
-            if warm_edit["snapshot"] != cold_edit["snapshot"] or warm_edit["graph"] != cold_edit["graph"]:
+            if not same_result(warm_edit, cold_edit):
                 raise AssertionError(f"{repo_label}/{mode} Warm 1-File Edit != Cold Edited")
+            job_runs.append({
+                "cold": cold, "warm_no_change": warm, "warm_forced": warm_forced,
+                "warm_1file_edit": warm_edit, "cold_edited": cold_edit,
+                "edit": {"path": edit_rel, "sha256": sha256_file(repo_copy / edit_rel)},
+            })
             parity_ok += 1
             last_gaps = cold["gapCount"]
             cold_ms.append(cold["elapsedMillis"])
             warm_ms.append(warm["elapsedMillis"])
+            warm_forced_ms.append(warm_forced["elapsedMillis"])
             edit_ms.append(warm_edit["elapsedMillis"])
             cold_edit_ms.append(cold_edit["elapsedMillis"])
             print(
                 f"[{repo_label} {mode} {i+1}/{repeats}] cold={cold['elapsedMillis']:.0f}ms "
-                f"warm={warm['elapsedMillis']:.0f}ms edit={warm_edit['elapsedMillis']:.0f}ms "
-                f"cold_edit={cold_edit['elapsedMillis']:.0f}ms gaps={last_gaps} parity=OK",
+                f"warm_nc={warm['elapsedMillis']:.0f}ms warm_forced={warm_forced['elapsedMillis']:.0f}ms "
+                f"edit={warm_edit['elapsedMillis']:.0f}ms cold_edit={cold_edit['elapsedMillis']:.0f}ms "
+                f"gaps={last_gaps} parity=OK",
                 flush=True,
             )
 
@@ -328,16 +432,21 @@ def bench_three_way(
         "repo": repo_label,
         "mode": mode,
         "profile": profile,
+        "heap": f"-Xmx{xmx}",
+        "cache": "separate_workbench_state_for_cold_and_cold_edited",
+        "job_runs": job_runs,
         "repeats": repeats,
         "gap_count": last_gaps,
         "sha256_3way_parity": f"{parity_ok}/{repeats}",
         "cold_elapsed_ms": compute_distribution_stats(cold_ms),
         "warm_no_change_elapsed_ms": compute_distribution_stats(warm_ms),
+        "warm_forced_recompute_elapsed_ms": compute_distribution_stats(warm_forced_ms),
         "warm_1file_edit_elapsed_ms": compute_distribution_stats(edit_ms),
         "cold_edited_elapsed_ms": compute_distribution_stats(cold_edit_ms),
         "raw_runs": {
             "cold_ms": cold_ms,
             "warm_ms": warm_ms,
+            "warm_forced_ms": warm_forced_ms,
             "warm_edit_ms": edit_ms,
             "cold_edited_ms": cold_edit_ms,
         },
@@ -363,9 +472,48 @@ def extract_graph_components_and_edges(base_url: str, graph_id: str, snapshot_id
         for e in topo["raw_edges"]
         if micro.norm_strict(e["source"]) and micro.norm_strict(e["target"]) and micro.norm_strict(e["source"]) != micro.norm_strict(e["target"])
     }
+    obs_comps: list[str] = []
+    obs_base_req = {
+        "context": snapshot_id,
+        "scope": "ENTITY",
+        "projection": "BOUNDED_UNION",
+        "direction": "OUTGOING",
+        "relationshipKinds": micro.EDGE_KINDS,
+        "limits": {
+            "maxDepth": 20, "maxSteps": 100000, "maxResults": 50,
+            "maxVertices": 100000, "maxEdges": 500000,
+        },
+    }
+    obs_query_kinds = [
+        ("INFRA_COMPONENT", {"architecture.infra-component"}),
+        ("BUILD_COMPONENT", {"architecture.service-identity"}),
+        ("SERVICE_COMPONENT", {"architecture.service-identity"}),
+    ]
+    for node_kind, fam_set in obs_query_kinds:
+        items_of_kind = micro.fetch_paged(base_url, graph_id, "entities", {
+            **obs_base_req,
+            "population": {"nodeKinds": [node_kind]},
+        })
+        for ent in items_of_kind:
+            cname = str(ent.get("canonicalName") or ent.get("spelling") or "")
+            if not cname:
+                continue
+            for ref in ent.get("evidence", []):
+                ev_res = micro.http_json(base_url, "POST", f"/api/v1/graphs/{graph_id}/queries/evidence", {
+                    "request": obs_base_req,
+                    "arguments": {"reference": str(ref)},
+                })["data"]
+                items = ev_res.get("items") or []
+                if items and items[0].get("family") in fam_set:
+                    cat = str((items[0].get("metadata") or {}).get("infraCategory") or "")
+                    if cat == "OBSERVABILITY":
+                        obs_comps.append(cname)
+                    break
     return {
+        "collection": topo["collection"],
         "build_components": sorted(set(build_comps)),
         "infra_components": sorted(set(infra_comps)),
+        "observability_components": sorted(set(obs_comps)),
         "external_actors": sorted(set(ext_actors)),
         "leaf_components": [c["name"] for c in topo["leaf_components"]],
         "edges": sorted(f"{a} -> {b}" for a, b in edges_norm),
@@ -378,6 +526,7 @@ def bench_online_boutique(jar_path: Path, src_repo: Path, repeats: int, split_do
     coord = "https://github.com/GoogleCloudPlatform/microservices-demo.git"
     fast_cold, fast_warm, fast_dfd = [], [], []
     fast_parity = 0
+    fast_jobs = []
     for i in range(repeats):
         with tempfile.TemporaryDirectory(prefix=f"evo-wf-ob-fast-{i}-") as tmp:
             tpath = Path(tmp)
@@ -387,9 +536,10 @@ def bench_online_boutique(jar_path: Path, src_repo: Path, repeats: int, split_do
             proc, lh, base = start_workbench(jar_path, src_repo, coord, m2, st, tpath / "srv.log", find_free_port(), xmx="3g")
             try:
                 c = run_job(base, mode="SYNTAX_FAST", profile="strict", force=False)
-                w = run_job(base, mode="SYNTAX_FAST", profile="strict", force=True)
-                d = run_job(base, mode="SYNTAX_FAST", profile="dfd-export", force=True)
-                assert c["snapshot"] == w["snapshot"] == d["snapshot"] and c["graph"] == w["graph"]
+                w = run_job(base, mode="SYNTAX_FAST", profile="strict", force=False)
+                d = run_job(base, mode="SYNTAX_FAST", profile="dfd-export", force=False)
+                assert same_result(c, w) and c["snapshot"] == d["snapshot"]
+                fast_jobs.append({"cold": c, "warm_no_change": w, "dfd": d})
                 fast_parity += 1
                 fast_cold.append(c["elapsedMillis"])
                 fast_warm.append(w["elapsedMillis"])
@@ -408,15 +558,17 @@ def bench_online_boutique(jar_path: Path, src_repo: Path, repeats: int, split_do
         proc, lh, base = start_workbench(jar_path, src_repo, coord, m2, st, tpath / "srv.log", find_free_port(), xmx="3g")
         try:
             for prof in ("strict", "dfd-export"):
-                cold = run_job(base, mode="FULL", profile=prof, force=(prof != "strict"), timeout_s=300.0)
-                warm = run_job(base, mode="FULL", profile=prof, force=True, timeout_s=300.0)
-                assert cold["graph"] == warm["graph"], f"Online Boutique FULL {prof} Cold!=Warm"
+                cold = run_job(base, mode="FULL", profile=prof, force=False, timeout_s=300.0)
+                warm = run_job(base, mode="FULL", profile=prof, force=False, timeout_s=300.0)
+                assert same_result(cold, warm), f"Online Boutique FULL {prof} Cold!=Warm"
                 ext = extract_graph_components_and_edges(base, cold["graph"], cold["snapshot"])
                 comp_score = evaluate_blind_holdout.score_online_boutique_components(
                     ext["build_components"], ext["infra_components"], split_doc
                 )
                 conn_score = micro.compute_prf(ext["edge_pairs"], ONLINE_BOUTIQUE_GT_EDGES_16)
                 full_scores[prof] = {
+                    "job_runs": {"cold": cold, "warm_no_change": warm},
+                    "collection": ext["collection"],
                     "elapsed_ms": cold["elapsedMillis"],
                     "warm_elapsed_ms": warm["elapsedMillis"],
                     "sha256_match": cold["graph"] == warm["graph"],
@@ -437,7 +589,9 @@ def bench_online_boutique(jar_path: Path, src_repo: Path, repeats: int, split_do
 
     return {
         "repo": "GoogleCloudPlatform/microservices-demo",
+        "heap": "-Xmx3g",
         "syntax_fast_n5": {
+            "job_runs": fast_jobs,
             "repeats": repeats,
             "sha256_parity": f"{fast_parity}/{repeats}",
             "cold_elapsed_ms": compute_distribution_stats(fast_cold),
@@ -450,8 +604,15 @@ def bench_online_boutique(jar_path: Path, src_repo: Path, repeats: int, split_do
 
 
 def count_raw_endpoints_and_families(base_url: str, graph_id: str, snapshot_id: str) -> dict[str, Any]:
-    g_meta = micro.http_json(base_url, "GET", f"/api/v1/graphs/{graph_id}", timeout_s=30).get("data", {})
-    contexts = [c for c in (g_meta.get("contexts") or []) if isinstance(c, dict)]
+    errors = []
+    try:
+        g_meta = micro.http_json(base_url, "GET", f"/api/v1/graphs/{graph_id}", timeout_s=30)["data"]
+        contexts = g_meta["contexts"]
+        if not isinstance(contexts, list):
+            raise ValueError("Invalid graph contexts")
+    except Exception as exc:
+        contexts = []
+        errors.append({"code": "CONTEXT_DISCOVERY_FAILED", "context": snapshot_id, "error_type": type(exc).__name__})
     base_req = {
         "context": snapshot_id,
         "scope": "ENTITY",
@@ -466,7 +627,23 @@ def count_raw_endpoints_and_families(base_url: str, graph_id: str, snapshot_id: 
     fam_counts: dict[str, int] = {}
     per_ctx: dict[str, int] = {}
     total_nodes = 0
+    unredacted_count = 0
     seen_identities: set[str] = set()
+    expected_contexts = 0
+    complete_contexts = 0
+
+    def context_items(cid: str):
+        count = 0
+        try:
+            for entity in micro.fetch_paged(base_url, graph_id, "entities", {
+                **base_req, "context": cid, "population": {"nodeKinds": ["ENDPOINT"]},
+            }):
+                count += 1
+                yield entity
+        except Exception as exc:
+            errors.append({"code": getattr(exc, "code", "QUERY_REQUEST_FAILED"), "operation": "endpoints",
+                           "context": cid, "items_read": count, "page": getattr(exc, "page", None)})
+
     for ctx in contexts:
         cid = str(ctx.get("identity") or "")
         if not cid or cid == snapshot_id:
@@ -476,15 +653,11 @@ def count_raw_endpoints_and_families(base_url: str, graph_id: str, snapshot_id: 
             continue
         if str(ctx.get("kind") or "") != "java" and str(ctx.get("family") or "") != "analysis.manifest":
             continue
-        ep_items = micro.fetch_paged(base_url, graph_id, "entities", {
-            **base_req,
-            "context": cid,
-            "population": {"nodeKinds": ["ENDPOINT"]},
-        })
+        expected_contexts += 1
+        before_errors = len(errors)
         mod_label = str(ctx.get("modulePath") or ctx.get("label") or cid)
-        if ep_items:
-            per_ctx[mod_label] = per_ctx.get(mod_label, 0) + len(ep_items)
-        for ent in ep_items:
+        for ent in context_items(cid):
+            per_ctx[mod_label] = per_ctx.get(mod_label, 0) + 1
             eid = str(ent.get("identity") or "")
             if eid and eid in seen_identities:
                 continue
@@ -493,27 +666,40 @@ def count_raw_endpoints_and_families(base_url: str, graph_id: str, snapshot_id: 
             total_nodes += 1
             fam = ""
             for ref in ent.get("evidence", []):
-                ev_res = micro.http_json(base_url, "POST", f"/api/v1/graphs/{graph_id}/queries/evidence", {
-                    "request": {**base_req, "context": cid},
-                    "arguments": {"reference": str(ref)},
-                })["data"]
-                items = ev_res.get("items") or []
+                try:
+                    ev_res = micro.http_json(base_url, "POST", f"/api/v1/graphs/{graph_id}/queries/evidence", {
+                        "request": {**base_req, "context": cid},
+                        "arguments": {"reference": str(ref)},
+                    })
+                    items = micro.query_data(ev_res, 1)["items"]
+                except Exception as exc:
+                    errors.append({"code": getattr(exc, "code", "QUERY_REQUEST_FAILED"), "operation": "evidence",
+                                   "context": cid, "reference": str(ref)})
+                    continue
                 if items:
                     fam = str(items[0].get("family") or "")
+                    if (items[0].get("metadata") or {}).get("route"):
+                        unredacted_count += 1
                     break
             fam_key = fam or "unknown"
             fam_counts[fam_key] = fam_counts.get(fam_key, 0) + 1
+        complete_contexts += len(errors) == before_errors
     return {
         "endpoints_total": total_nodes,
+        "endpoints_with_route_metadata": unredacted_count,
         "endpoint_families": fam_counts,
         "endpoints_per_context": per_ctx,
+        "coverage": {"status": "INCOMPLETE" if errors else "COMPLETE",
+                     "expected": None if not contexts and errors else expected_contexts,
+                     "complete": complete_contexts, "failed": expected_contexts - complete_contexts,
+                     "errors": errors},
     }
 
 
 def bench_shopizer_inplace(jar_path: Path, src_repo: Path, repeats: int = 5) -> dict[str, Any]:
-    coord = "https://github.com/shopizer-ecommerce/shopizer.git"
-    cold_ms, warm_ms = [], []
+    cold_ms, warm_ms, warm_forced_ms = [], [], []
     parity_ok = 0
+    job_runs = []
     last_gaps = 0
     for i in range(repeats):
         with tempfile.TemporaryDirectory(prefix=f"evo-wf-shop-inplace-{i}-") as tmp:
@@ -521,19 +707,27 @@ def bench_shopizer_inplace(jar_path: Path, src_repo: Path, repeats: int = 5) -> 
             m2, st = tpath / "m2", tpath / "state"
             m2.mkdir()
             st.mkdir()
-            proc, lh, base = start_workbench(jar_path, src_repo, coord, m2, st, tpath / "srv.log", find_free_port(), xmx="3g")
+            warm_scratch = create_scratch_warmup_repo(tpath)
+            proc, lh, base = start_workbench(jar_path, warm_scratch, "https://example.test/warmup.git", m2, st, tpath / "srv.log", find_free_port(), xmx="3g")
             try:
-                cold = run_job(base, mode="SYNTAX_FAST", profile="strict", force=False, timeout_s=300.0)
-                warm = run_job(base, mode="SYNTAX_FAST", profile="strict", force=True, timeout_s=300.0)
-                if cold["snapshot"] != warm["snapshot"] or cold["graph"] != warm["graph"]:
+                # Warm JVM JIT + Tree-sitter native library on a 1-file scratch repo before Cold target timing.
+                run_job(base, mode="SYNTAX_FAST", profile="strict", force=False, timeout_s=60.0)
+                target_setup = register_local_connection(base, src_repo)
+                cold = run_job(base, mode="SYNTAX_FAST", profile="strict", force=False, timeout_s=300.0, setup_id=target_setup)
+                warm = run_job(base, mode="SYNTAX_FAST", profile="strict", force=False, timeout_s=300.0, setup_id=target_setup)
+                warm_forced = run_job(base, mode="SYNTAX_FAST", profile="strict", force=True, timeout_s=300.0, setup_id=target_setup)
+                if not same_result(cold, warm) or not same_result(cold, warm_forced):
                     raise AssertionError("shopizer_inplace Cold != Warm NO_CHANGE")
+                job_runs.append({"cold": cold, "warm_no_change": warm, "warm_forced": warm_forced})
                 parity_ok += 1
                 last_gaps = cold["gapCount"]
                 cold_ms.append(cold["elapsedMillis"])
                 warm_ms.append(warm["elapsedMillis"])
+                warm_forced_ms.append(warm_forced["elapsedMillis"])
                 print(
                     f"[shopizer SYNTAX_FAST in-place {i+1}/{repeats}] cold={cold['elapsedMillis']:.0f}ms "
-                    f"warm={warm['elapsedMillis']:.0f}ms gaps={last_gaps} parity=OK",
+                    f"warm_nc={warm['elapsedMillis']:.0f}ms warm_forced={warm_forced['elapsedMillis']:.0f}ms "
+                    f"gaps={last_gaps} parity=OK",
                     flush=True,
                 )
             finally:
@@ -543,12 +737,15 @@ def bench_shopizer_inplace(jar_path: Path, src_repo: Path, repeats: int = 5) -> 
         "mode": "SYNTAX_FAST",
         "profile": "strict",
         "execution_style": "in_place_no_repo_copy",
+        "heap": "-Xmx3g",
+        "job_runs": job_runs,
         "repeats": repeats,
         "gap_count": last_gaps,
         "sha256_parity": f"{parity_ok}/{repeats}",
         "cold_elapsed_ms": compute_distribution_stats(cold_ms),
         "warm_no_change_elapsed_ms": compute_distribution_stats(warm_ms),
-        "raw_runs": {"cold_ms": cold_ms, "warm_ms": warm_ms},
+        "warm_forced_recompute_elapsed_ms": compute_distribution_stats(warm_forced_ms),
+        "raw_runs": {"cold_ms": cold_ms, "warm_ms": warm_ms, "warm_forced_ms": warm_forced_ms},
     }
 
 
@@ -556,11 +753,10 @@ def bench_teastore(
     jar_path: Path,
     src_repo: Path,
     m2_source: Path | None,
-    existing_three_way: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     coord = "https://github.com/DescartesResearch/TeaStore.git"
     edit_rel = "services/tools.descartes.teastore.registry/src/main/java/tools/descartes/teastore/registry/rest/HeartbeatInfo.java"
-    strict_3way = existing_three_way or bench_three_way(
+    strict_3way = bench_three_way(
         jar_path, "teastore", src_repo, coord, edit_rel,
         mode="FULL", profile="strict", repeats=1, m2_source=m2_source, xmx="3g", timeout_s=300.0,
     )
@@ -574,19 +770,24 @@ def bench_teastore(
         proc, lh, base = start_workbench(jar_path, src_repo, coord, m2, st, tpath / "srv.log", find_free_port(), xmx="3g")
         try:
             for prof in ("strict", "dfd-export"):
-                res = run_job(base, mode="FULL", profile=prof, force=(prof != "strict"), timeout_s=300.0)
+                res = run_job(base, mode="FULL", profile=prof, force=False, timeout_s=300.0)
                 ext = extract_graph_components_and_edges(base, res["graph"], res["snapshot"])
                 raw_ep = count_raw_endpoints_and_families(base, res["graph"], res["snapshot"])
                 profile_stats[prof] = {
+                    "job_runs": {"analysis": res},
+                    "collection": ext["collection"],
                     "elapsed_ms": res["elapsedMillis"],
                     "gap_count": res["gapCount"],
                     "endpoints_total": raw_ep["endpoints_total"],
                     "endpoint_families": raw_ep["endpoint_families"],
                     "endpoints_per_context": raw_ep["endpoints_per_context"],
-                    "endpoints_with_unredacted_route_metadata": len(ext["endpoints"]),
+                    "endpoint_inventory_coverage": raw_ep["coverage"],
+                    "endpoints_with_unredacted_route_metadata": raw_ep["endpoints_with_route_metadata"],
+                    "unique_topology_endpoints": len(ext["endpoints"]),
                     "evidence_redaction_note": (
-                        "ArchitectureQueryService.describeEvidence (line 3932) whitelists spring.endpoint-declaration "
-                        "but redacts jaxrs/servlet.endpoint-declaration metadata to {}"
+                        "none"
+                        if (raw_ep["endpoints_total"] == 0 or raw_ep["endpoints_with_route_metadata"] == raw_ep["endpoints_total"])
+                        else "some endpoint families were redacted by describeEvidence"
                     ),
                     "edges_count": len(ext["edges"]),
                     "build_components_count": len(ext["build_components"]),
@@ -599,7 +800,7 @@ def bench_teastore(
                 )
         finally:
             stop_workbench(proc, lh)
-    return {"three_way_strict": strict_3way, "profiles": profile_stats}
+    return {"three_way_strict": strict_3way, "profiles": profile_stats, "heap": "-Xmx3g"}
 
 
 def _norm_service_set(names: list[str]) -> set[str]:
@@ -619,7 +820,7 @@ def bench_blind_holdout_repo(
     gt_services: set[str],
     gt_edges: set[tuple[str, str]] | None,
 ) -> dict[str, Any]:
-    out: dict[str, Any] = {"repo": name, "coord": coord, "gt_services": sorted(gt_services)}
+    out: dict[str, Any] = {"repo": name, "coord": coord, "gt_services": sorted(gt_services), "heap": "-Xmx3g"}
     with tempfile.TemporaryDirectory(prefix=f"evo-wf-blind-{name}-") as tmp:
         tpath = Path(tmp)
         m2, st = tpath / "m2", tpath / "state"
@@ -630,19 +831,27 @@ def bench_blind_holdout_repo(
             for mode in ("SYNTAX_FAST", "TOPOLOGY_FAST"):
                 mode_res: dict[str, Any] = {}
                 for prof in ("strict", "dfd-export"):
-                    cold = run_job(base, mode=mode, profile=prof, force=True, timeout_s=300.0)
-                    warm = run_job(base, mode=mode, profile=prof, force=True, timeout_s=300.0)
-                    assert cold["graph"] == warm["graph"], f"Blind {name} {mode}/{prof} Cold!=Warm"
+                    cold = run_job(base, mode=mode, profile=prof, force=False, timeout_s=300.0)
+                    warm = run_job(base, mode=mode, profile=prof, force=False, timeout_s=300.0)
+                    assert same_result(cold, warm), f"Blind {name} {mode}/{prof} Cold!=Warm"
                     ext = extract_graph_components_and_edges(base, cold["graph"], cold["snapshot"])
-                    pred_services = _norm_service_set(ext["leaf_components"])
-                    comp_prf = micro.compute_prf(pred_services, gt_services)
+                    pred_services_all = _norm_service_set(ext["leaf_components"])
+                    obs_set = _norm_service_set(ext.get("observability_components") or [])
+                    pred_services_workload = pred_services_all - obs_set
+                    comp_prf_all = micro.compute_prf(pred_services_all, gt_services)
+                    comp_prf_workload = micro.compute_prf(pred_services_workload, gt_services)
                     entry: dict[str, Any] = {
+                        "job_runs": {"cold": cold, "warm_no_change": warm},
+                        "collection": ext["collection"],
                         "cold_elapsed_ms": cold["elapsedMillis"],
                         "warm_elapsed_ms": warm["elapsedMillis"],
                         "sha256_match": cold["graph"] == warm["graph"],
                         "gap_count": cold["gapCount"],
-                        "pred_services": sorted(pred_services),
-                        "component_prf": comp_prf,
+                        "pred_services_all": sorted(pred_services_all),
+                        "observability_components": sorted(obs_set),
+                        "pred_services": sorted(pred_services_workload),
+                        "component_prf_all_infra": comp_prf_all,
+                        "component_prf": comp_prf_workload,
                         "edges": ext["edges"],
                     }
                     if gt_edges is not None:
@@ -650,7 +859,8 @@ def bench_blind_holdout_repo(
                     mode_res[prof] = entry
                     print(
                         f"[blind-holdout {name} {mode}/{prof}] cold={cold['elapsedMillis']:.0f}ms warm={warm['elapsedMillis']:.0f}ms "
-                        f"comp_F1={comp_prf['f1']:.4f} (TP={comp_prf['tp']},FP={comp_prf['fp']},FN={comp_prf['fn']})",
+                        f"workload_F1={comp_prf_workload['f1']:.4f} (TP={comp_prf_workload['tp']},FP={comp_prf_workload['fp']},FN={comp_prf_workload['fn']}) "
+                        f"all_F1={comp_prf_all['f1']:.4f} obs={len(obs_set)}",
                         flush=True,
                     )
                 out[mode.lower()] = mode_res
@@ -671,11 +881,19 @@ def bench_thingsboard(jar_path: Path, src_repo: Path, m2_source: Path | None) ->
         proc, lh, base = start_workbench(jar_path, src_repo, coord, m2, st, tpath / "srv.log", find_free_port(), xmx="6g")
         try:
             for mode in ("SYNTAX_FAST", "TOPOLOGY_FAST"):
+                job_runs = {}
                 try:
-                    cold = run_job(base, mode=mode, profile="strict", force=(mode != "SYNTAX_FAST"), timeout_s=600.0)
-                    warm = run_job(base, mode=mode, profile="strict", force=True, timeout_s=600.0)
-                    assert cold["graph"] == warm["graph"], f"ThingsBoard {mode} Cold!=Warm"
+                    cold = run_job(base, mode=mode, profile="strict", force=False, timeout_s=600.0)
+                    job_runs["cold"] = cold
+                    warm = run_job(base, mode=mode, profile="strict", force=False, timeout_s=600.0)
+                    job_runs["warm_no_change"] = warm
+                    assert same_result(cold, warm), f"ThingsBoard {mode} Cold!=Warm"
                     g_meta = http_json(f"{base}/api/v1/graphs/{cold['graph']}", timeout=60.0)[1].get("data", {})
+                    contexts = [c for c in (g_meta.get("contexts") or []) if isinstance(c, dict)]
+                    derived_counts = cold.get("graphSummary") or {
+                        "contexts": len(contexts),
+                        "nodes": sum(int(c.get("nodeCount", 0)) for c in contexts),
+                    }
                     result[mode.lower()] = {
                         "status": cold["state"],
                         "cold_elapsed_ms": cold["elapsedMillis"],
@@ -683,20 +901,26 @@ def bench_thingsboard(jar_path: Path, src_repo: Path, m2_source: Path | None) ->
                         "sha256_match": cold["graph"] == warm["graph"],
                         "gap_count": cold["gapCount"],
                         "graph": cold["graph"],
-                        "counts": g_meta.get("counts", {}),
+                        "snapshot": cold["snapshot"],
+                        "job_runs": job_runs,
+                        "counts": derived_counts,
                         "stage_millis": cold.get("stageMillis", {}),
                     }
                     print(
                         f"[thingsboard {mode}] status={cold['state']} cold={cold['elapsedMillis']:.0f}ms "
-                        f"warm={warm['elapsedMillis']:.0f}ms gaps={cold['gapCount']} counts={g_meta.get('counts', {})}",
+                        f"warm={warm['elapsedMillis']:.0f}ms gaps={cold['gapCount']} counts={derived_counts}",
                         flush=True,
                     )
                 except Exception as exc:
-                    result[mode.lower()] = {"status": "ERROR", "error": str(exc)[:400]}
-                    print(f"[thingsboard {mode}] ERROR: {exc}", flush=True)
+                    if isinstance(exc, JobMeasurementError):
+                        job_runs["warm_no_change" if "cold" in job_runs else "cold"] = exc.observation
+                    code = str(exc) if isinstance(exc, JobMeasurementError) else type(exc).__name__
+                    result[mode.lower()] = {"status": "ERROR", "error": code, "job_runs": job_runs}
+                    print(f"[thingsboard {mode}] ERROR: {code}", flush=True)
         finally:
             stop_workbench(proc, lh)
-    result["status"] = result.get("syntax_fast", {}).get("status", "ERROR")
+    result["status"] = ("ERROR" if any(result[mode]["status"] == "ERROR" for mode in ("syntax_fast", "topology_fast"))
+                        else result["syntax_fast"]["status"])
     return result
 
 
@@ -706,7 +930,9 @@ def main() -> int:
     parser.add_argument("--cache-repos", type=Path, default=Path(r"D:\UIT\evo-benchmark-cache\repos"))
     parser.add_argument("--m2-cache", type=Path, default=Path(r"D:\UIT\evo-benchmark-cache\m2-cache"))
     parser.add_argument("--split-file", type=Path, default=SUITE_DIR / "blind_holdout_split.json")
-    parser.add_argument("--out-json", type=Path, default=Path(r"D:\UIT\evo-benchmark-cache\results\wavef-2026-12\local_n5_wavef.json"))
+    parser.add_argument("--out-json", type=Path, required=True)
+    parser.add_argument("--source-lock", type=Path,
+                        help="A previous local result or measurement manifest to reuse its Git commits.")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument(
         "--only",
@@ -715,99 +941,143 @@ def main() -> int:
         default=None,
     )
     args = parser.parse_args()
-
-    jar_path = args.jar.resolve()
-    head_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, text=True).strip()
-    prov = env_provenance.collect_environment_provenance(execution_target="local-jar", docker_image="")
-    split_doc = json.loads(args.split_file.read_text(encoding="utf-8"))
     selected = set(args.only or ["petclinic", "shopizer", "online_boutique", "teastore", "blind_holdout", "thingsboard"])
+    if args.repeats < 1:
+        parser.error("--repeats must be positive")
+    if args.out_json.exists():
+        parser.error("Output already exists. Select a fresh --out-json to preserve previous measurements.")
+    paths = {
+        "petclinic": ("spring-petclinic",),
+        "shopizer": ("shopizer",),
+        "shopizer_inplace": ("shopizer",),
+        "online_boutique": ("microservices-demo",),
+        "teastore": ("TeaStore",),
+        "blind_holdout": ("blind-holdout/sock-shop", "blind-holdout/robot-shop"),
+        "thingsboard": ("thingsboard",),
+    }
+    previous_sources = None
+    if args.source_lock:
+        previous = json.loads(args.source_lock.read_text(encoding="utf-8"))
+        previous_sources = previous.get("measurement_manifest", previous)["sources"]
+    sources = {}
+    for name in sorted({name for key in selected for name in paths[key]}):
+        original = args.cache_repos / name
+        expected = previous_sources[name] if previous_sources is not None else None
+        identity = git_identity(original, expected["commit"] if expected else "HEAD")
+        if expected and identity != expected:
+            raise ValueError(f"Git commit/tree mismatch for {name}")
+        sources[name] = identity
 
-    if args.out_json.is_file():
-        report = json.loads(args.out_json.read_text(encoding="utf-8"))
-    else:
-        report = {}
-    report.update({
-        "schema": "evo.wavef-local-benchmarks:v1",
-        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "git_head": head_sha,
-        "jar_path": str(jar_path),
+    jar = args.jar.resolve()
+    manifest = {
+        "harness": harness_identity(Path(__file__), "run_online_microsecend_benchmark.py",
+                                    "run_three_way_benchmark.py", "env_provenance.py", "evaluate_blind_holdout.py"),
+        "jar_sha256": sha256_file(jar),
+        "sources": sources,
+        "split_sha256": sha256_file(args.split_file),
+        "selected": sorted(selected),
         "repeats": args.repeats,
-        "environment": prov,
-    })
+        "build_mode": "off",
+        "m2_cache": str(args.m2_cache.resolve()) if args.m2_cache.is_dir() else None,
+    }
+    with tempfile.TemporaryDirectory(prefix="evo-wavef-pinned-") as tmp:
+        staging = Path(tmp)
+        staged_jar = staging / jar.name
+        shutil.copyfile(jar, staged_jar)
+        if sha256_file(staged_jar) != manifest["jar_sha256"]:
+            raise ValueError("Workbench JAR changed while staging the run binary")
+        manifest["source_archives"] = {}
+        for name, identity in sources.items():
+            destination = staging / name
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            manifest["source_archives"][name] = stage_source(args.cache_repos / name, identity, destination)
+        return execute_selected(args, selected, staging, staged_jar, manifest)
 
-    def save_report() -> None:
-        args.out_json.parent.mkdir(parents=True, exist_ok=True)
-        args.out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+def execute_selected(args, selected: set[str], staged_repos: Path, jar_path: Path, manifest: dict) -> int:
+    split_doc = json.loads(args.split_file.read_text(encoding="utf-8"))
+    report = {
+        "schema": "evo.wavef-local-benchmarks:v2",
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "git_head": manifest["harness"]["commit"],
+        "jar_path": str(args.jar.resolve()),
+        "repeats": args.repeats,
+        "environment": env_provenance.collect_environment_provenance(execution_target="local-jar", docker_image=""),
+        "measurement_manifest": manifest,
+    }
+    failed = False
+
+    def measure(key, repo, benchmark, *positional, section=None, **kwargs):
+        nonlocal failed
+        try:
+            result = benchmark(*positional, **kwargs)
+            failed |= result.get("status") == "ERROR"
+        except Exception as exc:
+            failed = True
+            result = {"status": "ERROR", "error": type(exc).__name__}
+            if isinstance(exc, JobMeasurementError):
+                result.update(error=str(exc), failed_job=exc.observation)
+            print(f"[{key}] {result['error']}", flush=True)
+        result["provenance"] = {"source": manifest["sources"][repo], "jar_sha256": manifest["jar_sha256"],
+                                "source_archive": manifest["source_archives"][repo]}
+        (report.setdefault(section, {}) if section else report)[key] = result
+        write_json(args.out_json, report)
 
     if "petclinic" in selected:
         pet_edit = "src/main/java/org/springframework/samples/petclinic/owner/OwnerController.java"
-        pet_repo = args.cache_repos / "spring-petclinic"
-        report["petclinic_syntax_fast"] = bench_three_way(
+        pet_repo = staged_repos / "spring-petclinic"
+        measure("petclinic_syntax_fast", "spring-petclinic", bench_three_way,
             jar_path, "petclinic", pet_repo, "https://github.com/spring-projects/spring-petclinic.git",
             pet_edit, mode="SYNTAX_FAST", repeats=args.repeats, xmx="2g",
         )
-        save_report()
-        report["petclinic_full"] = bench_three_way(
+        measure("petclinic_full", "spring-petclinic", bench_three_way,
             jar_path, "petclinic", pet_repo, "https://github.com/spring-projects/spring-petclinic.git",
             pet_edit, mode="FULL", repeats=args.repeats, m2_source=args.m2_cache, xmx="3g",
         )
-        save_report()
 
     if "shopizer" in selected:
-        shop_repo = args.cache_repos / "shopizer"
+        shop_repo = staged_repos / "shopizer"
         shop_edit = "sm-shop/src/main/java/com/salesmanager/shop/store/api/v1/category/CategoryApi.java"
-        report["shopizer_syntax_fast"] = bench_three_way(
+        measure("shopizer_syntax_fast", "shopizer", bench_three_way,
             jar_path, "shopizer", shop_repo, "https://github.com/shopizer-ecommerce/shopizer.git",
             shop_edit, mode="SYNTAX_FAST", repeats=args.repeats, xmx="3g",
         )
-        save_report()
-        report["shopizer_full"] = bench_three_way(
+        measure("shopizer_full", "shopizer", bench_three_way,
             jar_path, "shopizer", shop_repo, "https://github.com/shopizer-ecommerce/shopizer.git",
             shop_edit, mode="FULL", repeats=1, m2_source=args.m2_cache, xmx="5g", timeout_s=600.0,
         )
-        save_report()
 
     if "shopizer_inplace" in selected:
-        report["shopizer_syntax_fast_inplace"] = bench_shopizer_inplace(
-            jar_path, args.cache_repos / "shopizer", repeats=args.repeats
+        measure("shopizer_syntax_fast_inplace", "shopizer", bench_shopizer_inplace,
+            jar_path, staged_repos / "shopizer", repeats=args.repeats
         )
-        save_report()
 
     if "online_boutique" in selected:
-        report["online_boutique"] = bench_online_boutique(
-            jar_path, args.cache_repos / "microservices-demo", args.repeats, split_doc
+        measure("online_boutique", "microservices-demo", bench_online_boutique,
+            jar_path, staged_repos / "microservices-demo", args.repeats, split_doc
         )
-        save_report()
 
     if "teastore" in selected:
-        existing_ts_3way = (report.get("teastore") or {}).get("three_way_strict")
-        report["teastore"] = bench_teastore(
-            jar_path, args.cache_repos / "TeaStore", args.m2_cache, existing_three_way=existing_ts_3way
+        measure("teastore", "TeaStore", bench_teastore,
+            jar_path, staged_repos / "TeaStore", args.m2_cache
         )
-        save_report()
 
     if "blind_holdout" in selected:
-        report["blind_holdout"] = {
-            "sock_shop": bench_blind_holdout_repo(
-                jar_path, "sock-shop", args.cache_repos / "blind-holdout" / "sock-shop",
+        measure("sock_shop", "blind-holdout/sock-shop", bench_blind_holdout_repo,
+                jar_path, "sock-shop", staged_repos / "blind-holdout" / "sock-shop",
                 "https://github.com/microservices-demo/microservices-demo.git",
-                SOCK_SHOP_GT_SERVICES, None,
-            ),
-            "robot_shop": bench_blind_holdout_repo(
-                jar_path, "robot-shop", args.cache_repos / "blind-holdout" / "robot-shop",
+                SOCK_SHOP_GT_SERVICES, None, section="blind_holdout")
+        measure("robot_shop", "blind-holdout/robot-shop", bench_blind_holdout_repo,
+                jar_path, "robot-shop", staged_repos / "blind-holdout" / "robot-shop",
                 "https://github.com/instana/robot-shop.git",
-                ROBOT_SHOP_GT_SERVICES, ROBOT_SHOP_GT_EDGES,
-            ),
-        }
-        save_report()
+                ROBOT_SHOP_GT_SERVICES, ROBOT_SHOP_GT_EDGES, section="blind_holdout")
 
     if "thingsboard" in selected:
-        report["thingsboard"] = bench_thingsboard(jar_path, args.cache_repos / "thingsboard", args.m2_cache)
-        save_report()
+        measure("thingsboard", "thingsboard", bench_thingsboard, jar_path, staged_repos / "thingsboard", args.m2_cache)
 
-    save_report()
+    write_json(args.out_json, report)
     print(f"Saved Wave F local benchmarks -> {args.out_json}")
-    return 0
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

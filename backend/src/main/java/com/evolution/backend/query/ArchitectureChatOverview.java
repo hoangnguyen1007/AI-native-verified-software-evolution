@@ -134,7 +134,7 @@ final class ArchitectureChatOverview {
     private static final Pattern SPRING_INTENT = Pattern.compile(
             "\\b(?:spring|bean|beans|truth|profile|profiles|conditional|autoconfig|proxy|transactional|async|actuator|cau hinh|annotation)\\b");
     private static final Pattern HOTSPOT_INTENT = Pattern.compile(
-            "\\b(?:hotspot|hotspots|cycle|cycles|tangle|tangles|leiden|communit|coupling|bottleneck|fan.in|fan.out"
+            "\\b(?:hotspot|hotspots|cycle|cycles|tangle|tangles|leiden|community|communities|boundary|boundaries|hub|hubs|coupling|bottleneck|fan.in|fan.out"
             + "|diem nong|vong lap|phan cum|nut that|lien ket cheo)\\b");
     private static final Pattern RISK_INTENT = Pattern.compile(
             "\\b(?:risk|risks|smell|health|audit|review|sarif|finding|findings|null|jspecify|misplaced"

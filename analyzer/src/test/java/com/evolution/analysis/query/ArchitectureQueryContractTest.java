@@ -235,4 +235,96 @@ class ArchitectureQueryContractTest {
         assertEquals(compose.identity(), reloadedSvc.composeQuery(reloaded, query).identity());
         assertEquals(schema.identity(), reloadedSvc.schemaView(reloaded).identity());
     }
+
+    @Test void jaxrsAndServletEndpointEvidenceRetainRouteMetadataWithoutRedaction() {
+        var f = new Fixture();
+        var jaxrs = GraphEvidence.capture("jaxrs.endpoint-declaration", Map.of(
+                "schema", "jaxrs.endpoint-declaration:m8.4-v1",
+                "module", "web",
+                "sourceSet", "MAIN",
+                "scope", "DECLARATION_ONLY",
+                "activation", "UNKNOWN",
+                "runtimeObserved", false,
+                "route", Map.ofEntries(
+                        Map.entry("controller", id("ctrl")),
+                        Map.entry("handler", id("mth")),
+                        Map.entry("module", "web"),
+                        Map.entry("path", "/api/items"),
+                        Map.entry("methods", List.of("GET", "POST")),
+                        Map.entry("consumes", List.of("application/json")),
+                        Map.entry("produces", List.of("application/json")),
+                        Map.entry("implicitHead", true),
+                        Map.entry("kind", "JAX_RS"),
+                        Map.entry("spec", "jakarta.ws.rs"),
+                        Map.entry("derivation", "CLASS_PLUS_METHOD"))));
+        var servlet = GraphEvidence.capture("servlet.endpoint-declaration", Map.of(
+                "schema", "servlet.endpoint-declaration:m8.4-v1",
+                "module", "web",
+                "sourceSet", "MAIN",
+                "scope", "DECLARATION_ONLY",
+                "activation", "UNKNOWN",
+                "runtimeObserved", false,
+                "route", Map.ofEntries(
+                        Map.entry("controller", id("srv")),
+                        Map.entry("handler", id("doGet")),
+                        Map.entry("module", "web"),
+                        Map.entry("path", "/health"),
+                        Map.entry("methods", List.of("GET")),
+                        Map.entry("implicitHead", false),
+                        Map.entry("kind", "SERVLET"),
+                        Map.entry("spec", "jakarta.servlet"),
+                        Map.entry("derivation", "WEB_SERVLET_ANNOTATION"))));
+        f.evidence.addAll(List.of(jaxrs, servlet));
+        f.nodes.add(new KnowledgeGraph.Node(id("ep-jaxrs"), f.context, "ENDPOINT", List.of(jaxrs.identity())));
+        f.nodes.add(new KnowledgeGraph.Node(id("ep-servlet"), f.context, "ENDPOINT", List.of(servlet.identity())));
+        var svc = new ArchitectureQueryService(f.graph());
+
+        var jView = svc.evidence(f.request(), jaxrs.identity()).items().getFirst();
+        assertTrue(jView.redacted());
+        var jRoute = GraphJson.object(jView.metadata().get("route"));
+        assertEquals("/api/items", jRoute.get("path"));
+        assertEquals(List.of("GET", "POST"), jRoute.get("methods"));
+        assertEquals("JAX_RS", jRoute.get("kind"));
+        assertEquals("jakarta.ws.rs", jRoute.get("spec"));
+
+        var sView = svc.evidence(f.request(), servlet.identity()).items().getFirst();
+        assertTrue(sView.redacted());
+        var sRoute = GraphJson.object(sView.metadata().get("route"));
+        assertEquals("/health", sRoute.get("path"));
+        assertEquals(List.of("GET"), sRoute.get("methods"));
+        assertEquals("SERVLET", sRoute.get("kind"));
+        assertEquals("jakarta.servlet", sRoute.get("spec"));
+
+        var jEntity = svc.entity(f.request(), id("ep-jaxrs")).items().getFirst();
+        assertEquals(Optional.of("GET,POST /api/items"), jEntity.canonicalName());
+        assertEquals(Optional.of("GET,POST /api/items"), jEntity.spelling());
+        assertEquals(Optional.of("web"), jEntity.module());
+        assertEquals(Optional.of("MAIN"), jEntity.sourceSet());
+        assertEquals(Optional.of("PROJECT"), jEntity.origin());
+
+        var sEntity = svc.entity(f.request(), id("ep-servlet")).items().getFirst();
+        assertEquals(Optional.of("GET /health"), sEntity.canonicalName());
+        assertEquals(Optional.of("GET /health"), sEntity.spelling());
+        assertEquals(Optional.of("web"), sEntity.module());
+        assertEquals(Optional.of("MAIN"), sEntity.sourceSet());
+        assertEquals(Optional.of("PROJECT"), sEntity.origin());
+
+        var obsSvc = GraphEvidence.capture("architecture.service-identity", Map.ofEntries(
+                Map.entry("provider", "test"),
+                Map.entry("serviceName", "fluentd"),
+                Map.entry("name", "fluentd"),
+                Map.entry("directory", "fluentd"),
+                Map.entry("spec", "cross-layer-reconciliation"),
+                Map.entry("hasDockerfile", true),
+                Map.entry("componentRole", "SERVICE_COMPONENT"),
+                Map.entry("isTestOnlyModule", false),
+                Map.entry("evidenceLayers", List.of("BUILD")),
+                Map.entry("infraCategory", "OBSERVABILITY"),
+                Map.entry("trust", "DECLARATIVE_CONFIG"),
+                Map.entry("runtimeObserved", false)));
+        f.evidence.add(obsSvc);
+        f.nodes.add(new KnowledgeGraph.Node(id("svc-obs"), f.context, "SERVICE_COMPONENT", List.of(obsSvc.identity())));
+        var obsSvcView = new ArchitectureQueryService(f.graph()).evidence(f.request(), obsSvc.identity()).items().getFirst();
+        assertEquals("OBSERVABILITY", obsSvcView.metadata().get("infraCategory"));
+    }
 }

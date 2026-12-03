@@ -381,8 +381,64 @@ class Wp44MultiJdkAndJacocoTest(unittest.TestCase):
         self.assertIn("-Dtest=${EVO_SELECTED_TESTS}", guest_init)
         self.assertIn("--tests ${pat}", guest_init)
         df_tier1 = (REPO_ROOT / "analyzer-execution" / "src" / "main" / "resources" / "captured-repair" / "Dockerfile.tier1-pinned").read_text(encoding="utf-8")
+        tier1_sh = (REPO_ROOT / "analyzer-execution" / "src" / "main" / "resources" / "captured-repair" / "tier1-run.sh").read_text(encoding="utf-8")
         self.assertIn("USER 65532:65532", df_tier1)
-        self.assertIn("/inputs/.evo-ctrl-nonce", df_tier1)
+        self.assertIn("evo.tier1.base-digest", df_tier1)
+        self.assertIn("COPY tier1-run.sh /opt/run.sh", df_tier1)
+        self.assertIn("jacococli.jar", df_tier1)
+        self.assertIn("/inputs/.evo-ctrl-nonce", tier1_sh)
+        self.assertIn("jacococli.jar", tier1_sh)
+        self.assertIn("COMPILATION ERROR", tier1_sh)
+
+    def test_p03_prebuilt_auto_resolution_checks_non_root_and_base_digest(self):
+        import json
+        from unittest import mock
+        with mock.patch.object(run_mod, "docker_cmd") as m_docker:
+            m_docker.return_value = json.dumps([{
+                "Id": "sha256:" + "1" * 64,
+                "Config": {
+                    "User": "65532:65532",
+                    "Labels": {
+                        "evo.tier1.base-digest": run_mod.JDK_IMAGE_MATRIX[21],
+                        "evo.tier1.has-jacoco": "true",
+                    },
+                },
+            }])
+            img_id, has_jacoco = run_mod.resolve_auto_prebuilt_image(["docker"], 21, run_mod.JDK_IMAGE_MATRIX[21])
+            self.assertEqual("sha256:" + "1" * 64, img_id)
+            self.assertTrue(has_jacoco)
+
+            # Reject root user pinned image
+            m_docker.return_value = json.dumps([{
+                "Id": "sha256:" + "2" * 64,
+                "Config": {
+                    "User": "0:0",
+                    "Labels": {"evo.tier1.base-digest": run_mod.JDK_IMAGE_MATRIX[21]},
+                },
+            }])
+            self.assertEqual(("", False), run_mod.resolve_auto_prebuilt_image(["docker"], 21, run_mod.JDK_IMAGE_MATRIX[21]))
+
+            # Reject mismatched base digest
+            m_docker.return_value = json.dumps([{
+                "Id": "sha256:" + "3" * 64,
+                "Config": {
+                    "User": "65532:65532",
+                    "Labels": {"evo.tier1.base-digest": "eclipse-temurin@sha256:" + "0" * 64},
+                },
+            }])
+            self.assertEqual(("", False), run_mod.resolve_auto_prebuilt_image(["docker"], 21, run_mod.JDK_IMAGE_MATRIX[21]))
+
+            # Verify --pinned-image alias parses identically to --prebuilt-image in main argparser
+            run_py_text = RUN_PY.read_text(encoding="utf-8")
+            self.assertIn('"--prebuilt-image", "--pinned-image"', run_py_text)
+
+            # Single-pass Maven runner script includes compile error classification & jacococli fallback
+            nonce = "fedcba9876543210fedcba9876543210"
+            with tempfile.TemporaryDirectory() as tmp:
+                run_mod.write_container_runner_files(Path(tmp), "maven", nonce)
+                script = (Path(tmp) / "container-run.sh").read_text(encoding="utf-8")
+                self.assertIn("jacococli.jar", script)
+                self.assertIn("COMPILATION ERROR", script)
 
 
 if __name__ == "__main__":

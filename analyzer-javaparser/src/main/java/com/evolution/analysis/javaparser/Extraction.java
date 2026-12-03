@@ -3940,7 +3940,20 @@ final class Extraction {
                 if (paramType.isTypeVariable() || paramType.isWildcard() || paramType.isConstraint()) {
                     return Optional.empty();
                 }
-                ResolvedType argType = call.getArgument(i).calculateResolvedType();
+                Expression argExpr = call.getArgument(i);
+                ResolvedType argType;
+                try {
+                    argType = argExpr.calculateResolvedType();
+                } catch (RuntimeException missingArg) {
+                    if (argExpr instanceof MethodCallExpr argCall) {
+                        argType = resolveChainedReturnType(argCall, 0);
+                        if (argType == null) {
+                            return Optional.empty();
+                        }
+                    } else {
+                        return Optional.empty();
+                    }
+                }
                 if (!paramType.isAssignableBy(argType)) {
                     return Optional.empty();
                 }

@@ -16,8 +16,13 @@ from typing import Any
 
 SUITE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SUITE_DIR.parent.parent
-RUN_PY = REPO_ROOT / "analyzer-execution" / "src" / "main" / "resources" / "captured-repair" / "run.py"
+CAPTURED_REPAIR_DIR = REPO_ROOT / "analyzer-execution" / "src" / "main" / "resources" / "captured-repair"
+RUN_PY = CAPTURED_REPAIR_DIR / "run.py"
+BUILD_PINNED_PY = CAPTURED_REPAIR_DIR / "build_tier1_pinned_images.py"
 VERIFY_DEMO_PY = REPO_ROOT / "docs" / "fse-2027-tool-demo" / "verify-demo.py"
+if str(CAPTURED_REPAIR_DIR) not in sys.path:
+    sys.path.insert(0, str(CAPTURED_REPAIR_DIR))
+import run as captured_run  # noqa: E402
 DEFAULT_M2 = Path(r"C:\Users\Admin\.m2\repository")
 DEFAULT_MAVEN_ZIP = Path(r"C:\Users\Admin\.m2\wrapper\dists\apache-maven-3.9.16-bin\4200fbc6\apache-maven-3.9.16-bin.zip")
 DEFAULT_JAR = REPO_ROOT / "backend" / "target" / "evo-workbench.jar"
@@ -159,9 +164,29 @@ def build_fixture(root: Path) -> tuple[Path, Path, Path]:
     return repo_dir, proposal_path, verification_path
 
 
-def run_one_jdk(jdk_ver: int, repo_dir: Path, proposal: Path, verification: Path, m2: Path, maven_zip: Path) -> dict[str, Any]:
+def run_one_jdk(
+    jdk_ver: int,
+    repo_dir: Path,
+    proposal: Path,
+    verification: Path,
+    m2: Path,
+    maven_zip: Path,
+    *,
+    prebuilt_image: str = "auto",
+    collect_jacoco: bool | None = None,
+) -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix=f"evo-wf-mjdk-{jdk_ver}-") as out_tmp:
         out_dir = Path(out_tmp)
+        docker_bin = captured_run.resolve_windows_docker_bin("desktop-linux" if sys.platform.startswith("win") else "", False)
+        expected_base = captured_run.JDK_IMAGE_MATRIX.get(jdk_ver, captured_run.DEFAULT_BASE_IMAGE)
+        pinned_id, pinned_has_jacoco = (
+            captured_run.resolve_auto_prebuilt_image(docker_bin, jdk_ver, expected_base)
+            if prebuilt_image == "auto"
+            else ("", False)
+        )
+        jacoco_m2_present = (m2 / "org" / "jacoco" / "jacoco-maven-plugin").is_dir()
+        use_jacoco = collect_jacoco if collect_jacoco is not None else (pinned_has_jacoco or jacoco_m2_present)
+
         cmd = [
             sys.executable,
             str(RUN_PY),
@@ -176,6 +201,10 @@ def run_one_jdk(jdk_ver: int, repo_dir: Path, proposal: Path, verification: Path
             "--jdk-version", str(jdk_ver),
             "--out", str(out_dir),
         ]
+        if prebuilt_image:
+            cmd.extend(["--pinned-image", prebuilt_image])
+        if use_jacoco:
+            cmd.append("--collect-jacoco")
         t0 = time.perf_counter()
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -207,22 +236,27 @@ def run_one_jdk(jdk_ver: int, repo_dir: Path, proposal: Path, verification: Path
             "tier": cap.get("tier"),
             "isolationMode": cap.get("isolationMode"),
             "baseImage": cap.get("base"),
+            "pinnedImageUsed": bool(pinned_id),
             "compileExit": cap.get("compileExit"),
             "testExit": cap.get("testExit"),
             "baselineTestsRun": bdiff.get("baselineTestsRun"),
             "baselineTestsFailed": base_fail,
             "candidateTestsRun": cand_run,
             "candidateTestsFailed": cand_fail,
+            "jacocoRequested": use_jacoco,
+            "jacocoCoverage": cap.get("jacocoCoverage"),
             "checks": cap.get("checks", []),
             "captureDigest": sha256_bytes(cap_file.read_bytes()),
             **({"logTail": cap.get("logTail", "")[-600:]} if not ok else {}),
         }
 
 
-def run_verify_demo(mode: str, jar_path: Path) -> dict[str, Any]:
+def run_verify_demo(mode: str, jar_path: Path, *, isolated_repair: bool = False) -> dict[str, Any]:
     cmd = [sys.executable, str(VERIFY_DEMO_PY), "--mode", mode, "--jar", str(jar_path)]
+    if isolated_repair and mode == "jar":
+        cmd.append("--isolated-repair")
     t0 = time.perf_counter()
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
     elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     if proc.returncode != 0:
         return {"status": "FAIL", "elapsed_ms": elapsed_ms, "error": (proc.stderr or proc.stdout)[-1500:]}
@@ -238,13 +272,25 @@ def main() -> int:
     parser.add_argument("--jar", type=Path, default=DEFAULT_JAR)
     parser.add_argument("--out-json", type=Path, default=DEFAULT_OUT)
     parser.add_argument("--jdks", nargs="*", type=int, default=[8, 11, 17, 21])
+    parser.add_argument("--prebuilt-image", default="auto")
+    parser.add_argument("--ensure-pinned", action="store_true", help="Prebuild evo-tier1-jdk*-mvn:pinned offline before running matrix")
     args = parser.parse_args()
+
+    if args.ensure_pinned:
+        subprocess.run(
+            [sys.executable, str(BUILD_PINNED_PY), "--maven-zip", str(args.maven_zip), "--m2", str(args.m2),
+             "--jdks", *[str(v) for v in args.jdks]],
+            check=True,
+        )
 
     with tempfile.TemporaryDirectory(prefix="evo-wf-mjdk-fix-") as fx_tmp:
         repo_dir, proposal_path, verification_path = build_fixture(Path(fx_tmp))
         mjdk_runs = []
         for v in args.jdks:
-            res = run_one_jdk(v, repo_dir, proposal_path, verification_path, args.m2, args.maven_zip)
+            res = run_one_jdk(
+                v, repo_dir, proposal_path, verification_path, args.m2, args.maven_zip,
+                prebuilt_image=args.prebuilt_image,
+            )
             mjdk_runs.append(res)
             print(
                 f"[multi-jdk {v}] passed={res.get('passed')} elapsed={res.get('elapsed_ms')}ms "
@@ -252,7 +298,7 @@ def main() -> int:
                 flush=True,
             )
 
-    demo_jar = run_verify_demo("jar", args.jar.resolve())
+    demo_jar = run_verify_demo("jar", args.jar.resolve(), isolated_repair=True)
     demo_online = run_verify_demo("jar-online", args.jar.resolve())
     print(f"[verify-demo jar] status={demo_jar.get('status')} recipes={demo_jar.get('repairRecipeCount')} steps={demo_jar.get('walkthroughStepsVerified')}", flush=True)
     print(f"[verify-demo jar-online] status={demo_online.get('status')} mcp={demo_online.get('mcpToolCount')}/{demo_online.get('mcpResourceCount')}/{demo_online.get('mcpPromptCount')}", flush=True)
@@ -269,6 +315,12 @@ def main() -> int:
     except Exception:
         pass
 
+    jacoco_runs = sum(1 for r in mjdk_runs if isinstance(r.get("jacocoCoverage"), dict))
+    jacoco_note = (
+        f"JaCoCo collected on {jacoco_runs}/{len(mjdk_runs)} JDK runs"
+        if jacoco_runs > 0
+        else "jacoco-agent/cli and jacoco-maven-plugin absent from offline caches; JaCoCo omitted"
+    )
     payload = {
         "schema": "evo.wavef-multijdk-and-demo:v1",
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
@@ -284,7 +336,7 @@ def main() -> int:
         "verify_demo_jar_online": demo_online,
         "multijdk_passed_count": passed_cnt,
         "multijdk_total_count": len(mjdk_runs),
-        "multijdk_jacoco_note": "jacoco-maven-plugin absent from offline ~/.m2; --collect-jacoco omitted",
+        "multijdk_jacoco_note": jacoco_note,
         "multijdk_runs": mjdk_runs,
     }
     args.out_json.parent.mkdir(parents=True, exist_ok=True)

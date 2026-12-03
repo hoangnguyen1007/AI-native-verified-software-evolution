@@ -261,9 +261,19 @@ class WebRouteMapperTest {
                 """;
         String catalogRepo = """
                 package demo;
+                import org.springframework.data.repository.CrudRepository;
                 import org.springframework.data.rest.core.annotation.RepositoryRestResource;
+                import org.springframework.data.rest.core.annotation.RestResource;
                 @RepositoryRestResource(path = "catalog-items")
-                public interface CatalogItemRepository {}
+                public interface CatalogItemRepository extends CrudRepository<String, Long> {
+                    String findBySku(String sku);
+                    @RestResource(path = "label")
+                    String findByLabel(String label);
+                    @RestResource(exported = false)
+                    String findBySecret(String secret);
+                    String findById(Long id);
+                    default String findByLocal(String local) { return local; }
+                }
                 """;
         String hiddenRepo = """
                 package demo;
@@ -313,10 +323,12 @@ class WebRouteMapperTest {
                 ContentDigest.sha256Utf8("cp"), ContentDigest.sha256Utf8("dec"));
         var options = FrontendRequest.options(plan, module.identity(), SourceClassification.MAIN, docs, platform);
         var comp = new ManifestComponent(PROVIDER, ContentDigest.sha256Utf8("comp"));
-        var manifest = AnalysisManifest.create(PROVIDER, snapshot, List.of(module), List.of(platform.entry()),
+        var core = new ClasspathEntry(ClasspathEntryKind.DEPENDENCY, "org.springframework:spring-core:5.3.31@jar",
+                ContentDigest.sha256Utf8("core"));
+        var manifest = AnalysisManifest.create(PROVIDER, snapshot, List.of(module), List.of(platform.entry(), core),
                 AnalysisConfiguration.create(PROVIDER, options), comp, comp, comp);
         var request = new FrontendRequest(manifest, module.identity(), SourceClassification.MAIN,
-                plan, sourceInputs, platform, List.of());
+                plan, sourceInputs, platform, List.of(new BinaryInput(core, Path.of("spring-core.jar"))));
 
         var scope = EntityScope.project(module.identity());
         var declarations = new ArrayList<DeclarationRecord>();
@@ -377,10 +389,22 @@ class WebRouteMapperTest {
         anns.add(ann(feignDoc, feignList.identity(), 6, 11, "@GetMapping(\"/feign/invoices\")"));
 
         var catRepoDoc = docsByPath.get("src/main/java/demo/CatalogItemRepository.java");
-        var catRepoType = typeEntity(scope, catRepoDoc, "demo", "CatalogItemRepository", 4);
-        declarations.add(new DeclarationRecord(catRepoType, "public interface CatalogItemRepository {}", SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
+        var catRepoType = typeEntity(scope, catRepoDoc, "demo", "CatalogItemRepository", 6);
+        declarations.add(new DeclarationRecord(catRepoType, "public interface CatalogItemRepository extends CrudRepository<String, Long> {}", SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
         typeDecls.add(new TypeDeclarationRecord(catRepoType.identity(), TypeDeclarationRecord.Kind.INTERFACE, true, true));
-        anns.add(ann(catRepoDoc, catRepoType.identity(), 3, 12, "@RepositoryRestResource(path = \"catalog-items\")"));
+        anns.add(ann(catRepoDoc, catRepoType.identity(), 5, 12, "@RepositoryRestResource(path = \"catalog-items\")"));
+        var bySku = methodEntity(scope, catRepoDoc, "demo", "CatalogItemRepository", "findBySku", 7);
+        var byLabel = methodEntity(scope, catRepoDoc, "demo", "CatalogItemRepository", "findByLabel", 9);
+        var bySecret = methodEntity(scope, catRepoDoc, "demo", "CatalogItemRepository", "findBySecret", 11);
+        var byId = methodEntity(scope, catRepoDoc, "demo", "CatalogItemRepository", "findById", 12);
+        var byLocal = methodEntity(scope, catRepoDoc, "demo", "CatalogItemRepository", "findByLocal", 13);
+        addMethod(declarations, rels, catRepoType, bySku, "String findBySku(String sku);");
+        addMethod(declarations, rels, catRepoType, byLabel, "String findByLabel(String label);");
+        addMethod(declarations, rels, catRepoType, bySecret, "String findBySecret(String secret);");
+        addMethod(declarations, rels, catRepoType, byId, "String findById(Long id);");
+        addMethod(declarations, rels, catRepoType, byLocal, "default String findByLocal(String local) { return local; }");
+        anns.add(ann(catRepoDoc, byLabel.identity(), 8, 105, "@RestResource(path = \"label\")"));
+        anns.add(ann(catRepoDoc, bySecret.identity(), 10, 106, "@RestResource(exported = false)"));
 
         var hidRepoDoc = docsByPath.get("src/main/java/demo/SecretRepository.java");
         var hidRepoType = typeEntity(scope, hidRepoDoc, "demo", "SecretRepository", 4);
@@ -444,6 +468,11 @@ class WebRouteMapperTest {
         assertTrue(result.routes().stream().anyMatch(r ->
                 r.controller().equals(catRepoType.identity()) && r.path().equals("/data-api/catalog-items/{id}")
                         && r.methods().equals(List.of("DELETE", "GET", "PATCH", "PUT"))));
+        assertEquals(List.of("/data-api/catalog-items/search/findBySku", "/data-api/catalog-items/search/label"),
+                result.routes().stream()
+                        .filter(r -> r.controller().equals(catRepoType.identity()) && r.path().contains("/search/"))
+                        .peek(r -> assertEquals(List.of("GET"), r.methods()))
+                        .map(WebRouteMapper.Route::path).sorted().toList());
         assertFalse(result.routes().stream().anyMatch(r -> r.path().contains("secret")),
                 "exported=false RepositoryRestResource must not expose routes");
         // Negative control: @FeignClient-only interface must stay NOT_CONTROLLER with zero routes
@@ -451,6 +480,226 @@ class WebRouteMapperTest {
                 "@FeignClient-only interface must never be mapped as a server controller");
         var feignRow = result.rows().stream().filter(r -> r.handler().equals(feignList.identity())).findFirst().orElseThrow();
         assertEquals(WebRouteMapper.Status.NOT_CONTROLLER, feignRow.status());
+
+        var partialFramework = new SpringFrameworkEvidence(false, Optional.of(plan.classpathManifest()),
+                List.of(new SpringFrameworkEvidence.Artifact("org.springframework:spring-core:5.3.31",
+                        core.logicalName(), core.contentDigest())));
+        var partialSource = new SpringSourceEvidence(request, frontend, partialFramework,
+                SpringFrameworkEvidence.ValidationMode.COMPATIBLE_FAMILY_OR_SOURCE_SCOPED);
+        var partialRoutes = WebRouteMapper.map(partialSource, Map.of(), 100).routes();
+        assertTrue(partialRoutes.stream().anyMatch(r -> r.handler().equals(ifaceFindOne.identity())
+                && r.path().equals("/tenant/{id}")));
+        assertFalse(partialRoutes.stream().anyMatch(r -> r.path().contains("/feign/")));
+    }
+
+    @Test
+    void mapsRegexTemplatePrefixesAndDerivesDefaultRestResourcePathsWithoutWildcardLeakage() {
+        String regexController = """
+                package demo;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.RequestMapping;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                @RequestMapping("/resources/{ownerId:.*}/entries")
+                public class RegexPrefixController {
+                    @GetMapping
+                    public String list() { return "ok"; }
+                    @GetMapping("/{entryId:.*}")
+                    public String one() { return "ok"; }
+                }
+                """;
+        String quantifierController = """
+                package demo;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.RequestMapping;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                @RequestMapping("/records/{id:[0-9]{1,4}}")
+                public class QuantifierPrefixController {
+                    @GetMapping("/detail")
+                    public String detail() { return "ok"; }
+                }
+                """;
+        String antStarController = """
+                package demo;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.RequestMapping;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                @RequestMapping("/api/*/entries")
+                public class AntStarController {
+                    @GetMapping("/one")
+                    public String one() { return "no"; }
+                }
+                """;
+        String antQuestionController = """
+                package demo;
+                import org.springframework.web.bind.annotation.RestController;
+                import org.springframework.web.bind.annotation.RequestMapping;
+                import org.springframework.web.bind.annotation.GetMapping;
+                @RestController
+                @RequestMapping("/api/?/entries")
+                public class AntQuestionController {
+                    @GetMapping("/two")
+                    public String two() { return "no"; }
+                }
+                """;
+        String defaultRestRepo = """
+                package demo;
+                import org.springframework.data.repository.CrudRepository;
+                import org.springframework.data.rest.core.annotation.RepositoryRestResource;
+                @RepositoryRestResource
+                public interface WidgetRepository extends CrudRepository<String, Long> {
+                    @RepositoryRestResource
+                    interface OrderRepository extends CrudRepository<String, Long> {}
+                }
+                """;
+
+        var module = ModuleDescriptor.create(REPO, ".", "app");
+        var docsByPath = new LinkedHashMap<String, SourceDocument>();
+        var files = new ArrayList<SnapshotFile>();
+        var docs = new ArrayList<SourceDocument>();
+        var sourceInputs = new ArrayList<SourceInput>();
+        var raw = new TreeMap<String, String>();
+        raw.put("src/main/java/demo/RegexPrefixController.java", regexController);
+        raw.put("src/main/java/demo/QuantifierPrefixController.java", quantifierController);
+        raw.put("src/main/java/demo/AntStarController.java", antStarController);
+        raw.put("src/main/java/demo/AntQuestionController.java", antQuestionController);
+        raw.put("src/main/java/demo/WidgetRepository.java", defaultRestRepo);
+        for (var e : raw.entrySet()) {
+            byte[] bytes = e.getValue().getBytes(StandardCharsets.UTF_8);
+            var doc = SourceDocument.create(REPO, module, e.getKey(), ContentDigest.sha256(bytes), SourceClassification.MAIN);
+            docs.add(doc);
+            files.add(SnapshotFile.from(doc));
+            sourceInputs.add(new SourceInput(doc, bytes));
+            docsByPath.put(e.getKey(), doc);
+        }
+
+        var snapshot = RepositorySnapshot.create(REPO, Optional.empty(), false, files, docs);
+        var platform = PlatformInput.create(21, "21", "test", List.of(
+                new PlatformInput.Artifact("java.base.jmod", ContentDigest.sha256Utf8("jbase"),
+                        Path.of("java.base.jmod"), PlatformInput.Format.JMOD)));
+        var plan = new FrontendPlan(Optional.of(21), Optional.of(21), false,
+                ContentDigest.sha256Utf8("cp"), ContentDigest.sha256Utf8("dec"));
+        var options = FrontendRequest.options(plan, module.identity(), SourceClassification.MAIN, docs, platform);
+        var comp = new ManifestComponent(PROVIDER, ContentDigest.sha256Utf8("comp"));
+        var manifest = AnalysisManifest.create(PROVIDER, snapshot, List.of(module), List.of(platform.entry()),
+                AnalysisConfiguration.create(PROVIDER, options), comp, comp, comp);
+        var request = new FrontendRequest(manifest, module.identity(), SourceClassification.MAIN,
+                plan, sourceInputs, platform, List.of());
+
+        var scope = EntityScope.project(module.identity());
+        var declarations = new ArrayList<DeclarationRecord>();
+        var typeDecls = new ArrayList<TypeDeclarationRecord>();
+        var anns = new ArrayList<AnnotationUseRecord>();
+        var rels = new ArrayList<RelationshipOccurrence>();
+
+        var regexDoc = docsByPath.get("src/main/java/demo/RegexPrefixController.java");
+        var regexType = typeEntity(scope, regexDoc, "demo", "RegexPrefixController", 7);
+        var regexList = methodEntity(scope, regexDoc, "demo", "RegexPrefixController", "list", 9);
+        var regexOne = methodEntity(scope, regexDoc, "demo", "RegexPrefixController", "one", 11);
+        addController(declarations, typeDecls, regexType, "public class RegexPrefixController {}");
+        addMethod(declarations, rels, regexType, regexList, "public String list()");
+        addMethod(declarations, rels, regexType, regexOne, "public String one()");
+        anns.add(ann(regexDoc, regexType.identity(), 5, 200, "@RestController"));
+        anns.add(ann(regexDoc, regexType.identity(), 6, 201, "@RequestMapping(\"/resources/{ownerId:.*}/entries\")"));
+        anns.add(ann(regexDoc, regexList.identity(), 8, 202, "@GetMapping"));
+        anns.add(ann(regexDoc, regexOne.identity(), 10, 203, "@GetMapping(\"/{entryId:.*}\")"));
+
+        var quantDoc = docsByPath.get("src/main/java/demo/QuantifierPrefixController.java");
+        var quantType = typeEntity(scope, quantDoc, "demo", "QuantifierPrefixController", 7);
+        var quantDetail = methodEntity(scope, quantDoc, "demo", "QuantifierPrefixController", "detail", 9);
+        addController(declarations, typeDecls, quantType, "public class QuantifierPrefixController {}");
+        addMethod(declarations, rels, quantType, quantDetail, "public String detail()");
+        anns.add(ann(quantDoc, quantType.identity(), 5, 204, "@RestController"));
+        anns.add(ann(quantDoc, quantType.identity(), 6, 205, "@RequestMapping(\"/records/{id:[0-9]{1,4}}\")"));
+        anns.add(ann(quantDoc, quantDetail.identity(), 8, 206, "@GetMapping(\"/detail\")"));
+
+        var starDoc = docsByPath.get("src/main/java/demo/AntStarController.java");
+        var starType = typeEntity(scope, starDoc, "demo", "AntStarController", 7);
+        var starOne = methodEntity(scope, starDoc, "demo", "AntStarController", "one", 9);
+        addController(declarations, typeDecls, starType, "public class AntStarController {}");
+        addMethod(declarations, rels, starType, starOne, "public String one()");
+        anns.add(ann(starDoc, starType.identity(), 5, 207, "@RestController"));
+        anns.add(ann(starDoc, starType.identity(), 6, 208, "@RequestMapping(\"/api/*/entries\")"));
+        anns.add(ann(starDoc, starOne.identity(), 8, 209, "@GetMapping(\"/one\")"));
+
+        var qDoc = docsByPath.get("src/main/java/demo/AntQuestionController.java");
+        var qType = typeEntity(scope, qDoc, "demo", "AntQuestionController", 7);
+        var qTwo = methodEntity(scope, qDoc, "demo", "AntQuestionController", "two", 9);
+        addController(declarations, typeDecls, qType, "public class AntQuestionController {}");
+        addMethod(declarations, rels, qType, qTwo, "public String two()");
+        anns.add(ann(qDoc, qType.identity(), 5, 210, "@RestController"));
+        anns.add(ann(qDoc, qType.identity(), 6, 211, "@RequestMapping(\"/api/?/entries\")"));
+        anns.add(ann(qDoc, qTwo.identity(), 8, 212, "@GetMapping(\"/two\")"));
+
+        var repoDoc = docsByPath.get("src/main/java/demo/WidgetRepository.java");
+        var widgetRepo = typeEntity(scope, repoDoc, "demo", "WidgetRepository", 5);
+        declarations.add(new DeclarationRecord(widgetRepo, "public interface WidgetRepository extends CrudRepository<String, Long> {}", SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
+        typeDecls.add(new TypeDeclarationRecord(widgetRepo.identity(), TypeDeclarationRecord.Kind.INTERFACE, true, true));
+        anns.add(ann(repoDoc, widgetRepo.identity(), 4, 213, "@RepositoryRestResource"));
+
+        var memberRepo = Entity.create(EntityOrigin.PROJECT, scope, EntityKind.TYPE,
+                JavaSymbolName.memberType(JavaSymbolName.topLevelType("demo", "WidgetRepository"), "OrderRepository").canonicalName(),
+                Optional.of(new SourceSpan(repoDoc.identity(), 7, 5, 7, 30)));
+        declarations.add(new DeclarationRecord(memberRepo, "interface OrderRepository extends CrudRepository<String, Long> {}", SemanticStatus.RESOLVED, DIRECT, List.of(), List.of()));
+        typeDecls.add(new TypeDeclarationRecord(memberRepo.identity(), TypeDeclarationRecord.Kind.INTERFACE, true, true));
+        anns.add(ann(repoDoc, memberRepo.identity(), 6, 214, "@RepositoryRestResource"));
+
+        var observations = rels.stream()
+                .map(occ -> new ObservationRecord(occ.span().document(), occ.relationship().kind(),
+                        Optional.of(occ.span()), SemanticStatus.RESOLVED,
+                        ObservationRecord.EvidenceState.VERIFIED, ObservationRecord.EvidenceState.VERIFIED,
+                        Optional.of(occ.identity()), occ.relationship().kind().value(), List.of()))
+                .toList();
+        var outcomes = docs.stream()
+                .map(d -> new SourceOutcome(d.identity(), SourceOutcome.State.PROCESSED, List.of()))
+                .toList();
+        var countsByKind = new HashMap<String, Integer>();
+        for (var occ : rels) {
+            countsByKind.merge(occ.relationship().kind().value(), 1, Integer::sum);
+        }
+        var coverage = FrontendRequest.CATEGORIES.stream()
+                .map(c -> {
+                    int cnt = countsByKind.getOrDefault("java." + c, 0);
+                    return new CategoryCoverage(new RelationshipKind("java." + c), CategoryCoverage.Support.IMPLEMENTED,
+                            cnt, cnt, 0);
+                })
+                .toList();
+        var frontend = new FrontendResult(manifest.identity(), PROVIDER, FrontendResult.State.COMPLETED,
+                declarations, rels, observations, outcomes, coverage, List.of(), List.of(), anns, List.of(), typeDecls);
+
+        var framework = new SpringFrameworkEvidence(false, Optional.of(plan.classpathManifest()), List.of());
+        var evidence = new SpringSourceEvidence(request, frontend, framework,
+                SpringFrameworkEvidence.ValidationMode.COMPATIBLE_FAMILY_OR_SOURCE_SCOPED);
+        var result = WebRouteMapper.map(evidence, Map.of(), 100);
+
+        assertTrue(result.routes().stream().anyMatch(r -> r.path().equals("/resources/{ownerId:.*}/entries")
+                && r.methods().equals(List.of("GET"))));
+        assertTrue(result.routes().stream().anyMatch(r -> r.path().equals("/resources/{ownerId:.*}/entries/{entryId:.*}")
+                && r.methods().equals(List.of("GET"))));
+        assertTrue(result.routes().stream().anyMatch(r -> r.path().equals("/records/{id:[0-9]{1,4}}/detail")
+                && r.methods().equals(List.of("GET"))));
+
+        // Negative controls: Ant wildcard prefixes must stay UNKNOWN (ROUTE_UNSUPPORTED)
+        assertFalse(result.routes().stream().anyMatch(r -> r.path().contains("/api/")),
+                "Ant wildcard class prefixes must not produce routes: " + result.routes());
+        var starRow = result.rows().stream().filter(r -> r.handler().equals(starOne.identity())).findFirst().orElseThrow();
+        assertEquals(WebRouteMapper.Status.UNKNOWN, starRow.status());
+        var qRow = result.rows().stream().filter(r -> r.handler().equals(qTwo.identity())).findFirst().orElseThrow();
+        assertEquals(WebRouteMapper.Status.UNKNOWN, qRow.status());
+
+        // Default @RepositoryRestResource derives /widgets and /orders cleanly without raw canonical strings
+        assertFalse(result.routes().stream().anyMatch(r -> r.path().contains("java:v1:")),
+                "Raw canonical names must never leak into HTTP route paths: " + result.routes());
+        assertTrue(result.routes().stream().anyMatch(r -> r.controller().equals(widgetRepo.identity())
+                && r.path().equals("/widgets") && r.methods().equals(List.of("GET", "POST"))));
+        assertTrue(result.routes().stream().anyMatch(r -> r.controller().equals(widgetRepo.identity())
+                && r.path().equals("/widgets/{id}") && r.methods().equals(List.of("DELETE", "GET", "PATCH", "PUT"))));
+        assertTrue(result.routes().stream().anyMatch(r -> r.controller().equals(memberRepo.identity())
+                && r.path().equals("/orders") && r.methods().equals(List.of("GET", "POST"))));
+        assertTrue(result.routes().stream().anyMatch(r -> r.controller().equals(memberRepo.identity())
+                && r.path().equals("/orders/{id}") && r.methods().equals(List.of("DELETE", "GET", "PATCH", "PUT"))));
     }
 
     private static Entity typeEntity(EntityScope scope, SourceDocument doc, String pkg, String name, int line) {

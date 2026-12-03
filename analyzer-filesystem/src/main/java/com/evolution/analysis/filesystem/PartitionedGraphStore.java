@@ -2,7 +2,7 @@ package com.evolution.analysis.filesystem;
 
 import com.evolution.analysis.acquisition.streaming.ContentHandle;
 import com.evolution.analysis.contract.common.ContentDigest;
-import com.evolution.analysis.contract.identity.SnapshotIdentity;
+import com.evolution.analysis.contract.identity.*;
 import com.evolution.analysis.contract.serialization.CanonicalJson;
 import com.evolution.analysis.evidence.CapabilityGapRecord;
 import com.evolution.analysis.graph.*;
@@ -2116,6 +2116,8 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
     private static final String MERKLE_V2_DIR_NAME = "merkle-v2";
     private static final byte[] MERKLE_MANIFEST_MAGIC = "EVOMRK2\0".getBytes(StandardCharsets.US_ASCII);
     private static final int MERKLE_MANIFEST_VERSION = 2;
+    private static final byte[] GRAPH_MANIFEST_MAGIC = {'E', 'V', 'G', 'M'};
+    private static final int GRAPH_MANIFEST_VERSION = 1;
 
     /** Pointer to one compressed EVOGBIN2 Merkle leaf stored in CAS with compact gap summary metadata. */
     private record StoredLeafRef(
@@ -2170,7 +2172,9 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
         Objects.requireNonNull(graph, "graph");
         check(cancelled);
         GraphBinaryCache.MerkleDecomposition decomp = GraphBinaryCache.decomposeMerkle(graph);
-        return persistMerkleDecomposition(decomp, Optional.of(graph.identity()), null, cancelled);
+        MerklePublication pub = persistMerkleDecomposition(decomp, Optional.of(graph.identity()), null, cancelled);
+        writeMerkleGraphManifest(pub.merkleGraphIdentity(), graph.manifest(), cancelled);
+        return pub;
     }
 
     /**
@@ -2187,7 +2191,9 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
                 ? readMerkleManifest(baseMerkleIdentity, cancelled)
                 : null;
         GraphBinaryCache.MerkleDecomposition decomp = GraphBinaryCache.decomposeMerkle(updatedGraph);
-        return persistMerkleDecomposition(decomp, Optional.of(updatedGraph.identity()), base, cancelled);
+        MerklePublication pub = persistMerkleDecomposition(decomp, Optional.of(updatedGraph.identity()), base, cancelled);
+        writeMerkleGraphManifest(pub.merkleGraphIdentity(), updatedGraph.manifest(), cancelled);
+        return pub;
     }
 
     /**
@@ -2344,9 +2350,24 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
         return Optional.of(decoded);
     }
 
-    /** Returns the GraphManifest for an EVOGBIN2 snapshot if indexed by canonical or Merkle identity. */
+    /** Returns the GraphManifest for an EVOGBIN2 snapshot in O(1) via authenticated sidecar, falling back to full decode if absent. */
     public Optional<GraphManifest> merkleManifestSummary(
             ContentDigest canonicalOrMerkleId, BooleanSupplier cancelled) throws IOException {
+        Objects.requireNonNull(canonicalOrMerkleId, "canonicalOrMerkleId");
+        check(cancelled);
+        var merkleIdOpt = findMerkleByCanonical(canonicalOrMerkleId);
+        if (merkleIdOpt.isEmpty()) {
+            return Optional.empty();
+        }
+        ContentDigest merkleId = merkleIdOpt.orElseThrow();
+        Optional<GraphManifest> sidecar = readMerkleGraphManifest(merkleId, cancelled);
+        if (sidecar.isPresent()) {
+            GraphManifest manifest = sidecar.orElseThrow();
+            if (!merkleId.equals(canonicalOrMerkleId) && !manifest.contentIdentity().equals(canonicalOrMerkleId)) {
+                throw new IOException("EVOGBIN2_CANONICAL_ID_MISMATCH");
+            }
+            return Optional.of(manifest);
+        }
         return loadByCanonicalOrMerkle(canonicalOrMerkleId, cancelled).map(d -> d.graph().manifest());
     }
 
@@ -2391,17 +2412,11 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
     /** Loads, verifies, and decodes an authenticated EVOGBIN2 Merkle snapshot back into a KnowledgeGraph. */
     public GraphBinaryCache.DecodedEvogbin2 loadMerkleV2(
             ContentDigest merkleGraphIdentity, BooleanSupplier cancelled) throws IOException {
-        Objects.requireNonNull(merkleGraphIdentity, "merkleGraphIdentity");
-        check(cancelled);
-        byte[] evogbin2Bytes = exportEvogbin2Bytes(merkleGraphIdentity, cancelled);
-        return GraphBinaryCache.decodeEvogbin2(evogbin2Bytes);
+        return GraphBinaryCache.decodeMerkleDecomposition(loadMerkleDecomposition(merkleGraphIdentity, cancelled));
     }
 
-    /**
-     * Assembles the exact self-contained deterministic EVOGBIN2 byte representation from the
-     * deduplicated CAS Merkle leaves and manifest (bit-for-bit identical to Cold {@code encodeEvogbin2}).
-     */
-    public byte[] exportEvogbin2Bytes(ContentDigest merkleGraphIdentity, BooleanSupplier cancelled) throws IOException {
+    private GraphBinaryCache.MerkleDecomposition loadMerkleDecomposition(
+            ContentDigest merkleGraphIdentity, BooleanSupplier cancelled) throws IOException {
         Objects.requireNonNull(merkleGraphIdentity, "merkleGraphIdentity");
         check(cancelled);
         MerkleManifest manifest = readMerkleManifest(merkleGraphIdentity, cancelled);
@@ -2411,13 +2426,20 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
             contextLeaves.put(entry.getKey(), loadLeaf(entry.getValue()));
         }
         GraphBinaryCache.MerkleLeaf crossLeaf = loadLeaf(manifest.crossContextLeaf());
-        var decomp = new GraphBinaryCache.MerkleDecomposition(
+        return new GraphBinaryCache.MerkleDecomposition(
                 manifest.snapshot(),
                 manifest.merkleGraphIdentity(),
                 contextLeaves,
                 crossLeaf,
                 manifest.capabilitySummary());
-        return GraphBinaryCache.encodeEvogbin2(decomp);
+    }
+
+    /**
+     * Assembles the exact self-contained deterministic EVOGBIN2 byte representation from the
+     * deduplicated CAS Merkle leaves and manifest (bit-for-bit identical to Cold {@code encodeEvogbin2}).
+     */
+    public byte[] exportEvogbin2Bytes(ContentDigest merkleGraphIdentity, BooleanSupplier cancelled) throws IOException {
+        return GraphBinaryCache.encodeEvogbin2(loadMerkleDecomposition(merkleGraphIdentity, cancelled));
     }
 
     /**
@@ -2860,6 +2882,158 @@ public final class PartitionedGraphStore implements PartitionedGraphReader {
         Path file = dir.resolve(merkleGraphIdentity.value().substring(7) + ".evogbin2.manifest");
         StreamingContentStore.safeWithin(directory, file);
         return file;
+    }
+
+    private Path merkleGraphManifestPath(ContentDigest merkleGraphIdentity) throws IOException {
+        Path dir = directory.resolve(MERKLE_V2_DIR_NAME);
+        StreamingContentStore.safeWithin(directory, dir);
+        Path file = dir.resolve(merkleGraphIdentity.value().substring(7) + ".graph-manifest.bin");
+        StreamingContentStore.safeWithin(directory, file);
+        return file;
+    }
+
+    private void writeMerkleGraphManifest(
+            ContentDigest merkleId, GraphManifest manifest, BooleanSupplier cancelled) throws IOException {
+        check(cancelled);
+        Path dir = directory.resolve(MERKLE_V2_DIR_NAME);
+        StreamingContentStore.ensureSubdirectory(directory, dir);
+        Path target = merkleGraphManifestPath(merkleId);
+        if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+            return;
+        }
+        var baos = new ByteArrayOutputStream(256 + manifest.contexts().size() * 64);
+        HexFormat hex = HexFormat.of();
+        baos.write(hex.parseHex(merkleId.value(), 7, 71));
+        GraphBinaryCache.writeVarUtf(baos, manifest.schema());
+        baos.write(hex.parseHex(manifest.contentIdentity().value(), 7, 71));
+        baos.write(hex.parseHex(manifest.semanticIdentity().value(), 7, 71));
+        GraphBinaryCache.writeVarUtf(baos, manifest.snapshot().value());
+        GraphBinaryCache.writeVarInt(baos, manifest.nodes());
+        GraphBinaryCache.writeVarInt(baos, manifest.edges());
+        GraphBinaryCache.writeVarInt(baos, manifest.evidencePayloads());
+        GraphBinaryCache.writeVarInt(baos, manifest.contexts().size());
+        for (var ctx : manifest.contexts()) {
+            GraphBinaryCache.writeVarUtf(baos, ctx.identity());
+            if (ctx.snapshot().equals(manifest.snapshot())) {
+                baos.write(0);
+            } else {
+                baos.write(1);
+                GraphBinaryCache.writeVarUtf(baos, ctx.snapshot().value());
+            }
+            if (ctx.analysis().isEmpty()) {
+                baos.write(0);
+            } else {
+                baos.write(1);
+                GraphBinaryCache.writeVarUtf(baos, ctx.analysis().orElseThrow().value());
+            }
+            baos.write(hex.parseHex(ctx.evidence().value(), 7, 71));
+        }
+        byte[] rawBody = baos.toByteArray();
+        byte[] compressedBody = GraphBinaryCache.deflateDeterministic(rawBody);
+        var frameOut = new ByteArrayOutputStream(GRAPH_MANIFEST_MAGIC.length + 12 + compressedBody.length);
+        frameOut.write(GRAPH_MANIFEST_MAGIC);
+        GraphBinaryCache.writeVarInt(frameOut, GRAPH_MANIFEST_VERSION);
+        GraphBinaryCache.writeVarInt(frameOut, rawBody.length);
+        frameOut.write(compressedBody);
+        byte[] frame = frameOut.toByteArray();
+        byte[] trailer = StreamingContentStore.sha256().digest(frame);
+        byte[] encoded = Arrays.copyOf(frame, frame.length + 32);
+        System.arraycopy(trailer, 0, encoded, frame.length, 32);
+
+        Path pending = Files.createTempFile(dir, "evogbin2-gmanifest-", ".part");
+        try (var cleanup = new TemporaryFiles(pending)) {
+            try (var ch = java.nio.channels.FileChannel.open(pending, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                var buf = ByteBuffer.wrap(encoded);
+                while (buf.hasRemaining()) ch.write(buf);
+                ch.force(true);
+            }
+            check(cancelled);
+            try {
+                StreamingContentStore.createLinkWithRetry(target, pending);
+            } catch (FileAlreadyExistsException ignored) {
+                // Already published with identical canonical content.
+            }
+        }
+    }
+
+    private Optional<GraphManifest> readMerkleGraphManifest(
+            ContentDigest merkleId, BooleanSupplier cancelled) throws IOException {
+        check(cancelled);
+        Path path = merkleGraphManifestPath(merkleId);
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
+            return Optional.empty();
+        }
+        try {
+            byte[] bytes = Files.readAllBytes(path);
+            if (bytes.length < GRAPH_MANIFEST_MAGIC.length + 32) {
+                throw new IOException("EVOGBIN2_GRAPH_MANIFEST_CORRUPT");
+            }
+            int frameLen = bytes.length - 32;
+            byte[] expectedTrailer = Arrays.copyOfRange(bytes, frameLen, bytes.length);
+            MessageDigest md = StreamingContentStore.sha256();
+            md.update(bytes, 0, frameLen);
+            if (!MessageDigest.isEqual(expectedTrailer, md.digest())) {
+                throw new IOException("EVOGBIN2_GRAPH_MANIFEST_CORRUPT");
+            }
+            var frameIn = new ByteArrayInputStream(bytes, 0, frameLen);
+            byte[] magic = frameIn.readNBytes(GRAPH_MANIFEST_MAGIC.length);
+            if (!Arrays.equals(GRAPH_MANIFEST_MAGIC, magic)) {
+                throw new IOException("EVOGBIN2_GRAPH_MANIFEST_CORRUPT");
+            }
+            int version = GraphBinaryCache.readVarInt(frameIn);
+            if (version != GRAPH_MANIFEST_VERSION) {
+                throw new IOException("EVOGBIN2_GRAPH_MANIFEST_CORRUPT");
+            }
+            int rawLen = GraphBinaryCache.readVarInt(frameIn);
+            byte[] compressedBody = frameIn.readAllBytes();
+            byte[] rawBody = GraphBinaryCache.inflateDeterministic(compressedBody, rawLen);
+            var in = new ByteArrayInputStream(rawBody);
+            HexFormat hex = HexFormat.of();
+            ContentDigest declaredMerkleId = GraphBinaryCache.readRawDigest(in, hex);
+            if (!merkleId.equals(declaredMerkleId)) {
+                throw new IOException("EVOGBIN2_GRAPH_MANIFEST_CORRUPT");
+            }
+            String schema = GraphBinaryCache.readVarUtf(in);
+            ContentDigest contentId = GraphBinaryCache.readRawDigest(in, hex);
+            ContentDigest semanticId = GraphBinaryCache.readRawDigest(in, hex);
+            var snapshot = new SnapshotIdentity(GraphBinaryCache.readVarUtf(in));
+            int nodes = GraphBinaryCache.readVarInt(in);
+            int edges = GraphBinaryCache.readVarInt(in);
+            int evidencePayloads = GraphBinaryCache.readVarInt(in);
+            int ctxCount = GraphBinaryCache.readVarInt(in);
+            if (ctxCount < 0 || ctxCount > 100_000) {
+                throw new IOException("EVOGBIN2_GRAPH_MANIFEST_CORRUPT");
+            }
+            var contexts = new ArrayList<KnowledgeGraph.Context>(ctxCount);
+            for (int i = 0; i < ctxCount; i++) {
+                String ctxId = GraphBinaryCache.readVarUtf(in);
+                int hasCustomSnapshot = in.read();
+                if (hasCustomSnapshot != 0 && hasCustomSnapshot != 1) {
+                    throw new IOException("EVOGBIN2_GRAPH_MANIFEST_CORRUPT");
+                }
+                SnapshotIdentity ctxSnap = hasCustomSnapshot == 0
+                        ? snapshot
+                        : new SnapshotIdentity(GraphBinaryCache.readVarUtf(in));
+                int hasAnalysis = in.read();
+                if (hasAnalysis != 0 && hasAnalysis != 1) {
+                    throw new IOException("EVOGBIN2_GRAPH_MANIFEST_CORRUPT");
+                }
+                Optional<AnalysisIdentity> analysis = hasAnalysis == 0
+                        ? Optional.empty()
+                        : Optional.of(new AnalysisIdentity(GraphBinaryCache.readVarUtf(in)));
+                ContentDigest ctxEvidence = GraphBinaryCache.readRawDigest(in, hex);
+                contexts.add(new KnowledgeGraph.Context(ctxId, ctxSnap, analysis, ctxEvidence));
+            }
+            if (in.read() != -1) {
+                throw new IOException("EVOGBIN2_GRAPH_MANIFEST_CORRUPT");
+            }
+            return Optional.of(new GraphManifest(
+                    schema, contentId, semanticId, snapshot, contexts, nodes, edges, evidencePayloads));
+        } catch (IOException ioe) {
+            throw ioe;
+        } catch (RuntimeException bad) {
+            throw new IOException("EVOGBIN2_GRAPH_MANIFEST_CORRUPT", bad);
+        }
     }
 
     private Path merkleCanonicalRefPath(ContentDigest canonicalGraphIdentity) throws IOException {

@@ -28,19 +28,23 @@ import datetime as dt
 import json
 import re
 import statistics
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 SUITE_DIR = Path(__file__).resolve().parent
 if str(SUITE_DIR) not in sys.path:
     sys.path.insert(0, str(SUITE_DIR))
 
 import env_provenance  # noqa: E402
+from measurement_provenance import (git_identity, git_text, harness_identity, is_git_oid,
+                                    load_measurement_output, read_job_telemetry, same_result,
+                                    sha256_file, write_json)  # noqa: E402
 
 
 EDGE_KINDS = ["CALLS_SERVICE", "INVOKES_RPC", "PUBLISHES_TO", "CONSUMES_FROM", "PUBLISHES_EVENT"]
@@ -86,6 +90,8 @@ def http_json(base_url: str, method: str, path: str, body: dict[str, Any] | None
                 time.sleep(1.5 + attempt)
                 last_err = e
                 continue
+            if isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError):
+                raise TimeoutError(f"Timeout on {path}") from e
             raise RuntimeError(f"TransportError {path}: {e}") from e
     raise RuntimeError(f"Request failed after retries {path}: {last_err}")
 
@@ -254,8 +260,12 @@ def aggregate_rows(rows: list[dict[str, Any]], family_key: str, target_key: str)
         ps.append(float(m["precision"]))
         rs.append(float(m["recall"]))
         f1s.append(float(m["f1"]))
-    mp = tp / (tp + fp) if (tp + fp) > 0 else (1.0 if fn == 0 else 0.0)
-    mr = tp / (tp + fn) if (tp + fn) > 0 else (1.0 if fp == 0 else 0.0)
+    all_empty_complete = not any(
+        target_key in r.get("collection", {}).get("incomplete_families", [])
+        for r in valid_rows
+    )
+    mp = tp / (tp + fp) if (tp + fp) > 0 else float(fn == 0 and all_empty_complete)
+    mr = tp / (tp + fn) if (tp + fn) > 0 else float(fp == 0 and all_empty_complete)
     mf1 = (2.0 * mp * mr / (mp + mr)) if (mp + mr) > 0 else 0.0
     return {
         "micro": {
@@ -871,35 +881,74 @@ def parse_emse_baselines(rep_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
-def fetch_paged(base_url: str, graph_id: str, op: str, request_obj: dict[str, Any]) -> list[dict[str, Any]]:
-    items: list[dict[str, Any]] = []
+class QueryReadError(RuntimeError):
+    def __init__(self, code: str, *, page: int, reason: str | None = None):
+        super().__init__(code)
+        self.code, self.page, self.reason = code, page, reason
+
+
+def query_data(response: dict[str, Any], page: int) -> dict[str, Any]:
+    data = response.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list) or any(
+        not isinstance(item, dict) for item in data["items"]
+    ):
+        raise QueryReadError("QUERY_INVALID_RESPONSE", page=page)
+    return data
+
+
+def fetch_paged(base_url: str, graph_id: str, op: str, request_obj: dict[str, Any]) -> Iterator[dict[str, Any]]:
     cursor: str | None = None
+    seen_cursors: set[str] = set()
+    page_num, items_read = 0, 0
+    expected_total = None
     while True:
+        page_num += 1
         page: dict[str, Any] = {"size": 50}
         if cursor:
             page["cursor"] = cursor
-        data: dict[str, Any] = {}
         for attempt in range(4):
-            res = http_json(base_url, "POST", f"/api/v1/graphs/{graph_id}/queries/{op}", {
-                "request": request_obj,
-                "page": page,
-            })
-            data = res.get("data", {})
+            try:
+                res = http_json(base_url, "POST", f"/api/v1/graphs/{graph_id}/queries/{op}", {
+                    "request": request_obj,
+                    "page": page,
+                })
+            except TimeoutError as exc:
+                raise QueryReadError("QUERY_TIMEOUT", page=page_num) from exc
+            except Exception as exc:
+                raise QueryReadError("QUERY_REQUEST_FAILED", page=page_num) from exc
+            data = query_data(res, page_num)
             bounds = data.get("bounds") or {}
             stop_reason = bounds.get("stopReason", "NONE")
             if data.get("operation") == "RESOURCE_LIMIT" or stop_reason in ("MEMORY", "TIME"):
                 if attempt < 3:
                     time.sleep(1.5 + attempt)
                     continue
-                raise RuntimeError(
-                    f"Query {op} truncated by {data.get('operation')} (stopReason={stop_reason}) on graph {graph_id}"
-                )
+                raise QueryReadError("QUERY_RESOURCE_LIMIT", page=page_num, reason=stop_reason)
             break
-        items.extend(data.get("items", []))
-        cursor = data.get("continuation")
-        if not cursor or len(items) >= 5000:
-            break
-    return items
+        next_cursor = data.get("continuation")
+        if next_cursor is not None and (not isinstance(next_cursor, str) or not next_cursor):
+            raise QueryReadError("CURSOR_INVALID", page=page_num)
+        if next_cursor in seen_cursors:
+            raise QueryReadError("CURSOR_REPEATED", page=page_num)
+        if next_cursor and not data["items"]:
+            raise QueryReadError("CURSOR_EMPTY_PAGE", page=page_num)
+        total = data.get("exactTotal")
+        if isinstance(total, int):
+            if expected_total is not None and total != expected_total:
+                raise QueryReadError("QUERY_TOTAL_CHANGED", page=page_num)
+            expected_total = total
+        items_read += len(data["items"])
+        yield from data["items"]
+        if stop_reason not in ("NONE", "OUTPUT") or data.get("operation") == "CANCELLED":
+            raise QueryReadError("QUERY_TRUNCATED", page=page_num, reason=stop_reason)
+        if next_cursor is None:
+            if expected_total is not None and items_read != expected_total:
+                raise QueryReadError("QUERY_TOTAL_MISMATCH", page=page_num)
+            if stop_reason == "OUTPUT" and expected_total is None:
+                raise QueryReadError("QUERY_TRUNCATED", page=page_num, reason=stop_reason)
+            return
+        cursor = next_cursor
+        seen_cursors.add(cursor)
 
 
 def submit_and_wait(
@@ -910,6 +959,8 @@ def submit_and_wait(
     timeout_s: int,
     projection_profile: str | None = None,
     mode: str = "FULL",
+    *,
+    source_ref: str | None = None,
 ) -> tuple[float, dict[str, Any]]:
     t0 = time.perf_counter()
     payload: dict[str, Any] = {
@@ -920,6 +971,10 @@ def submit_and_wait(
     }
     if projection_profile:
         payload["projectionProfile"] = projection_profile
+    if source_ref is not None:
+        if not is_git_oid(source_ref):
+            raise ValueError("E6 source ref must be a full commit ID")
+        payload["ref"] = source_ref
     job = http_json(base_url, "POST", "/api/v1/analysis/jobs", payload)["data"]
     job_id = job["id"]
     deadline = time.monotonic() + timeout_s
@@ -927,13 +982,20 @@ def submit_and_wait(
         st = http_json(base_url, "GET", f"/api/v1/analysis/jobs/{job_id}")["data"]
         if st["state"] in ("SUCCEEDED", "PARTIAL", "EMPTY", "FAILED", "CANCELLED"):
             wall_ms = (time.perf_counter() - t0) * 1000.0
+            st["telemetry"] = read_job_telemetry(
+                lambda path: http_json(base_url, "GET", path, timeout_s=30), job_id)
             return wall_ms, st
         if time.monotonic() >= deadline:
+            wall_ms = (time.perf_counter() - t0) * 1000.0
             try:
                 http_json(base_url, "POST", f"/api/v1/analysis/jobs/{job_id}/cancel", {})
             except Exception:
                 pass
-            raise TimeoutError(f"Job {job_id} timed out after {timeout_s}s (stage={st.get('stage')})")
+            return wall_ms, {
+                **st, "state": "TIMED_OUT", "error": "JOB_TIMEOUT",
+                "telemetry": read_job_telemetry(
+                    lambda path: http_json(base_url, "GET", path, timeout_s=30), job_id),
+            }
         time.sleep(0.5)
 
 
@@ -948,6 +1010,7 @@ def extract_endpoints_from_items(
     module_id_to_path: dict[str, str],
     single_component_fallback: str = "",
     evidence_fetcher: Callable[[str], dict[str, Any]] | None = None,
+    contextual_evidence_fetcher: Callable[[str, str], dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Extract normalized (service, path) endpoint descriptors from Evo Graph Query API items.
 
@@ -999,9 +1062,10 @@ def extract_endpoints_from_items(
         if need_evidence:
             inline_evs = ent.get("evidencePayloads")
             ev_candidates: list[dict[str, Any]] = list(inline_evs) if isinstance(inline_evs, list) else []
-            if not ev_candidates and evidence_fetcher is not None:
+            if not ev_candidates and (contextual_evidence_fetcher or evidence_fetcher):
                 for ref in ent.get("evidence", []):
-                    ev = evidence_fetcher(str(ref))
+                    ev = (contextual_evidence_fetcher(str(ref), ctx_meta["identity"])
+                          if contextual_evidence_fetcher else evidence_fetcher(str(ref)))
                     if ev:
                         ev_candidates.append(ev)
             for ev in ev_candidates:
@@ -1094,8 +1158,32 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
             "maxAuxiliaryStates": 500000,
         },
     }
+    errors: list[dict[str, Any]] = []
+    bad_endpoint_contexts: set[str] = set()
 
-    mod_items = fetch_paged(base_url, graph_id, "entities", {
+    def record_error(operation: str, context: str, exc: Exception, count: int = 0,
+                     reference: str | None = None) -> None:
+        error = {"operation": operation, "context": context, "items_read": count,
+                 "code": exc.code if isinstance(exc, QueryReadError) else "QUERY_REQUEST_FAILED",
+                 "error_type": type(exc).__name__}
+        if isinstance(exc, QueryReadError):
+            error.update({"page": exc.page, "stop_reason": exc.reason})
+        if reference is not None:
+            error["reference"] = reference
+        errors.append(error)
+
+    def read(operation: str, endpoint: str, request: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        count = 0
+        try:
+            for item in fetch_paged(base_url, graph_id, endpoint, request):
+                count += 1
+                yield item
+        except Exception as exc:
+            record_error(operation, request["context"], exc, count)
+            if operation == "endpoints":
+                bad_endpoint_contexts.add(request["context"])
+
+    mod_items = read("modules", "entities", {
         **base_req,
         "population": {"nodeKinds": ["MODULE"]},
     })
@@ -1106,7 +1194,7 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
         if mid and mpath:
             module_id_to_path[mid] = mpath
 
-    comp_items = fetch_paged(base_url, graph_id, "entities", {
+    comp_items = read("components", "entities", {
         **base_req,
         "population": {"nodeKinds": ["BUILD_COMPONENT", "SERVICE_COMPONENT", "INFRA_COMPONENT", "EXTERNAL_ACTOR"]},
     })
@@ -1170,12 +1258,11 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
             return entity_label_by_id[eid]
         ent = entity_cache.get(eid)
         if ent is None:
-            res = http_json(base_url, "POST", f"/api/v1/graphs/{graph_id}/queries/entity", {
-                "request": base_req,
-                "arguments": {"identity": eid},
-            })["data"]
-            items = res.get("items", [])
-            ent = items[0] if items else {}
+            try:
+                ent = read_single("entity", snapshot_id, "identity", eid)
+            except Exception as exc:
+                record_error("edge_entity", snapshot_id, exc, reference=eid)
+                ent = {}
             entity_cache[eid] = ent
         kind = ent.get("kind", "")
         cname = ent.get("canonicalName") or ent.get("spelling") or ""
@@ -1199,24 +1286,35 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
             return resolved
         return ""
 
-    edge_items = fetch_paged(base_url, graph_id, "edges", base_req)
+    edge_items = read("edges", "edges", base_req)
     entity_cache: dict[str, dict[str, Any]] = {}
-    evidence_cache: dict[str, dict[str, Any]] = {}
+    evidence_cache: dict[tuple[str, str], dict[str, Any]] = {}
     raw_edges: list[dict[str, str]] = []
 
-    def fetch_evidence_cached(ref: str, ctx_id: str = snapshot_id) -> dict[str, Any]:
-        ev = evidence_cache.get(ref)
-        if ev is not None:
-            return ev
-        req = {**base_req, "context": ctx_id}
-        ev_res = http_json(base_url, "POST", f"/api/v1/graphs/{graph_id}/queries/evidence", {
-            "request": req,
-            "arguments": {"reference": ref},
-        })["data"]
-        ev_items = ev_res.get("items", [])
-        ev = ev_items[0] if ev_items else {}
-        evidence_cache[ref] = ev
-        return ev
+    def read_single(op: str, context: str, argument: str, identity: str) -> dict[str, Any]:
+        response = http_json(base_url, "POST", f"/api/v1/graphs/{graph_id}/queries/{op}", {
+            "request": {**base_req, "context": context},
+            "arguments": {argument: identity},
+        })
+        data = query_data(response, 1)
+        stop = (data.get("bounds") or {}).get("stopReason", "NONE")
+        if stop != "NONE" or data.get("operation") in ("RESOURCE_LIMIT", "CANCELLED"):
+            raise QueryReadError("QUERY_TRUNCATED", page=1, reason=stop)
+        if not data["items"]:
+            raise QueryReadError("QUERY_ITEM_MISSING", page=1)
+        return data["items"][0]
+
+    def fetch_evidence_cached(ref: str, ctx_id: str, *, endpoint: bool = False) -> dict[str, Any]:
+        key = (ctx_id, ref)
+        if key not in evidence_cache:
+            try:
+                evidence_cache[key] = read_single("evidence", ctx_id, "reference", ref)
+            except Exception as exc:
+                record_error("endpoint_evidence" if endpoint else "edge_evidence", ctx_id, exc, reference=ref)
+                if endpoint:
+                    bad_endpoint_contexts.add(ctx_id)
+                return {}
+        return evidence_cache[key]
 
     for ed in edge_items:
         src_name = ""
@@ -1244,59 +1342,47 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
             })
 
     # Query endpoints across all non-test Java analysis contexts (ENDPOINT) and root snapshot (ENDPOINT, ROUTE_CANDIDATE)
-    endpoint_records: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    ctx_list: list[dict[str, Any]] = []
+    contexts = {}
+    discovery_complete = False
     try:
         g_meta = http_json(base_url, "GET", f"/api/v1/graphs/{graph_id}", timeout_s=30).get("data", {})
-        if isinstance(g_meta.get("contexts"), list):
-            ctx_list = [c for c in g_meta["contexts"] if isinstance(c, dict)]
-    except Exception:
-        ctx_list = []
-
-    ctx_id_by_ref_ctx: dict[str, str] = {}
-    for ctx in ctx_list:
-        cid = str(ctx.get("identity") or "")
-        if not cid or cid == snapshot_id:
-            continue
-        fam = str(ctx.get("family") or "")
-        ckind = str(ctx.get("kind") or "")
-        ss = str(ctx.get("sourceSet") or "").upper()
-        if ss in ("TEST", "GENERATED_TEST"):
-            continue
-        if fam == "analysis.manifest" or ckind == "java":
-            try:
-                ep_items = fetch_paged(base_url, graph_id, "entities", {
-                    **base_req,
-                    "context": cid,
-                    "population": {"nodeKinds": ["ENDPOINT"]},
-                })
-                for item in ep_items:
-                    endpoint_records.append((item, ctx))
-                    for ref in item.get("evidence", []):
-                        ctx_id_by_ref_ctx.setdefault(str(ref), cid)
-            except Exception:
+        if g_meta.get("snapshot") not in (None, snapshot_id):
+            raise QueryReadError("CONTEXT_DISCOVERY_SNAPSHOT_MISMATCH", page=1)
+        ctx_list = g_meta.get("contexts")
+        if not isinstance(ctx_list, list):
+            raise QueryReadError("CONTEXT_DISCOVERY_INVALID", page=1)
+        discovery_complete = True
+        for ctx in ctx_list:
+            cid = ctx.get("identity") if isinstance(ctx, dict) else None
+            if not isinstance(cid, str) or not cid:
+                discovery_complete = False
                 continue
+            if (cid != snapshot_id and str(ctx.get("sourceSet") or "").upper() not in ("TEST", "GENERATED_TEST")
+                    and (ctx.get("family") == "analysis.manifest" or ctx.get("kind") == "java")):
+                contexts[cid] = ctx
+        if not discovery_complete:
+            raise QueryReadError("CONTEXT_DISCOVERY_INVALID", page=1)
+    except Exception as exc:
+        record_error("context_discovery", snapshot_id, exc)
+    contexts[snapshot_id] = {"identity": snapshot_id, "kind": "repository"}
 
-    try:
-        root_ep_items = fetch_paged(base_url, graph_id, "entities", {
-            **base_req,
-            "context": snapshot_id,
-            "population": {"nodeKinds": ["ENDPOINT", "ROUTE_CANDIDATE"]},
-        })
-        root_ctx_meta = {"identity": snapshot_id, "kind": "repository"}
-        for item in root_ep_items:
-            endpoint_records.append((item, root_ctx_meta))
-            for ref in item.get("evidence", []):
-                ctx_id_by_ref_ctx.setdefault(str(ref), snapshot_id)
-    except Exception:
-        pass
+    context_counts = dict.fromkeys(contexts, 0)
+
+    def endpoint_records() -> Iterator[tuple[dict[str, Any], dict[str, Any]]]:
+        for cid, ctx in contexts.items():
+            kinds = ["ENDPOINT", "ROUTE_CANDIDATE"] if cid == snapshot_id else ["ENDPOINT"]
+            for item in read("endpoints", "entities", {
+                **base_req, "context": cid, "population": {"nodeKinds": kinds},
+            }):
+                context_counts[cid] += 1
+                yield item, ctx
 
     raw_endpoints = extract_endpoints_from_items(
-        endpoint_records=endpoint_records,
+        endpoint_records=endpoint_records(),
         resolve_path_fn=resolve_path_to_component,
         module_id_to_path=module_id_to_path,
         single_component_fallback=single_component_fallback,
-        evidence_fetcher=lambda ref: fetch_evidence_cached(ref, ctx_id_by_ref_ctx.get(ref, snapshot_id)),
+        contextual_evidence_fetcher=lambda ref, cid: fetch_evidence_cached(ref, cid, endpoint=True),
     )
 
     shared_prefix = compute_shared_module_prefix([
@@ -1309,6 +1395,20 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
         "raw_endpoints": raw_endpoints,
         "aggregator_dirs": sorted(aggregator_dirs),
         "shared_prefix": shared_prefix,
+        "collection": {
+            "status": "INCOMPLETE" if errors else "COMPLETE",
+            "errors": errors,
+            "endpoint_contexts": {
+                "expected": len(contexts) if discovery_complete else None,
+                "discovered": len(contexts),
+                "attempted": len(context_counts),
+                "complete": len(contexts) - len(bad_endpoint_contexts),
+                "failed": len(bad_endpoint_contexts),
+                "items_by_context": context_counts,
+                "errors": [error for error in errors if error["operation"] in
+                           ("context_discovery", "endpoints", "endpoint_evidence")],
+            },
+        },
     }
 
 
@@ -1321,14 +1421,18 @@ def evaluate_app(
     timeout_s: int,
     run_tag: str,
     analysis_mode: str = "FULL",
+    *,
+    measurement: dict[str, Any],
 ) -> dict[str, Any]:
     app_id = app["id"]
     app_dir = app["dir"]
     p_code = "s" if profile_label == "strict" else "d"
-    gt_matches = [p for p in gt_dir.glob("*.txt") if p.stem.lower() == app_dir.lower()]
-    if not gt_matches:
-        raise FileNotFoundError(f"Missing groundtruth file for {app_dir} under {gt_dir}")
-    gt_comps_raw, gt_conns_raw, gt_endpoints_raw = parse_groundtruth_txt(gt_matches[0])
+    source = measurement["inputs"][app_id]["source"]
+    labels = measurement["inputs"][app_id]["ground_truth"]
+    gt_file = gt_dir / labels["file"]
+    if sha256_file(gt_file) != labels["sha256"]:
+        raise ValueError(f"Ground truth changed during the run for {app_id}")
+    gt_comps_raw, gt_conns_raw, gt_endpoints_raw = parse_groundtruth_txt(gt_file)
 
     row: dict[str, Any] = {
         "app_id": app_id,
@@ -1336,6 +1440,19 @@ def evaluate_app(
         "url": app["url"],
         "build": app.get("build", ""),
         "profile": profile_label,
+        "measurement_manifest": {
+            "source": source,
+            "ground_truth": labels,
+            "harness": measurement["harness"],
+            "container": measurement["containers"][profile_label],
+            "mode": analysis_mode,
+            "profile": profile_label,
+            "timeout_s": timeout_s,
+            "cache_protocol": {"cold_force": False, "warm_force": True},
+        },
+        "collection": {"status": "NOT_RUN", "code": "GRAPH_UNAVAILABLE"},
+        "job_runs": {},
+        "connection_attempts": [],
         "status": "ERROR",
         "error": "",
         "cold_wall_ms": 0.0,
@@ -1352,19 +1469,42 @@ def evaluate_app(
         "gt_endpoints": len(gt_endpoints_raw),
     }
 
+    def run_phase(phase: str, key: str, force: bool) -> tuple[float, dict[str, Any]]:
+        wall, state = submit_and_wait(base_url, setup, key, force, timeout_s,
+                                      projection_profile=profile_label, mode=analysis_mode,
+                                      source_ref=source["commit"])
+        result = state.get("result") or {}
+        row["job_runs"][phase] = {
+            "id": state.get("id"),
+            "state": state.get("state"),
+            "snapshot": result.get("snapshot"),
+            "graph": result.get("graph"),
+            "gap_count": result.get("gapCount"),
+            "wall_ms": round(wall, 2),
+            "elapsed_ms": state.get("elapsedMillis"),
+            "telemetry": state["telemetry"],
+        }
+        return wall, state
+
     try:
         setup = None
         cold_wall, cold_st = 0.0, {}
         for attempt_idx, tag_suffix in enumerate(("0", "1")):
             try:
-                conn = http_json(base_url, "POST", "/api/v1/analysis/connections", {"source": app["url"]}, timeout_s=timeout_s)["data"]
+                connection_start = time.perf_counter()
+                conn = http_json(base_url, "POST", "/api/v1/analysis/connections", {"source": source["url"]}, timeout_s=timeout_s)["data"]
                 setup = conn["setup"]
-                cold_wall, cold_st = submit_and_wait(
-                    base_url, setup, f"e6-{p_code}c-{idx}-{run_tag}-{tag_suffix}", False, timeout_s,
-                    projection_profile=profile_label, mode=analysis_mode,
+                row["connection_attempts"].append(
+                    {"status": "COMPLETE", "wall_ms": round((time.perf_counter() - connection_start) * 1000, 2)}
                 )
+                cold_wall, cold_st = run_phase("cold", f"e6-{p_code}c-{idx}-{run_tag}-{tag_suffix}", False)
                 break
-            except Exception:
+            except Exception as exc:
+                if setup is None:
+                    row["connection_attempts"].append({
+                        "status": "ERROR", "error_type": type(exc).__name__,
+                        "wall_ms": round((time.perf_counter() - connection_start) * 1000, 2),
+                    })
                 if attempt_idx == 1:
                     raise
                 time.sleep(2.0)
@@ -1381,29 +1521,29 @@ def evaluate_app(
         row["gap_count"] = int(cold_res.get("gapCount") or 0)
         row["cold_graph"] = cold_graph
 
-        warm1_wall, warm1_st = submit_and_wait(
-            base_url, setup, f"e6-{p_code}w1-{idx}-{run_tag}", True, timeout_s,
-            projection_profile=profile_label, mode=analysis_mode,
-        )
+        warm1_wall, warm1_st = (run_phase("warm_forced", f"e6-{p_code}w1-{idx}-{run_tag}", True)
+                               if cold_graph and cold_snap else (0.0, {}))
         row["warm_wall_ms"] = round(warm1_wall, 1)
         row["warm_elapsed_ms"] = float(warm1_st.get("elapsedMillis") or 0)
         warm1_res = warm1_st.get("result") or {}
         warm1_graph = warm1_res.get("graph")
         row["warm1_graph"] = warm1_graph
         row["warm1_gap_count"] = int(warm1_res.get("gapCount") or 0)
-        row["cold_vs_warm1_sha256_match"] = bool(cold_graph and warm1_graph and cold_graph == warm1_graph)
+        row["cold_vs_warm1_sha256_match"] = same_result(cold_res, warm1_res)
+        if cold_snap and warm1_res.get("snapshot") and cold_snap != warm1_res["snapshot"]:
+            row.update(status="ERROR", error="COLD_WARM_SNAPSHOT_MISMATCH")
+            row["collection"] = {"status": "NOT_RUN", "code": "COLD_WARM_SNAPSHOT_MISMATCH"}
 
         if row["cold_vs_warm1_sha256_match"]:
             row["steady_state_sha256_match"] = True
-        elif warm1_graph:
-            _, warm2_st = submit_and_wait(
-                base_url, setup, f"e6-{p_code}w2-{idx}-{run_tag}", True, timeout_s,
-                projection_profile=profile_label, mode=analysis_mode,
-            )
+        elif warm1_graph and cold_snap and cold_snap == warm1_res.get("snapshot"):
+            _, warm2_st = run_phase("warm_forced_replay", f"e6-{p_code}w2-{idx}-{run_tag}", True)
             warm2_res = warm2_st.get("result") or {}
             warm2_graph = warm2_res.get("graph")
             row["warm2_graph"] = warm2_graph
-            row["steady_state_sha256_match"] = bool(warm1_graph == warm2_graph)
+            row["steady_state_sha256_match"] = (
+                same_result(warm1_res, warm2_res) and cold_snap == warm2_res.get("snapshot")
+            )
             obs: dict[str, Any] = {
                 "cold_snapshot": cold_snap,
                 "warm1_snapshot": warm1_res.get("snapshot"),
@@ -1436,30 +1576,44 @@ def evaluate_app(
                 obs["graph_meta_error"] = str(meta_ex)[:200]
             row["cold_vs_warm1_observed"] = obs
 
-        target_graph = cold_graph or warm1_graph
-        target_snap = cold_snap or warm1_res.get("snapshot")
-        if target_graph and target_snap:
-            topo = extract_topology_from_graph(base_url, target_graph, target_snap)
-            if not topo["leaf_components"] and warm1_graph and warm1_graph != target_graph:
-                topo = extract_topology_from_graph(base_url, warm1_graph, warm1_res.get("snapshot") or target_snap)
+        if cold_graph and cold_snap and row["status"] in ("SUCCEEDED", "PARTIAL", "EMPTY"):
+            query_start = time.perf_counter()
+            topo = extract_topology_from_graph(base_url, cold_graph, cold_snap)
+            row["query_wall_ms"] = round((time.perf_counter() - query_start) * 1000.0, 2)
+            row["collection"] = topo["collection"]
             shared_prefix = topo["shared_prefix"]
             row["shared_prefix"] = shared_prefix
 
             pred_names = [c["name"] for c in topo["leaf_components"]]
             pred_edges = [(e["source"], e["target"]) for e in topo["raw_edges"]]
             pred_endpoints = [(ep["service"], ep["path"]) for ep in topo.get("raw_endpoints", [])]
-
-            scored = score_app_predictions(
+            scoring_start = time.perf_counter()
+            ground_truth_args = dict(
                 gt_comps_raw=gt_comps_raw,
                 gt_conns_raw=gt_conns_raw,
                 gt_endpoints_raw=gt_endpoints_raw,
-                pred_names=pred_names,
-                pred_edges=pred_edges,
-                pred_endpoints=pred_endpoints,
                 app_dir=app_dir,
                 shared_prefix=shared_prefix,
             )
-            row.update(scored)
+            operations = {error["operation"] for error in topo["collection"]["errors"]}
+            incomplete_families = []
+            if operations & {"modules", "components"}:
+                incomplete_families = ["components", "connections", "endpoints"]
+            else:
+                if operations & {"edges", "edge_entity", "edge_evidence"}:
+                    incomplete_families.append("connections")
+                if operations & {"context_discovery", "endpoints", "endpoint_evidence"}:
+                    incomplete_families.append("endpoints")
+            row["collection"]["incomplete_families"] = incomplete_families
+            scores = score_app_predictions(
+                **ground_truth_args, pred_names=pred_names, pred_edges=pred_edges, pred_endpoints=pred_endpoints,
+            )
+            if incomplete_families:
+                row["observed_raw_gt_metrics"] = dict(scores["raw_gt_metrics"])
+                row["error"] = "GRAPH_COLLECTION_INCOMPLETE"
+                mark_incomplete_scores(scores, incomplete_families)
+            row.update(scores)
+            row["scoring_wall_ms"] = round((time.perf_counter() - scoring_start) * 1000, 2)
             return row
     except Exception as ex:
         row["status"] = "ERROR"
@@ -1475,8 +1629,20 @@ def evaluate_app(
         app_dir=app_dir,
         shared_prefix="",
     )
+    row["collection"]["incomplete_families"] = ["components", "connections", "endpoints"]
+    mark_incomplete_scores(scored_empty, row["collection"]["incomplete_families"])
     row.update(scored_empty)
     return row
+
+
+def mark_incomplete_scores(scores: dict[str, Any], families: list[str]) -> None:
+    for tier in ("raw_gt_metrics", "strict_metrics", "canon_metrics", "collapsed_metrics"):
+        for family in families:
+            observed = scores[tier][family]
+            scores[tier][family] = {
+                "tp": 0, "fp": observed["fp"], "fn": observed["fn"] + observed["tp"],
+                "precision": 0.0, "recall": 0.0, "f1": 0.0,
+            }
 
 
 def serialize_sets(sets_dict: dict[str, set[Any]]) -> dict[str, list[Any]]:
@@ -1522,7 +1688,10 @@ def is_complete_steady_row(row: dict[str, Any] | None) -> bool:
     return (
         row.get("status") not in (None, "", "ERROR", "FAILED", "CANCELLED")
         and bool(row.get("cold_graph"))
+        and row.get("collection", {}).get("status") == "COMPLETE"
         and bool(row.get("steady_state_sha256_match"))
+        and all(row.get("job_runs", {}).get(phase, {}).get("telemetry", {}).get("status") == "COMPLETE"
+                for phase in ("cold", "warm_forced"))
     )
 
 
@@ -1568,6 +1737,19 @@ def render_markdown_report(summary: dict[str, Any]) -> str:
     if isinstance(summary.get("environment"), dict):
         lines.append("")
         lines.extend(env_provenance.format_provenance_markdown(summary["environment"]))
+    if summary.get("measurement_manifest"):
+        lines.extend(["", "## Measurement coverage", ""])
+        for profile, result in summary["profiles"].items():
+            lines.append(
+                f"- **{profile}** collected {result['apps_collection_complete']}/{result['apps_expected']} apps "
+                f"completely. {result['apps_source_tree_matches_replication']}/{result['apps_total']} measured source "
+                "trees match the replication package."
+            )
+        lines.append(
+            "- Aggregate scores include every measured cell. Incomplete metric families earn zero true positives, "
+            "retain observed false positives and keep their full ground-truth denominator. The JSON also retains "
+            "observed counts. Treat results from differing source trees as provisional comparisons."
+        )
     gt_den = summary.get("gt_denominators") or {}
     if gt_den:
         raw_d = gt_den.get("raw", {})
@@ -1670,6 +1852,8 @@ def run_profile_suite(
     start_idx: int = 1,
     total_apps: int | None = None,
     analysis_mode: str = "FULL",
+    *,
+    measurement: dict[str, Any],
 ) -> dict[str, dict[str, Any]]:
     by_app: dict[str, dict[str, Any]] = dict(existing_by_app or {})
     total = total_apps if total_apps is not None else len(apps)
@@ -1689,14 +1873,14 @@ def run_profile_suite(
                 flush=True,
             )
             continue
-        row = evaluate_app(idx, app, base_url, profile_label, gt_dir, timeout_s, run_tag, analysis_mode=analysis_mode)
+        row = evaluate_app(idx, app, base_url, profile_label, gt_dir, timeout_s, run_tag,
+                           analysis_mode=analysis_mode, measurement=measurement)
         if not (resume and not is_complete_steady_row(row) and is_complete_steady_row(by_app.get(app_id))):
             by_app[app_id] = row
         if checkpoint_path is not None and checkpoint_lock is not None:
             with checkpoint_lock:
-                ckpt: dict[str, dict[str, Any]] = {}
-                if checkpoint_path.exists():
-                    ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+                output = load_measurement_output(checkpoint_path, measurement)
+                ckpt = output.setdefault("runs", {})
                 p_map = ckpt.setdefault(profile_label, {})
                 prev_ckpt_row = p_map.get(app_id)
                 if not (resume and not is_complete_steady_row(row) and is_complete_steady_row(prev_ckpt_row)):
@@ -1704,9 +1888,7 @@ def run_profile_suite(
                     if "_sets" in row_copy:
                         row_copy["_sets"] = serialize_sets(row_copy["_sets"])
                     p_map[app_id] = row_copy
-                tmp = checkpoint_path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(ckpt, indent=2), encoding="utf-8")
-                tmp.replace(checkpoint_path)
+                write_json(checkpoint_path, {"measurement_manifest": measurement, "runs": ckpt})
         rm = row.get("raw_gt_metrics", row["collapsed_metrics"])
         cm = row["collapsed_metrics"]
         ep_r = rm.get("endpoints", {"tp": 0, "fp": 0, "fn": 0, "f1": 0.0})
@@ -1721,6 +1903,60 @@ def run_profile_suite(
             flush=True,
         )
     return by_app
+
+
+def locked_inputs(apps: list[dict[str, Any]], gt_dir: Path, lock: dict[str, Any]) -> dict[str, Any]:
+    if lock.get("schema") != "evo.e6-source-lock:v1":
+        raise ValueError("Unsupported E6 source lock schema")
+    labels = lock["ground_truth"]
+    root = Path(git_text(gt_dir, "rev-parse", "--show-toplevel"))
+    head = git_identity(root)
+    if (head["commit"] != labels["commit"] or (root / labels["path"]).resolve() != gt_dir.resolve()
+            or git_text(root, "rev-parse", f'HEAD:{labels["path"]}') != labels["tree"]
+            or git_text(root, "status", "--porcelain", "--untracked-files=all", "--", labels["path"])):
+        raise ValueError("Ground truth must come from the clean, pinned replication tree")
+    files = {path.stem.casefold(): path for path in gt_dir.glob("*.txt")}
+    inputs = {}
+    for app in apps:
+        source = lock["apps"][app["id"]]
+        if not all(is_git_oid(source.get(key)) for key in ("commit", "tree", "replication_tree")):
+            raise ValueError(f"Invalid E6 source lock for {app['id']}")
+        path = files[app["dir"].casefold()]
+        inputs[app["id"]] = {
+            "source": {**source, "tree_matches_replication": source["tree"] == source["replication_tree"]},
+            "ground_truth": {**labels, "file": path.name, "sha256": sha256_file(path)},
+        }
+    return inputs
+
+
+def container_identity(container: str, base_url: str, image_id: str) -> dict[str, Any]:
+    def docker(*args: str) -> str:
+        return subprocess.check_output(["docker", *args], text=True, timeout=30).strip()
+
+    state = json.loads(docker("container", "inspect", container))[0]
+    if not state["State"]["Running"] or state["Image"] != image_id:
+        raise ValueError(f"{container} must be running the selected immutable image")
+    port = urllib.parse.urlsplit(base_url).port
+    ports = state["NetworkSettings"]["Ports"] or {}
+    if port is None or not any(str(port) == binding["HostPort"]
+                               for bindings in ports.values() for binding in (bindings or [])):
+        raise ValueError(f"{container} does not publish the configured benchmark port")
+    if any(mount["Type"] == "bind" for mount in state["Mounts"]):
+        raise ValueError(f"{container} must use isolated storage without host bind mounts")
+    config = dict(entry.split("=", 1) for entry in state["Config"]["Env"] if "=" in entry)
+    measurement_opts = [
+        option for option in config.get("JAVA_OPTS", "").split()
+        if re.fullmatch(r"-Xm[sx]\d+[kKmMgG]?|-XX:[+-]Use[A-Za-z0-9]+GC|"
+                        r"-XX:SoftRefLRUPolicyMSPerMB=\d+|-Devo\.workbench\.buildMode=(off|auto|required)",
+                        option)
+    ]
+    return {
+        "image_id": state["Image"],
+        "jar_sha256": docker("exec", state["Id"], "sha256sum", "/app/evo-workbench.jar").split()[0],
+        "java_opts": " ".join(measurement_opts),
+        "projection_profile": config.get("EVO_PROJECTION_PROFILE"),
+        "resource_limits": {key: state["HostConfig"][key] for key in ("Memory", "NanoCpus", "PidsLimit")},
+    }
 
 
 def main() -> int:
@@ -1743,6 +1979,9 @@ def main() -> int:
     parser.add_argument("--mode", choices=["FULL", "TOPOLOGY_FAST", "SYNTAX_FAST"], default="FULL")
     parser.add_argument("--execution-target", default="docker")
     parser.add_argument("--docker-image", default="evo-workbench-online:latest")
+    parser.add_argument("--strict-container", default="evo-e6-strict")
+    parser.add_argument("--dfd-container", default="evo-e6-dfd")
+    parser.add_argument("--source-lock", type=Path, default=SUITE_DIR / "e6_source_lock.json")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
 
@@ -1758,6 +1997,34 @@ def main() -> int:
     start_idx = max(1, args.start)
     end_idx = len(all_apps) if args.end <= 0 else min(len(all_apps), args.end)
     apps = all_apps[start_idx - 1 : end_idx]
+    if not apps:
+        parser.error("No benchmark apps selected")
+    lock = json.loads(args.source_lock.read_text(encoding="utf-8"))
+    inputs = locked_inputs(all_apps, args.ground_truth_dir, lock)
+    if args.execution_target != "docker":
+        parser.error("E6 requires Docker to verify the running Workbench binary")
+    if args.strict_container == args.dfd_container:
+        parser.error("E6 needs separate Workbench containers for each projection")
+    env_meta = env_provenance.collect_environment_provenance(
+        execution_target=args.execution_target, include_docker=True, docker_image=args.docker_image,
+    )
+    image_id = (env_meta.get("docker") or {}).get("image_id")
+    if not image_id:
+        raise ValueError("Cannot resolve the Docker image ID")
+    containers = {
+        "strict": container_identity(args.strict_container, args.strict_url, image_id),
+        "dfd-export": container_identity(args.dfd_container, args.dfd_url, image_id),
+    }
+    measurement = {
+        "schema": "evo.e6-measurement:v1",
+        "harness": harness_identity(Path(__file__), "env_provenance.py"),
+        "corpus_manifest_sha256": sha256_file(args.manifest),
+        "lock_sha256": sha256_file(args.source_lock),
+        "benchmark_index": lock["benchmark_index"],
+        "baseline_replication": git_identity(args.replication_dir) if args.replication_dir else None,
+        "containers": containers,
+        "mode": args.mode, "timeout_s": args.timeout_s, "split": args.split, "inputs": inputs,
+    }
 
     h_strict = wait_health(args.strict_url)
     h_dfd = wait_health(args.dfd_url)
@@ -1765,18 +2032,21 @@ def main() -> int:
         raise RuntimeError("Containers must run in --online mode")
 
     baselines = parse_emse_baselines(args.replication_dir) if args.replication_dir else []
+    measurement["comparison_baselines"] = baselines
     run_tag = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d%H%M%S")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     checkpoint_path = args.out_dir / "e6_checkpoint.json"
     ckpt_lock = threading.Lock()
     ckpt_existing: dict[str, dict[str, Any]] = {}
     summary_path = args.out_dir / "e6_summary.json"
+    if not args.resume and any(path.exists() for path in (summary_path, checkpoint_path)):
+        parser.error("Output already exists. Use --resume for matching inputs or a fresh output directory.")
     if args.resume and summary_path.exists():
-        prev_sum = json.loads(summary_path.read_text(encoding="utf-8"))
+        prev_sum = load_measurement_output(summary_path, measurement)
         for p_label, rows in prev_sum.get("runs", {}).items():
             ckpt_existing[p_label] = {r["app_id"]: dict(r) for r in rows if r.get("app_id")}
     if args.resume and checkpoint_path.exists():
-        raw_ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+        raw_ckpt = load_measurement_output(checkpoint_path, measurement)["runs"]
         for p_label, p_map in raw_ckpt.items():
             dest = ckpt_existing.setdefault(p_label, {})
             for a_id, row in p_map.items():
@@ -1792,12 +2062,12 @@ def main() -> int:
         f_strict = pool.submit(
             run_profile_suite, "strict", args.strict_url, apps, args.ground_truth_dir,
             args.timeout_s, run_tag, checkpoint_path, ckpt_lock, ckpt_existing.get("strict"), args.resume,
-            start_idx, len(all_apps), args.mode,
+            start_idx, len(all_apps), args.mode, measurement=measurement,
         )
         f_dfd = pool.submit(
             run_profile_suite, "dfd-export", args.dfd_url, apps, args.ground_truth_dir,
             args.timeout_s, run_tag, checkpoint_path, ckpt_lock, ckpt_existing.get("dfd-export"), args.resume,
-            start_idx, len(all_apps), args.mode,
+            start_idx, len(all_apps), args.mode, measurement=measurement,
         )
         merged_maps = {
             "strict": f_strict.result(),
@@ -1832,7 +2102,12 @@ def main() -> int:
             top_gt_denominators = prof_gt_den
         summary_profiles[profile_label] = {
             "apps_total": len(rows),
+            "apps_expected": len(all_apps),
             "apps_analyzed_with_graph": sum(1 for r in rows if r.get("cold_graph")),
+            "apps_collection_complete": sum(r["collection"]["status"] == "COMPLETE" for r in rows),
+            "apps_source_tree_matches_replication": sum(
+                r["measurement_manifest"]["source"]["tree_matches_replication"] for r in rows
+            ),
             "cold_vs_warm1_sha256_passes": sum(1 for r in rows if r.get("cold_vs_warm1_sha256_match")),
             "steady_state_sha256_passes": sum(1 for r in rows if r.get("steady_state_sha256_match")),
             "cold_elapsed_ms": compute_median_iqr([r["cold_elapsed_ms"] for r in rows if r["cold_elapsed_ms"] > 0]),
@@ -1846,12 +2121,8 @@ def main() -> int:
         for r in rows:
             r.pop("_sets", None)
 
-    env_meta = env_provenance.collect_environment_provenance(
-        execution_target=args.execution_target,
-        include_docker=(args.execution_target == "docker"),
-        docker_image=args.docker_image,
-    )
     summary = {
+        "measurement_manifest": measurement,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "analysis_mode": args.mode,
         "apps_count": max((len(v) for v in results_by_profile.values()), default=0),
@@ -1861,7 +2132,7 @@ def main() -> int:
         "emse2025sar_baselines": baselines,
         "runs": results_by_profile,
     }
-    (args.out_dir / "e6_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    write_json(summary_path, summary)
     (args.out_dir / "e6_summary.md").write_text(render_markdown_report(summary), encoding="utf-8")
 
     with (args.out_dir / "e6_per_app.csv").open("w", newline="", encoding="utf-8") as fh:
@@ -1876,6 +2147,8 @@ def main() -> int:
             "raw_comp_tp", "raw_comp_fp", "raw_comp_fn", "raw_comp_f1",
             "raw_conn_tp", "raw_conn_fp", "raw_conn_fn", "raw_conn_f1",
             "raw_endp_tp", "raw_endp_fp", "raw_endp_fn", "raw_endp_f1",
+            "collection_status", "endpoint_contexts_expected", "endpoint_contexts_complete",
+            "endpoint_contexts_failed", "source_commit", "source_tree_matches_replication",
         ])
         for profile_label, rows in results_by_profile.items():
             for r in rows:
@@ -1889,6 +2162,8 @@ def main() -> int:
                 rc = rm["components"]
                 re_m = rm["connections"]
                 rep_m = rm.get("endpoints", {"tp": 0, "fp": 0, "fn": 0, "f1": 0.0})
+                collection = r["collection"]
+                contexts = collection.get("endpoint_contexts", {})
                 w.writerow([
                     profile_label, r["app_id"], r["status"], r.get("completion", ""),
                     r["cold_elapsed_ms"], r["warm_elapsed_ms"],
@@ -1903,6 +2178,9 @@ def main() -> int:
                     rc["tp"], rc["fp"], rc["fn"], rc["f1"],
                     re_m["tp"], re_m["fp"], re_m["fn"], re_m["f1"],
                     rep_m["tp"], rep_m["fp"], rep_m["fn"], rep_m["f1"],
+                    collection["status"], contexts.get("expected"), contexts.get("complete"),
+                    contexts.get("failed"), r["measurement_manifest"]["source"]["commit"],
+                    r["measurement_manifest"]["source"]["tree_matches_replication"],
                 ])
 
     print("\n=== AGGREGATE SUMMARY (Raw GT Denominator vs Delimiter-Collapsed Canonical) ===")

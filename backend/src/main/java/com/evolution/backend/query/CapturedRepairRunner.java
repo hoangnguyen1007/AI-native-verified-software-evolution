@@ -575,6 +575,20 @@ public final class CapturedRepairRunner {
                 && config.m2Repository().isPresent()) {
             cmd.add("--m2-readonly-mount");
         }
+        boolean mavenOrAuto = "maven".equalsIgnoreCase(config.buildTool()) || "auto".equalsIgnoreCase(config.buildTool());
+        if (config.isolationMode() == IsolationMode.DOCKER_HARDENED_CONTAINER && mavenOrAuto) {
+            String pinnedProp = System.getProperty("evo.repair.pinnedImage");
+            String prebuilt = pinnedProp != null && !pinnedProp.isBlank()
+                    ? pinnedProp.strip()
+                    : System.getProperty("evo.repair.prebuiltImage", "auto").strip();
+            if (!prebuilt.isEmpty() && !"off".equalsIgnoreCase(prebuilt)) {
+                cmd.add("--prebuilt-image");
+                cmd.add(prebuilt);
+            }
+            if (!config.skipTests() && !"false".equalsIgnoreCase(System.getProperty("evo.repair.collectJacoco", "true").strip())) {
+                cmd.add("--collect-jacoco");
+            }
+        }
         return List.copyOf(cmd);
     }
 

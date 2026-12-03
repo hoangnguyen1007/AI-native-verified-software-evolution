@@ -353,7 +353,6 @@ async function main([java, jar, executable, output, springClasses, springGraph, 
   await fs.writeFile(policy, RULES);
   const pins = Object.fromEntries(await Promise.all(
     [java, jar, executable, process.execPath, policy, __filename, path.join(__dirname, 'm9-edge.cjs'),
-      path.resolve(__dirname, '../../../../docs/tasks/m9/04-cases.md'),
       path.join(source, 'Client.java'), path.join(source, 'Store.java'), path.join(missingPolicy, 'Missing.java'),
       springGraph, springPolicy].filter(Boolean).map(async file => [file, await sha(file)])));
   const chosen = process.env.M9_WORKBENCH_PROFILE;

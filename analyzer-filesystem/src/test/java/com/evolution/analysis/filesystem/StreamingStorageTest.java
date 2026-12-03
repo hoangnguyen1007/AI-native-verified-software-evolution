@@ -222,4 +222,24 @@ class StreamingStorageTest {
         },()->false)).getMessage());
         try(var staging=Files.list(temp.resolve("hit-cas/staging"))){assertEquals(0,staging.count());}
     }
+    @Test void sessionVerifiedReadReusesAuthenticationWithinSessionAndFailsClosedOnFreshSession()throws Exception{
+        Path casDir=temp.resolve("session-cas");
+        var writer=new StreamingContentStore(casDir);
+        byte[] loosePayload="loose-session-verified-payload".repeat(3000).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var looseHandle=writer.write(out->out.write(loosePayload),()->false);
+        byte[] packedPayload="packed-session-payload".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var packedHandle=new ContentHandle(ContentDigest.sha256(packedPayload),packedPayload.length);
+        writer.putSmallBatch(Map.of(packedHandle,packedPayload),new HashSet<>());
+
+        assertArrayEquals(loosePayload,writer.readSessionVerifiedBytes(looseHandle));
+        assertArrayEquals(packedPayload,writer.readSessionVerifiedBytes(packedHandle));
+
+        String hex=looseHandle.digest().value().substring(7);
+        Path loose=casDir.resolve("sha256/"+hex.substring(0,2)+"/"+hex.substring(2));
+        byte[] tampered=Arrays.copyOf(loosePayload,loosePayload.length);
+        tampered[0]^=0x42;
+        Files.write(loose,tampered);
+        var freshReader=new StreamingContentStore(casDir);
+        assertEquals("CAS_CORRUPT",assertThrows(IOException.class,()->freshReader.readSessionVerifiedBytes(looseHandle)).getMessage());
+    }
 }

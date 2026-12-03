@@ -523,7 +523,7 @@ class ServiceArchitectureProjectionTest {
         assertFalse(dfdPairs.contains("mysql->report-service"), "undeclared mysql starter must NOT conjure synthetic mysql infra");
         assertTrue(hasDeclarativeEdgeWithTrust(dfdStore, "h2", "admin-server", "DERIVED_DFD_POLICY"));
         assertTrue(hasDeclarativeEdgeWithTrust(dfdStore, "prometheus", "grafana", "DERIVED_DFD_POLICY"));
-        assertTrue(hasDeclarativeEdgeWithTrust(dfdStore, "billing-service", "smtp", "DERIVED_DFD_POLICY"));
+        assertTrue(hasDeclarativeEdgeWithTrust(dfdStore, "billing-service", "mail", "DERIVED_DFD_POLICY"));
         assertTrue(hasDeclarativeEdgeWithTrust(dfdStore, "billing-service", "logstash", "DERIVED_DFD_POLICY"));
         assertTrue(hasDeclarativeEdgeWithTrust(dfdStore, "auth-server", "billing-service", "DERIVED_DFD_POLICY"));
         assertTrue(hasDeclarativeEdgeWithTrust(dfdStore, "billing-service", "container-probe", "DERIVED_DFD_POLICY"));
@@ -1671,5 +1671,327 @@ class ServiceArchitectureProjectionTest {
                                 "attributes", Map.of("protocol", "KAFKA", "role", "PRODUCER"))))));
         DeclarativeTopologyProjection.project(s2, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
         assertTrue(declarativePairs(s2).isEmpty(), "Undeclared Kafka broker must not synthesize edges in STRICT: " + declarativePairs(s2));
+    }
+
+    @Test
+    void nonSpringPolyglotDfdExportPreservesDatastoreEdgesSkipsUserActorAndIgnoresVendorWeaveToken() throws Exception {
+        var s = newMemoryStore();
+        putNode(s, root, id("bc-fe"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "GO:frontend", "directory", "frontend", "languages", List.of("go"))));
+        putNode(s, root, id("bc-cart"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "NODE:cart", "directory", "cart", "languages", List.of("javascript"))));
+
+        putNode(s, root, id("dc-fe"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "frontend",
+                                "span", Map.of("start", 1, "end", 5), "attributes", Map.of("image", "vendor-weave-demos/frontend:1.0"))))));
+        putNode(s, root, id("dc-cart"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "cart",
+                                "span", Map.of("start", 6, "end", 10), "attributes", Map.of("image", "vendor-weave-demos/cart:1.0"))))));
+        putNode(s, root, id("dc-worker"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "async-worker",
+                                "span", Map.of("start", 11, "end", 15),
+                                "attributes", Map.of("image", "vendor-weave-demos/worker:1.0", "dockerSocket", "true"))))));
+        putNode(s, root, id("dc-redis"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "session-redis",
+                                "span", Map.of("start", 16, "end", 20), "attributes", Map.of("image", "redis:7-alpine"))))));
+        putNode(s, root, id("dc-fe-cart"), "SOURCE_INFRA_DEPENDENCY", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_depends_on", "name", "cart", "owner", "1:5", "attributes", Map.of("target", "cart"))))));
+        putNode(s, root, id("dc-cart-redis"), "SOURCE_INFRA_ENV_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_env", "name", "session-redis", "owner", "6:10",
+                                "attributes", Map.of("target", "session-redis", "port", "6379", "envKey", "REDIS_ADDR"))))));
+
+        // Non-Spring config refs (Grafana + Nginx) must NOT accidentally enable Spring Cloud heuristics
+        putNode(s, root, id("g-ds"), "SOURCE_INFRA_CONFIG_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("monitoring/grafana/ds.yml"),
+                        "fact", Map.of("nodeKind", "grafana_datasource", "name", "prometheus",
+                                "attributes", Map.of("role", "grafana-datasource", "target", "prometheus"))))));
+
+        DeclarativeTopologyProjection.project(s, root, ServiceArchitectureProjection.ProjectionProfile.DFD_EXPORT, () -> false);
+
+        var pairs = declarativePairs(s);
+        var nodes = s.records("nodes", GraphSnapshotCodec::node);
+        assertTrue(nodes.values().stream().noneMatch(n -> "EXTERNAL_ACTOR".equals(n.kind())),
+                "Non-Spring polyglot DFD_EXPORT must not inject synthetic EXTERNAL_ACTOR(user): " + pairs);
+        assertTrue(pairs.contains("frontend->cart"), "Missing frontend->cart: " + pairs);
+        assertTrue(pairs.contains("cart->session-redis"), "Datastore edge must stay cart->session-redis: " + pairs);
+        assertFalse(pairs.contains("session-redis->cart"), "Non-Spring DFD_EXPORT must not reverse datastore edge: " + pairs);
+        assertFalse(pairs.contains("frontend->async-worker"), "Vendor prefix 'weave' must not turn worker into observability sink: " + pairs);
+        assertFalse(pairs.contains("cart->async-worker"), "Vendor prefix 'weave' must not turn worker into observability sink: " + pairs);
+    }
+
+    @Test
+    void mixedPolyglotRepoWithMinoritySpringServiceDoesNotTriggerSpringDfdReversalsOrUserActor() throws Exception {
+        var s = newMemoryStore();
+        // 4 non-Spring compose services + 1 minority Spring Boot service (shipping) + 2 datastores (redis, mysql)
+        putNode(s, root, id("dc-cart"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "cart",
+                                "span", Map.of("start", 1, "end", 5), "attributes", Map.of("image", "example/cart:1.0"))))));
+        putNode(s, root, id("dc-cat"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "catalogue",
+                                "span", Map.of("start", 6, "end", 10), "attributes", Map.of("image", "example/catalogue:1.0"))))));
+        putNode(s, root, id("dc-usr"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "user",
+                                "span", Map.of("start", 11, "end", 15), "attributes", Map.of("image", "example/user:1.0"))))));
+        putNode(s, root, id("dc-rat"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "ratings",
+                                "span", Map.of("start", 16, "end", 20), "attributes", Map.of("image", "example/ratings:1.0"))))));
+        putNode(s, root, id("bc-ship"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "MAVEN:shipping", "directory", "shipping", "languages", List.of("java"))));
+        putNode(s, root, id("dc-ship"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "shipping",
+                                "span", Map.of("start", 21, "end", 25), "attributes", Map.of("image", "example/shipping:1.0"))))));
+        putNode(s, root, id("st-ship"), "SOURCE_INFRA_DEPENDENCY_STARTER", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("shipping/pom.xml"),
+                        "fact", Map.of("nodeKind", "maven_dependency", "name", "web",
+                                "attributes", Map.of("starter", "spring-boot-starter-web"))))));
+        putNode(s, root, id("dc-redis"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "redis",
+                                "span", Map.of("start", 26, "end", 30), "attributes", Map.of("image", "redis:7-alpine"))))));
+        putNode(s, root, id("dc-mysql"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "mysql",
+                                "span", Map.of("start", 31, "end", 35), "attributes", Map.of("image", "mysql:8.0"))))));
+        putNode(s, root, id("dc-cart-redis"), "SOURCE_INFRA_ENV_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_env", "name", "redis", "owner", "1:5",
+                                "attributes", Map.of("target", "redis", "port", "6379", "envKey", "REDIS_HOST"))))));
+        putNode(s, root, id("dc-rat-mysql"), "SOURCE_INFRA_ENV_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_env", "name", "mysql", "owner", "16:20",
+                                "attributes", Map.of("target", "mysql", "port", "3306", "envKey", "MYSQL_HOST"))))));
+        putNode(s, root, id("dc-ship-mysql"), "SOURCE_INFRA_ENV_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_env", "name", "mysql", "owner", "21:25",
+                                "attributes", Map.of("target", "mysql", "port", "3306", "envKey", "SPRING_DATASOURCE_URL"))))));
+
+        DeclarativeTopologyProjection.project(s, root, ServiceArchitectureProjection.ProjectionProfile.DFD_EXPORT, () -> false);
+
+        var pairs = declarativePairs(s);
+        var nodes = s.records("nodes", GraphSnapshotCodec::node);
+        assertTrue(nodes.values().stream().noneMatch(n -> "EXTERNAL_ACTOR".equals(n.kind())),
+                "Minority Spring service in polyglot repo must not inject EXTERNAL_ACTOR(user): " + pairs);
+        assertTrue(pairs.contains("cart->redis"), "Expected cart->redis: " + pairs);
+        assertTrue(pairs.contains("ratings->mysql"), "Expected ratings->mysql: " + pairs);
+        assertTrue(pairs.contains("shipping->mysql"), "Expected shipping->mysql: " + pairs);
+        assertFalse(pairs.contains("redis->cart"), "Minority Spring repo must not reverse redis edge: " + pairs);
+        assertFalse(pairs.contains("mysql->ratings"), "Minority Spring repo must not reverse mysql edge: " + pairs);
+        assertFalse(pairs.contains("mysql->shipping"), "Minority Spring repo must not reverse mysql edge: " + pairs);
+        assertFalse(pairs.contains("cart->user"), "Must not synthesize cart->user edges: " + pairs);
+    }
+
+    @Test
+    void infraCategoryClassifiesObservabilityDatastoreAndBrokerUniformly() throws Exception {
+        var s = newMemoryStore();
+        putNode(s, root, id("prom"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "k8s", "path", b64("deploy/mon.yaml"),
+                        "fact", Map.of("nodeKind", "k8s_deployment", "name", "prometheus",
+                                "span", Map.of("start", 1, "end", 5), "attributes", Map.of("image", "prom/prometheus:v2.50"))))));
+        putNode(s, root, id("graf"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "k8s", "path", b64("deploy/mon.yaml"),
+                        "fact", Map.of("nodeKind", "k8s_deployment", "name", "monitoring-grafana",
+                                "span", Map.of("start", 6, "end", 10), "attributes", Map.of("image", "grafana/grafana:10.0"))))));
+        putNode(s, root, id("alert"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "k8s", "path", b64("deploy/mon.yaml"),
+                        "fact", Map.of("nodeKind", "k8s_deployment", "name", "alertmanager",
+                                "span", Map.of("start", 11, "end", 15), "attributes", Map.of("image", "prom/alertmanager:v0.26"))))));
+        putNode(s, root, id("nexp"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "k8s", "path", b64("deploy/mon.yaml"),
+                        "fact", Map.of("nodeKind", "k8s_daemonset", "name", "node-exporter",
+                                "span", Map.of("start", 16, "end", 20), "attributes", Map.of("image", "prom/node-exporter:v1.7"))))));
+        putNode(s, root, id("flu"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "fluentd",
+                                "span", Map.of("start", 1, "end", 5), "attributes", Map.of("image", "fluent/fluentd:v1.16"))))));
+        putNode(s, root, id("rd"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "redis",
+                                "span", Map.of("start", 6, "end", 10), "attributes", Map.of("image", "redis:7-alpine"))))));
+        putNode(s, root, id("mq"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "rabbitmq",
+                                "span", Map.of("start", 11, "end", 15), "attributes", Map.of("image", "rabbitmq:3-management"))))));
+
+        DeclarativeTopologyProjection.project(s, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
+
+        var evs = s.records("evidence", GraphSnapshotCodec::evidence);
+        var categoriesByName = new TreeMap<String, String>();
+        for (var n : s.records("nodes", GraphSnapshotCodec::node).values()) {
+            if (!"INFRA_COMPONENT".equals(n.kind()) || n.evidence().isEmpty()) continue;
+            var ev = evs.get(n.evidence().getFirst().value());
+            if (ev != null && "architecture.infra-component".equals(ev.family())) {
+                var obj = GraphJson.object(GraphJson.read(ev.canonicalJson(), GraphJson.Limits.defaults()));
+                categoriesByName.put(String.valueOf(obj.get("name")), String.valueOf(obj.get("infraCategory")));
+            }
+        }
+        assertEquals("OBSERVABILITY", categoriesByName.get("prometheus"));
+        assertEquals("OBSERVABILITY", categoriesByName.get("monitoring-grafana"));
+        assertEquals("OBSERVABILITY", categoriesByName.get("alertmanager"));
+        assertEquals("OBSERVABILITY", categoriesByName.get("node-exporter"));
+        assertEquals("OBSERVABILITY", categoriesByName.get("fluentd"));
+        assertEquals("DATASTORE", categoriesByName.get("redis"));
+        assertEquals("BROKER", categoriesByName.get("rabbitmq"));
+    }
+
+    @Test
+    void externalFqdnAndNonSpringConfigRefsNeverPromoteInternalInfraOrTriggerSpringDfd() throws Exception {
+        var s = newMemoryStore();
+        putNode(s, root, id("bc-fe"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "GO:frontend", "directory", "frontend", "languages", List.of("go"))));
+        putNode(s, root, id("dc-fe"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "frontend",
+                                "span", Map.of("start", 1, "end", 5), "attributes", Map.of("image", "example/frontend:1.0"))))));
+        putNode(s, root, id("dc-redis"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "session-db",
+                                "span", Map.of("start", 6, "end", 10), "attributes", Map.of("image", "redis:7-alpine"))))));
+        putNode(s, root, id("dc-fe-redis"), "SOURCE_INFRA_ENV_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_env", "name", "session-db", "owner", "1:5",
+                                "attributes", Map.of("target", "session-db", "port", "6379", "envKey", "REDIS_ADDR"))))));
+        // External FQDN env ref (e.g. partner API or external Redis-like host) must NOT become internal INFRA_COMPONENT
+        putNode(s, root, id("dc-fe-ext"), "SOURCE_INFRA_ENV_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_env", "name", "api.partner.example.com", "owner", "1:5",
+                                "attributes", Map.of("target", "api.partner.example.com", "envKey", "PARTNER_URL"))))));
+        // Non-Spring config ref (e.g. generic config-git / custom role) must NOT trigger Spring DFD or github-repository
+        putNode(s, root, id("non-spring-git"), "SOURCE_INFRA_CONFIG_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("frontend/config.yaml"),
+                        "fact", Map.of("nodeKind", "helm_repo_ref", "name", "https://github.com/org/charts",
+                                "attributes", Map.of("role", "config-git", "target", "https://github.com/org/charts"))))));
+
+        DeclarativeTopologyProjection.project(s, root, ServiceArchitectureProjection.ProjectionProfile.DFD_EXPORT, () -> false);
+
+        var nodes = s.records("nodes", GraphSnapshotCodec::node);
+        var evs = s.records("evidence", GraphSnapshotCodec::evidence);
+        var infraNames = nodes.values().stream()
+                .filter(n -> "INFRA_COMPONENT".equals(n.kind()))
+                .flatMap(n -> n.evidence().stream().map(d -> evs.get(d.value())))
+                .filter(e -> e != null && "architecture.infra-component".equals(e.family()))
+                .map(e -> GraphJson.string(GraphJson.object(GraphJson.read(e.canonicalJson(), GraphJson.Limits.defaults())).get("name")))
+                .collect(java.util.stream.Collectors.toSet());
+        assertEquals(Set.of("session-db"), infraNames,
+                "External FQDNs and non-Spring git refs must not promote internal INFRA_COMPONENTs: " + infraNames);
+        assertTrue(nodes.values().stream().noneMatch(n -> "EXTERNAL_ACTOR".equals(n.kind())),
+                "Non-Spring config refs must not enable Spring DFD EXTERNAL_ACTOR(user)");
+        var pairs = declarativePairs(s);
+        assertTrue(pairs.contains("frontend->session-db"), "Expected frontend->session-db: " + pairs);
+        assertFalse(pairs.contains("session-db->frontend"), "Non-Spring repo must not reverse datastore edge: " + pairs);
+    }
+
+    @Test
+    void weaveworksScopeReceivesTelemetryWhileWeaveworksAppContainerDoesNotAndSpringServerPortEnablesUserIngress() throws Exception {
+        // 1. Official weaveworks/scope container with dockerSocket receives telemetry; weaveworksdemos/worker does not.
+        var sScope = newMemoryStore();
+        putNode(sScope, root, id("bc-svc"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "MAVEN:catalog-service", "directory", "catalog-service", "languages", List.of("java"))));
+        putNode(sScope, root, id("st-svc"), "SOURCE_INFRA_DEPENDENCY_STARTER", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("catalog-service/pom.xml"),
+                        "fact", Map.of("nodeKind", "maven_dependency", "name", "jpa",
+                                "attributes", Map.of("starter", "spring-boot-starter-data-jpa"))))));
+        putNode(sScope, root, id("dc-svc"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "catalog-service",
+                                "span", Map.of("start", 1, "end", 5), "attributes", Map.of("buildDir", "catalog-service"))))));
+        putNode(sScope, root, id("dc-scope"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "scope",
+                                "span", Map.of("start", 6, "end", 10),
+                                "attributes", Map.of("image", "weaveworks/scope:1.13.2", "dockerSocket", "true"))))));
+        putNode(sScope, root, id("dc-app-worker"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "queue-worker",
+                                "span", Map.of("start", 11, "end", 15),
+                                "attributes", Map.of("image", "weaveworksdemos/queue-worker:0.3.1", "dockerSocket", "true"))))));
+
+        DeclarativeTopologyProjection.project(sScope, root, ServiceArchitectureProjection.ProjectionProfile.DFD_EXPORT, () -> false);
+        var scopePairs = declarativePairs(sScope);
+        assertTrue(scopePairs.contains("catalog-service->scope"), "weaveworks/scope must receive telemetry: " + scopePairs);
+        assertFalse(scopePairs.contains("catalog-service->queue-worker"), "weaveworksdemos app container must not act as telemetry sink: " + scopePairs);
+
+        // 2. Spring Boot repo with spring_server_port (application.yml) + Apache proxy enables DFD_EXPORT user <-> apache.
+        var sBoot = newMemoryStore();
+        putNode(sBoot, root, id("bc-items"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "MAVEN:items-service", "directory", "items-service", "languages", List.of("java"))));
+        putNode(sBoot, root, id("port-items"), "SOURCE_INFRA_PORT", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("items-service/src/main/resources/application.yml"),
+                        "fact", Map.of("nodeKind", "spring_server_port", "name", "8081",
+                                "attributes", Map.of("port", "8081", "spec", "spring-config"))))));
+        putNode(sBoot, root, id("dc-apache"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "httpd", "path", b64("apache/httpd.conf"),
+                        "fact", Map.of("nodeKind", "apache_proxy", "name", "apache",
+                                "span", Map.of("start", 1, "end", 2), "attributes", Map.of("spec", "apache-httpd"))))));
+        putNode(sBoot, root, id("route-apache"), "SOURCE_GATEWAY_ROUTE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "httpd", "path", b64("apache/httpd.conf"),
+                        "fact", Map.of("nodeKind", "apache_proxy_pass", "name", "/items",
+                                "attributes", Map.of("targetService", "items-service", "spec", "apache-httpd"))))));
+
+        DeclarativeTopologyProjection.project(sBoot, root, ServiceArchitectureProjection.ProjectionProfile.DFD_EXPORT, () -> false);
+        var bootPairs = declarativePairs(sBoot);
+        assertTrue(bootPairs.contains("user->apache") && bootPairs.contains("apache->user"),
+                "Spring Boot server.port + Apache reverse proxy must emit user <-> apache in DFD_EXPORT: " + bootPairs);
+
+        // 3. Generic OBSERVABILITY separation: Dockerfile-backed fluentd, port-24224 log-server, and zero-port monitoring helper.
+        var sObs = newMemoryStore();
+        putNode(sObs, root, id("bc-fluentd"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "DOCKERFILE:fluentd", "directory", "fluentd", "languages", List.of("dockerfile"))));
+        putNode(sObs, root, id("df-fluentd"), "SOURCE_INFRA_BASE_IMAGE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("fluentd/Dockerfile"),
+                        "fact", Map.of("nodeKind", "dockerfile_from", "name", "fluentd",
+                                "attributes", Map.of("image", "fluentd:v1.16"))))));
+        putNode(sObs, root, id("dc-grafana"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "mon", "path", b64("deploy/docker-compose.monitoring.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "grafana",
+                                "span", Map.of("start", 1, "end", 5),
+                                "attributes", Map.of("spec", "docker-compose", "image", "grafana/grafana"))))));
+        putNode(sObs, root, id("dc-importer"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "mon", "path", b64("deploy/docker-compose.monitoring.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "importer",
+                                "span", Map.of("start", 10, "end", 16),
+                                "attributes", Map.of("spec", "docker-compose", "image", "giantswarm/tiny-tools"))))));
+        putNode(sObs, root, id("dep-importer"), "SOURCE_INFRA_DEPENDENCY", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "mon", "path", b64("deploy/docker-compose.monitoring.yml"),
+                        "fact", Map.of("nodeKind", "compose_depends_on", "name", "grafana", "owner", "10:16",
+                                "attributes", Map.of("target", "grafana", "spec", "docker-compose"))))));
+        putNode(sObs, root, id("dc-log-server"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "log", "path", b64("deploy/docker-compose.logging.yml"),
+                        "fact", Map.of("nodeKind", "compose_service", "name", "log-server",
+                                "span", Map.of("start", 1, "end", 6),
+                                "attributes", Map.of("spec", "docker-compose", "image", "acme/log-server"))))));
+        putNode(sObs, root, id("port-log-server"), "SOURCE_INFRA_PORT", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "log", "path", b64("deploy/docker-compose.logging.yml"),
+                        "fact", Map.of("nodeKind", "compose_port", "name", "24224:24224", "owner", "1:6",
+                                "attributes", Map.of("port", "24224", "spec", "docker-compose"))))));
+
+        DeclarativeTopologyProjection.project(sObs, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
+        var obsEvidence = sObs.records("evidence", GraphSnapshotCodec::evidence);
+        var obsCategories = new HashMap<String, String>();
+        for (var n : sObs.records("nodes", GraphSnapshotCodec::node).values()) {
+            for (var eid : n.evidence()) {
+                var ev = obsEvidence.get(eid.value());
+                if (ev != null && ("architecture.infra-component".equals(ev.family()) || "architecture.service-identity".equals(ev.family()))) {
+                    var fields = GraphJson.object(GraphJson.read(ev.canonicalJson(), GraphJson.Limits.defaults()));
+                    String cname = String.valueOf(fields.getOrDefault("serviceName", fields.getOrDefault("name", "")));
+                    Object cat = fields.get("infraCategory");
+                    if (cat != null) obsCategories.put(cname, String.valueOf(cat));
+                }
+            }
+        }
+        assertEquals("OBSERVABILITY", obsCategories.get("fluentd"));
+        assertEquals("OBSERVABILITY", obsCategories.get("grafana"));
+        assertEquals("OBSERVABILITY", obsCategories.get("importer"));
+        assertEquals("OBSERVABILITY", obsCategories.get("log-server"));
     }
 }

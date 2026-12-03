@@ -485,16 +485,29 @@ class SpringDifferentialOracleTest {
         for (var cfg : fullScan.configurations()) {
             configByFqn.put(cfg.classFqn(), cfg);
         }
+        int totalScannedConfigs = fullScan.configurations().size();
         List<String> topLevelFqns = fullScan.configurations().stream()
                 .filter(cfg -> cfg.autoConfiguration() && !cfg.classFqn().contains("$"))
                 .map(BytecodeAutoConfigScanner.StarterConfiguration::classFqn)
                 .distinct()
                 .sorted()
                 .toList();
+        long nestedAutoConfigs = fullScan.configurations().stream()
+                .filter(cfg -> cfg.autoConfiguration() && cfg.classFqn().contains("$"))
+                .count();
+        long helperConfigs = fullScan.configurations().stream()
+                .filter(cfg -> !cfg.autoConfiguration())
+                .count();
+        assertEquals(totalScannedConfigs, topLevelFqns.size() + nestedAutoConfigs + helperConfigs,
+                "Closed scanner configuration census must partition fullScan");
 
         int testedConfigs = 0;
+        int configsWithZeroBeans = 0;
         int startupFailedConfigs = 0;
+        int totalExpectedBeans = 0;
         int checkedBeans = 0;
+        int missingClassificationBeans = 0;
+        var missingClassificationSamples = new ArrayList<String>();
         int exactMatches = 0;
         int safeUnknown = 0;
         int overApproxMay = 0;
@@ -535,6 +548,7 @@ class SpringDifferentialOracleTest {
             }
             testedConfigs++;
             if (beanNames.isEmpty()) {
+                configsWithZeroBeans++;
                 continue;
             }
 
@@ -549,9 +563,14 @@ class SpringDifferentialOracleTest {
                     fullScan.supertypesByType(),
                     beanNames);
 
+            totalExpectedBeans += beanNames.size();
             for (String b : beanNames) {
                 String evo = eval.beanClassifications().get(b);
                 if (evo == null) {
+                    missingClassificationBeans++;
+                    if (missingClassificationSamples.size() < 20) {
+                        missingClassificationSamples.add(cfgFqn + "#" + b);
+                    }
                     continue;
                 }
                 boolean actual = Boolean.TRUE.equals(actualByBean.get(b));
@@ -572,10 +591,25 @@ class SpringDifferentialOracleTest {
             }
         }
 
+        assertEquals(0, missingClassificationBeans,
+                () -> "Missing bean classifications in broad Boot 3.4 oracle: " + missingClassificationSamples);
+        assertEquals(totalExpectedBeans, checkedBeans + missingClassificationBeans,
+                "Closed bean census must equal checkedBeans + missingClassificationBeans");
+        assertEquals(checkedBeans, exactMatches + safeUnknown + overApproxMay + falseMust + falseNever,
+                "Checked beans must partition into exact + safeUnknown + overApproxMay + falseMust + falseNever");
+
+        double exactRate = checkedBeans == 0 ? 0.0 : 100.0 * exactMatches / checkedBeans;
         System.out.printf(Locale.ROOT,
-                "[C4-BROAD-BOOT-ORACLE] scannedTopLevel=%d testedConfigs=%d startupFailed=%d checkedBeans=%d exactMatches=%d safeUnknown=%d overApproxMay=%d falseMust=%d falseNever=%d%n",
-                topLevelFqns.size(), testedConfigs, startupFailedConfigs,
-                checkedBeans, exactMatches, safeUnknown, overApproxMay, falseMust, falseNever);
+                "[C4-BROAD-BOOT-ORACLE] totalScannedConfigs=%d topLevelAuto=%d nestedAuto=%d helperConfigs=%d testedTopLevel=%d zeroBeanConfigs=%d startupFailed=%d expectedBeans=%d checkedBeans=%d missingClassification=%d exactMatches=%d (%.2f%%) safeUnknown=%d overApproxMay=%d falseMust=%d falseNever=%d%n",
+                totalScannedConfigs, topLevelFqns.size(), nestedAutoConfigs, helperConfigs,
+                testedConfigs, configsWithZeroBeans, startupFailedConfigs,
+                totalExpectedBeans, checkedBeans, missingClassificationBeans,
+                exactMatches, exactRate, safeUnknown, overApproxMay, falseMust, falseNever);
+        if (missingClassificationBeans > 0) {
+            System.out.printf(Locale.ROOT,
+                    "[C4-BROAD-BOOT-ORACLE-MISSING] samples=%s%n",
+                    missingClassificationSamples);
+        }
 
         final int finalTestedConfigs = testedConfigs;
         assertTrue(finalTestedConfigs >= 100,

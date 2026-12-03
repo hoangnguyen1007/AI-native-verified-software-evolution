@@ -30,11 +30,13 @@ import com.evolution.analysis.spring.condition.*;
 import com.evolution.analysis.spring.universal.SourceToSpringPlan;
 import com.evolution.backend.query.PublishedReports;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 /**
  * Passive composition over the same providers as evo scan. The runner never
@@ -714,7 +716,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                             Optional.empty(), Optional.empty(), List.of());
                 }
             }
-            if (control.mode().isSyntaxFast() && nativeConfig.javaCapture().isEmpty()) {
+            if (control.mode().skipsJavaSemanticAnalysis() && nativeConfig.javaCapture().isEmpty()) {
                 var streamingSel = intake.compatibilityStreaming(control.id(), input.repository(), input.revision(),
                         input.dirty(), input.includeTests(), false, List.copyOf(excluded));
                 control.checkpoint();
@@ -724,7 +726,11 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                     } catch (IOException unavailable) {
                         /* Reuse is optional; keep the normal analysis path. */ }
                 }
-                return runSyntaxFastStreaming(intake, streamingSel, readiness, verifiedInventory, deltaCtx, control);
+                if (control.mode().isSyntaxFast()) {
+                    return runSyntaxFastStreaming(intake, streamingSel, readiness, verifiedInventory, deltaCtx, control);
+                }
+                return runTopologyFastStreaming(intake, streamingSel, readiness, verifiedInventory, deltaCtx,
+                        artifactSession, Optional.of(source), control);
             }
             acquisition = intake.compatibility(control.id(), input.repository(), input.revision(), input.dirty(),
                     input.includeTests(), false, List.copyOf(excluded));
@@ -1988,7 +1994,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
 
     private static byte[] readCasVerifiedBytes(RepositoryContentStore store, ContentHandle handle) throws IOException {
         if (store instanceof StreamingContentStore streamingStore) {
-            return streamingStore.readVerifiedBytes(handle);
+            return streamingStore.readSessionVerifiedBytes(handle);
         }
         try (var in = store.open(handle)) {
             byte[] bytes = in.readAllBytes();
@@ -2032,9 +2038,6 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             }
             totalFileBytes += size;
             String path = file.path();
-            streamingInputs.add(new com.evolution.analysis.treesitter.TreeSitterSourceFrontend.SyntaxFastFileInput(
-                    path, handle.digest(), size, () -> readCasVerifiedBytes(intake.content(), handle)));
-            descriptors.add(new StaticPolyglotScan.SyntaxFastDocDescriptor(path, handle.digest(), size));
             if (hasDocuments && size <= 262_144) {
                 String lower = path.toLowerCase(Locale.ROOT);
                 if (lower.endsWith(".yml") || lower.endsWith(".yaml")
@@ -2042,6 +2045,12 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                     cfgFiles.put(path, readCasVerifiedBytes(intake.content(), handle));
                 }
             }
+            streamingInputs.add(new com.evolution.analysis.treesitter.TreeSitterSourceFrontend.SyntaxFastFileInput(
+                    path, handle.digest(), size, () -> {
+                        byte[] preloaded = cfgFiles.get(path);
+                        return preloaded != null ? preloaded : readCasVerifiedBytes(intake.content(), handle);
+                    }));
+            descriptors.add(new StaticPolyglotScan.SyntaxFastDocDescriptor(path, handle.digest(), size));
         }
 
         control.reportProgress(0, Math.max(1, descriptors.size()),
@@ -2112,9 +2121,89 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                     control);
         }
 
+        var verifiedPolyglotBytes = extractPolyglotBytes(acquisition);
+        long totalFileBytes = acquisition.files().stream()
+                .mapToLong(com.evolution.analysis.acquisition.AcquiredFile::size).sum();
+        return executeTopologyFastCore(
+                acquisition.identity(),
+                inputProblems(acquisition),
+                totalFileBytes,
+                acquisition.files().size(),
+                snapshotId,
+                readiness,
+                deltaCtx,
+                artifactSession,
+                localSourceRoot,
+                digest -> {
+                    var f = verifiedPolyglotBytes.get(digest);
+                    return f == null ? null : f.bytes();
+                },
+                incrementalEnabled,
+                control);
+    }
+
+    private AnalysisJobs.RunResult runTopologyFastStreaming(
+            RepositoryIntake intake,
+            StreamingRepositoryAcquirer.StreamingCompatibilityResult streaming,
+            ReadinessPlan readiness,
+            boolean verifiedInventory,
+            AcquisitionDeltaContext deltaCtx,
+            VerifiedArtifactSession artifactSession,
+            Optional<Path> localSourceRoot,
+            Progress control) throws Exception {
+        boolean incrementalEnabled = !Boolean.getBoolean("evo.incremental.disabled");
+        var snapshotId = streaming.snapshot().identity();
+        if (verifiedInventory) {
+            var reusable = control.reuse(fastModeReuseKey(streaming.identity(), readiness, control));
+            if (reusable.isPresent()) {
+                return reusable.orElseThrow();
+            }
+        }
+        control.stage(AnalysisJobs.Stage.ANALYSIS);
+        control.checkpoint();
+        var verifiedHandles = extractPolyglotHandles(streaming);
+        return executeTopologyFastCore(
+                streaming.identity(),
+                inputProblems(streaming.provider(), streaming.identity(), streaming.problems()),
+                streaming.totalBytes(),
+                streaming.files().size(),
+                snapshotId,
+                readiness,
+                deltaCtx,
+                artifactSession,
+                localSourceRoot,
+                digest -> {
+                    var h = verifiedHandles.get(digest);
+                    if (h == null) {
+                        return null;
+                    }
+                    try {
+                        return readCasVerifiedBytes(intake.content(), h);
+                    } catch (IOException ex) {
+                        throw new UncheckedIOException(ex);
+                    }
+                },
+                incrementalEnabled,
+                control);
+    }
+
+    private AnalysisJobs.RunResult executeTopologyFastCore(
+            ContentDigest acquisitionIdentity,
+            List<AnalysisJobs.InputProblem> problems,
+            long totalFileBytes,
+            int fileCount,
+            SnapshotIdentity snapshotId,
+            ReadinessPlan readiness,
+            AcquisitionDeltaContext deltaCtx,
+            VerifiedArtifactSession artifactSession,
+            Optional<Path> localSourceRoot,
+            Function<ContentDigest, byte[]> byteLoader,
+            boolean incrementalEnabled,
+            Progress control) throws Exception {
+        var evContext = EvidenceContext.forSnapshot(snapshotId);
+        var projectionProfile = control.projectionProfile();
         var gaps = new ArrayList<CapabilityGapRecord>();
         var languageEvidence = loadSemanticPublication(localSourceRoot, control);
-        var verifiedPolyglotBytes = extractPolyglotBytes(acquisition);
         var incrementalRoot = incrementalEnabled
                 ? Optional.of(intakeDirectory.resolve("incremental-cache"))
                 : Optional.<Path>empty();
@@ -2124,10 +2213,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             polyglot = new PolyglotScan().run(
                     control.id(), roIntake, readiness, evContext, languageEvidence,
                     intakeDirectory.resolve("semantic-work"), control,
-                    digest -> {
-                        var f = verifiedPolyglotBytes.get(digest);
-                        return f == null ? null : f.bytes();
-                    },
+                    byteLoader,
                     true, roIntake.installedNodeDependencies(control.id()), incrementalRoot);
         }
         long polyHits = polyglot.syntax().cacheHits();
@@ -2141,13 +2227,11 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         var memStore = GraphProjectionStore.memory();
         new PolyglotScan().projectTopologyFastRoot(polyglot, memStore, projectionProfile, skippedGap, control);
         KnowledgeGraph graph = materializeStoreGraph(snapshotId, memStore);
-        long totalFileBytes = acquisition.files().stream()
-                .mapToLong(com.evolution.analysis.acquisition.AcquiredFile::size).sum();
         return finalizeFastNonJavaOutcome(
-                acquisition.identity(),
-                inputProblems(acquisition),
+                acquisitionIdentity,
+                problems,
                 totalFileBytes,
-                acquisition.files().size(),
+                fileCount,
                 graph,
                 gaps,
                 polyHits,
@@ -2220,7 +2304,7 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         if (shouldSpill) {
             var storeDir = graphStoreDirectory.orElseThrow();
             var pagesStore = new PartitionedGraphStore(storeDir.resolve("graph-pages"));
-            if (control.mode().isSyntaxFast()
+            if (control.mode().skipsJavaSemanticAnalysis()
                     && Boolean.parseBoolean(System.getProperty("evo.graph.evogbin2Primary", "true"))) {
                 var baseMerkleId = incrementalEnabled
                         ? sharedCaches.lastMerkleGraph(input.repository())
@@ -2410,6 +2494,25 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             List<RepositoryAcquisitionResult.Problem> problems) {
         return problems.stream()
                 .map(p -> new AnalysisJobs.InputProblem(provider, sourceIdentity, p)).toList();
+    }
+
+    private static Map<ContentDigest, ContentHandle> extractPolyglotHandles(
+            StreamingRepositoryAcquirer.StreamingCompatibilityResult streaming) {
+        var map = new HashMap<ContentDigest, ContentHandle>();
+        long javaBudget = 32L * 1024L * 1024L;
+        for (var file : streaming.files()) {
+            String p = file.path();
+            var handle = file.handle();
+            long size = handle.size();
+            if (!p.endsWith(".java") || p.endsWith("Grpc.java") || p.contains("grpc")) {
+                map.putIfAbsent(handle.digest(), handle);
+            } else if (size <= 512_000 && javaBudget >= size) {
+                if (map.putIfAbsent(handle.digest(), handle) == null) {
+                    javaBudget -= size;
+                }
+            }
+        }
+        return map;
     }
 
     private static Map<ContentDigest, com.evolution.analysis.acquisition.AcquiredFile> extractPolyglotBytes(

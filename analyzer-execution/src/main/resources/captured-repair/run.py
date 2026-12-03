@@ -844,6 +844,35 @@ def resolve_jdk_base_image(jdk_version_arg: str, explicit_base: str, repo_dir: P
     return jdk_major, JDK_IMAGE_MATRIX[jdk_major]
 
 
+def resolve_auto_prebuilt_image(docker_bin: list[str], jdk_major: int, expected_base_digest: str) -> tuple[str, bool]:
+    """Resolves a locally built pinned Tier-1 runner image (`evo-tier1-jdk<major>-mvn:pinned`) if verified.
+
+    Verifies non-root USER 65532:65532 and matching `evo.tier1.base-digest` label before accepting.
+    Returns `(image_id_or_empty, has_jacoco)`.
+    """
+    tag = f"evo-tier1-jdk{jdk_major}-mvn:pinned"
+    try:
+        raw = docker_cmd(docker_bin, "image", "inspect", tag, timeout=10)
+        docs = json.loads(raw)
+        if not isinstance(docs, list) or len(docs) != 1 or not isinstance(docs[0], dict):
+            return "", False
+        meta = docs[0]
+        img_id = str(meta.get("Id") or "").strip()
+        cfg = meta.get("Config") or {}
+        user = str(cfg.get("User") or "").strip()
+        labels = cfg.get("Labels") or {}
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", img_id):
+            return "", False
+        if user != NON_ROOT_USER:
+            return "", False
+        if labels.get("evo.tier1.base-digest") != expected_base_digest:
+            return "", False
+        has_jacoco = str(labels.get("evo.tier1.has-jacoco") or "").lower() == "true"
+        return img_id, has_jacoco
+    except Exception:
+        return "", False
+
+
 def _canonical_percent(covered: int, total: int) -> int | float:
     """Computes a 2-decimal percentage matching Java CanonicalJson BigDecimal.stripTrailingZeros().toPlainString()."""
     if total <= 0:
@@ -1139,7 +1168,7 @@ ENTRYPOINT ["/bin/sh", "/opt/run.sh"]
 """
     container_script = f"""#!/bin/sh
 set -eu
-export PATH=/opt/maven/bin:/opt/gradle/bin:"$JAVA_HOME/bin":$PATH LC_ALL=C HOME=/work MAVEN_OPTS="-Xmx1536m" GRADLE_OPTS="-Dorg.gradle.daemon=false -Xmx1536m"
+export PATH=/opt/maven/bin:/opt/gradle/bin:"$JAVA_HOME/bin":$PATH LC_ALL=C HOME=/work MAVEN_OPTS="-Xmx1024m -XX:+TieredCompilation -XX:TieredStopAtLevel=1" GRADLE_OPTS="-Dorg.gradle.daemon=false -Xmx1024m"
 # Non-exported per-run control marker prefix (never exposed to target build/test env).
 _EVO_P="{ctrl_prefix}"
 emit() {{
@@ -1199,33 +1228,67 @@ else
   if [ "${{M2_LOCAL}}" = "/inputs/m2-ro" ] && [ ! -d /inputs/m2-ro ]; then M2_LOCAL="/inputs/m2"; fi
   MVN_ARGS="-o -B -ntp -T 1C -Dmaven.repo.local=${{M2_LOCAL}} -Duser.home=/work"
   if [ -n "${{EVO_MVN_PL:-}}" ]; then MVN_ARGS="${{MVN_ARGS}} -pl ${{EVO_MVN_PL}} -am"; fi
-  set +e; mvn ${{MVN_ARGS}} test-compile > /tmp/compile.log 2>&1; COMPILE_EXIT=$?; set -e
-  emit "EVO_COMPILE_EXIT ${{COMPILE_EXIT}}"
-  if [ "${{COMPILE_EXIT}}" -eq 0 ]; then
-    emit "EVO_CHECK candidate.compile"
-    if [ "${{EVO_SKIP_TESTS:-false}}" = "true" ]; then TEST_EXIT=0; emit "EVO_TESTS_SKIPPED true"
+  if [ "${{EVO_SKIP_TESTS:-false}}" = "true" ]; then
+    set +e; mvn ${{MVN_ARGS}} test-compile > /tmp/compile.log 2>&1; COMPILE_EXIT=$?; set -e
+    emit "EVO_COMPILE_EXIT ${{COMPILE_EXIT}}"
+    if [ "${{COMPILE_EXIT}}" -eq 0 ]; then
+      emit "EVO_CHECK candidate.compile"
+      TEST_EXIT=0
+      emit "EVO_TESTS_SKIPPED true"
+    fi
+  else
+    MVN_TEST_ARGS="${{MVN_ARGS}} -DfailIfNoTests=false"
+    if [ -n "${{EVO_SELECTED_TESTS:-}}" ]; then MVN_TEST_ARGS="${{MVN_TEST_ARGS}} -Dtest=${{EVO_SELECTED_TESTS}}"; fi
+    if [ "${{EVO_COLLECT_JACOCO:-false}}" = "true" ] && [ -f /opt/jacoco/jacocoagent.jar ]; then
+      MVN_TEST_ARGS="${{MVN_TEST_ARGS}} -DargLine=-javaagent:/opt/jacoco/jacocoagent.jar=destfile=/work/jacoco.exec,append=true"
+    fi
+    set +e; mvn ${{MVN_TEST_ARGS}} test > /tmp/test.log 2>&1; MVN_EXIT=$?; set -e
+    if [ "${{MVN_EXIT}}" -eq 0 ]; then
+      COMPILE_EXIT=0
+      TEST_EXIT=0
+      emit "EVO_COMPILE_EXIT 0"
+      emit "EVO_CHECK candidate.compile"
+    elif grep -Eq 'COMPILATION ERROR|Failed to execute goal [^ ]*maven-compiler-plugin|Non-resolvable parent POM|Could not resolve dependencies|offline mode and the artifact' /tmp/test.log; then
+      cp /tmp/test.log /tmp/compile.log
+      COMPILE_EXIT="${{MVN_EXIT}}"
+      TEST_EXIT=1
+      emit "EVO_COMPILE_EXIT ${{COMPILE_EXIT}}"
     else
-      MVN_TEST_ARGS="${{MVN_ARGS}} -DfailIfNoTests=false"
-      if [ -n "${{EVO_SELECTED_TESTS:-}}" ]; then MVN_TEST_ARGS="${{MVN_TEST_ARGS}} -Dtest=${{EVO_SELECTED_TESTS}}"; fi
-      if [ "${{EVO_COLLECT_JACOCO:-false}}" = "true" ] && [ -f /opt/jacoco/jacocoagent.jar ]; then
-        MVN_TEST_ARGS="${{MVN_TEST_ARGS}} -DargLine=-javaagent:/opt/jacoco/jacocoagent.jar=destfile=/work/jacoco.exec,append=true"
-      fi
-      set +e; mvn ${{MVN_TEST_ARGS}} test > /tmp/test.log 2>&1; TEST_EXIT=$?; set -e
+      COMPILE_EXIT=0
+      TEST_EXIT="${{MVN_EXIT}}"
+      emit "EVO_COMPILE_EXIT 0"
+      emit "EVO_CHECK candidate.compile"
     fi
   fi
 fi
 emit "EVO_TEST_EXIT ${{TEST_EXIT}}"
 if [ "${{EVO_COLLECT_JACOCO:-false}}" = "true" ] && [ "${{EVO_SKIP_TESTS:-false}}" != "true" ] && [ "${{COMPILE_EXIT}}" -eq 0 ]; then
+  JACOCO_XML=""
   if [ "${{EVO_BUILD_TOOL}}" = "gradle" ]; then
     set +e; gradle --offline --no-daemon -Dgradle.user.home=/work/gradle-home -Duser.home=/work jacocoTestReport >/dev/null 2>&1; set -e
   else
     M2_LOCAL="${{EVO_M2_REPO_LOCAL:-/inputs/m2}}"
     if [ "${{M2_LOCAL}}" = "/inputs/m2-ro" ] && [ ! -d /inputs/m2-ro ]; then M2_LOCAL="/inputs/m2"; fi
-    if find /work -name 'jacoco.exec' -print -quit 2>/dev/null | grep -q .; then
+    if [ -f /opt/jacoco/jacococli.jar ] && [ -s /work/jacoco.exec ]; then
+      JACOCO_REPORT_ARGS=""
+      for d in $(find /work/repo -type d -path '*/target/classes' 2>/dev/null | sort); do
+        JACOCO_REPORT_ARGS="${{JACOCO_REPORT_ARGS}} --classfiles ${{d}}"
+      done
+      for s in $(find /work/repo -type d -path '*/src/main/java' 2>/dev/null | sort); do
+        JACOCO_REPORT_ARGS="${{JACOCO_REPORT_ARGS}} --sourcefiles ${{s}}"
+      done
+      if [ -n "${{JACOCO_REPORT_ARGS}}" ]; then
+        set +e; java -jar /opt/jacoco/jacococli.jar report /work/jacoco.exec ${{JACOCO_REPORT_ARGS}} --xml /work/jacoco.xml >/dev/null 2>&1; set -e
+      fi
+      if [ -s /work/jacoco.xml ]; then JACOCO_XML="/work/jacoco.xml"; fi
+    fi
+    if [ -z "${{JACOCO_XML}}" ] && find /work -name 'jacoco.exec' -print -quit 2>/dev/null | grep -q .; then
       set +e; mvn -o -B -ntp -Dmaven.repo.local="${{M2_LOCAL}}" -Duser.home=/work jacoco:report >/dev/null 2>&1; set -e
     fi
   fi
-  JACOCO_XML=$(find /work/repo -path '*/jacoco*/*.xml' -type f 2>/dev/null | sort | head -n 1 || true)
+  if [ -z "${{JACOCO_XML}}" ]; then
+    JACOCO_XML=$(find /work/repo -path '*/jacoco*/*.xml' -type f 2>/dev/null | sort | head -n 1 || true)
+  fi
   if [ -n "${{JACOCO_XML}}" ] && [ -s "${{JACOCO_XML}}" ]; then
     emit_b64 "JACOCO_B64" "${{JACOCO_XML}}"
   fi
@@ -2436,17 +2499,18 @@ def main():
     parser.add_argument("--base", default=DEFAULT_BASE_IMAGE, help="Pinned official image digest (eclipse-temurin|node|python|golang@sha256:...)")
     parser.add_argument("--jdk-version", default="auto", choices=["auto", "8", "11", "17", "21"], help="Target JDK major version for multi-JDK matrix (WP4.4)")
     parser.add_argument("--m2-readonly-mount", action="store_true", help="Bind-mount host .m2 read-only into Tier-1 hardened container (avoids stage_m2_subset rebuild overhead)")
-    parser.add_argument("--prebuilt-image", default="", help="Optional prebuilt Tier-1 hardened runner image tag or digest (docker-container mode only)")
+    parser.add_argument("--prebuilt-image", "--pinned-image", dest="prebuilt_image", default="", help="Optional prebuilt Tier-1 hardened runner image tag, digest, or 'auto' (docker-container mode only)")
     parser.add_argument("--collect-jacoco", action="store_true", help="Collect JaCoCo XML coverage summary inside isolated sandbox")
     parser.add_argument("--dynamic-slice-timeout", type=int, default=DEFAULT_DYNAMIC_SLICE_TIMEOUT_SECONDS, help="Hard timeout in seconds for isolated dynamic slice trace (default 300s)")
     parser.add_argument("--base-cache-tag", default="", help="Optional Docker cache tag for fast layer reuse")
     parser.add_argument("--docker-context", default=None, help="Docker CLI context (empty for default)")
     args = parser.parse_args()
 
-    if args.prebuilt_image:
+    prebuilt_arg = (args.prebuilt_image or "").strip()
+    if prebuilt_arg and prebuilt_arg != "auto":
         if args.mode != "docker-container":
             raise ValueError("PREBUILT_IMAGE_REQUIRES_DOCKER_CONTAINER_MODE")
-        if not PREBUILT_IMAGE_RE.fullmatch(args.prebuilt_image):
+        if not PREBUILT_IMAGE_RE.fullmatch(prebuilt_arg):
             raise ValueError("INVALID_PREBUILT_IMAGE")
 
     repo_src = args.repo.resolve()
@@ -2457,9 +2521,22 @@ def main():
         effective_jdk_major, effective_base = resolve_jdk_base_image(args.jdk_version, args.base, repo_src)
     if not PINNED_BASE_RE.fullmatch(effective_base):
         raise ValueError("UNPINNED_BASE_IMAGE")
-    if build_tool == "maven" and (args.m2 is None or (args.maven_zip is None and not args.prebuilt_image)):
+
+    ctx_explicit = args.docker_context is not None
+    effective_ctx = args.docker_context if ctx_explicit else ("desktop-linux" if os.name == "nt" else "")
+    docker_bin = resolve_windows_docker_bin(effective_ctx, ctx_explicit)
+
+    resolved_prebuilt_image = ""
+    if args.mode == "docker-container":
+        if prebuilt_arg == "auto":
+            if build_tool == "maven":
+                resolved_prebuilt_image, _ = resolve_auto_prebuilt_image(docker_bin, effective_jdk_major, effective_base)
+        elif prebuilt_arg:
+            resolved_prebuilt_image = prebuilt_arg
+
+    if build_tool == "maven" and (args.m2 is None or (args.maven_zip is None and not resolved_prebuilt_image)):
         raise ValueError("OFFLINE_TOOLCHAIN_MISSING: --m2 and --maven-zip are required for Maven builds")
-    if build_tool == "gradle" and ((args.gradle_zip is None and not args.prebuilt_image) or args.gradle_home is None):
+    if build_tool == "gradle" and ((args.gradle_zip is None and not resolved_prebuilt_image) or args.gradle_home is None):
         raise ValueError("OFFLINE_TOOLCHAIN_MISSING: --gradle-zip and --gradle-home are required for Gradle builds")
     if build_tool in ("node", "python", "go") and args.mode != "docker-container":
         raise ValueError("POLYGLOT_REQUIRES_DOCKER_CONTAINER_MODE: polyglot toolchains require --mode docker-container")
@@ -2473,10 +2550,6 @@ def main():
         go_mod_text = go_mod_path.read_text(encoding="utf-8", errors="replace") if (not go_mod_path.is_symlink() and go_mod_path.is_file()) else ""
         if "require " in go_mod_text and args.go_mod_cache is None:
             raise ValueError("OFFLINE_TOOLCHAIN_MISSING: --go-mod-cache required for offline Go builds with module dependencies")
-
-    ctx_explicit = args.docker_context is not None
-    effective_ctx = args.docker_context if ctx_explicit else ("desktop-linux" if os.name == "nt" else "")
-    docker_bin = resolve_windows_docker_bin(effective_ctx, ctx_explicit)
 
     pinned_base_id: str | None = None
     try:
@@ -2569,7 +2642,7 @@ def main():
 
         mvn_pl_list = []
         use_m2_ro = bool(args.m2_readonly_mount and args.mode == "docker-container" and build_tool == "maven" and args.m2 is not None)
-        use_prebuilt = bool(args.prebuilt_image and args.mode == "docker-container")
+        use_prebuilt = bool(resolved_prebuilt_image and args.mode == "docker-container")
         raw_selected = (args.selected_tests or "").strip()
         if raw_selected and not re.fullmatch(r"[A-Za-z0-9_.$#,*?/-]{1,2048}", raw_selected):
             raise ValueError("UNSAFE_SELECTED_TESTS_FILTER")
@@ -2629,6 +2702,8 @@ def main():
         (inputs_dir / "build-spec.env").write_text(build_spec, encoding="utf-8", newline="\n")
         if use_prebuilt:
             (inputs_dir / ".evo-ctrl-nonce").write_text(ctrl_nonce, encoding="ascii", newline="\n")
+            if use_m2_ro:
+                (inputs_dir / "m2-ro").mkdir(exist_ok=True)
 
         manifest_entries = []
         for fpath in sorted(inputs_dir.rglob("*")):
@@ -2642,7 +2717,7 @@ def main():
         inputs_digest = sha256_bytes(manifest_bytes)
 
         if use_prebuilt:
-            prebuilt_id = docker_cmd(docker_bin, "image", "inspect", "--format", "{{.Id}}", args.prebuilt_image, timeout=15).strip()
+            prebuilt_id = docker_cmd(docker_bin, "image", "inspect", "--format", "{{.Id}}", resolved_prebuilt_image, timeout=15).strip()
             if not re.fullmatch(r"sha256:[a-f0-9]{64}", prebuilt_id):
                 raise RuntimeError(f"IMAGE_ID_UNAVAILABLE: {prebuilt_id}")
             image_id = prebuilt_id

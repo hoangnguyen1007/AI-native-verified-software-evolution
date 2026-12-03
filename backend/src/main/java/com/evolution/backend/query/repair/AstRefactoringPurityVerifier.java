@@ -721,7 +721,14 @@ public final class AstRefactoringPurityVerifier {
     public static boolean isHollowStubMethod(MethodDeclaration md) {
         if (md == null) return true;
         Optional<BlockStmt> bodyOpt = md.getBody();
-        if (bodyOpt.isEmpty()) return true;
+        if (bodyOpt.isEmpty()) {
+            boolean inInterface = md.getParentNode()
+                    .filter(ClassOrInterfaceDeclaration.class::isInstance)
+                    .map(ClassOrInterfaceDeclaration.class::cast)
+                    .map(ClassOrInterfaceDeclaration::isInterface)
+                    .orElse(false);
+            return !(inInterface || md.isAbstract() || md.isNative());
+        }
         var flat = new ArrayList<Statement>();
         flattenLiveStatements(bodyOpt.get(), flat);
         if (flat.isEmpty()) return true;

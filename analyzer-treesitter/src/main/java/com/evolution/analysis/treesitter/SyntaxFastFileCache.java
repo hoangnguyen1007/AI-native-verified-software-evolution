@@ -16,13 +16,14 @@ import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
+import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Bounded file-level Pass-1 and dependency-scoped Pass-2 cache for {@code --mode=syntax-fast}.
  *
  * <p>Pass 1 entries are keyed by {@code (provider, language, normalizedPath, fileSha256)} and
- * optionally persisted on disk in a versioned SHA-256-authenticated binary format.
+ * optionally persisted asynchronously on disk in a versioned SHA-256-authenticated binary format.
  * Pass 2 edge resolution results are keyed in memory by {@code (pass1Key, globalSymbolsDigest)}
  * (O(1) fast path for NO_CHANGE / body-only edits) and {@code (pass1Key, dependencySignature)}
  * (fine-grained dependency-bucket invalidation for signature edits), guaranteeing bit-identical
@@ -37,6 +38,9 @@ public final class SyntaxFastFileCache {
 
     private final Path diskDir;
     private final int maxEntries;
+    private volatile boolean diskKnownEmpty;
+    private final Set<String> createdPrefixDirs;
+    private final ThreadPoolExecutor diskWriter;
     private final Map<ContentDigest, Pass1File> pass1Memory;
     private final Map<Pass2Key, List<StructuralEdge>> pass2GlobalMemory;
     private final Map<Pass2Key, List<StructuralEdge>> pass2DepMemory;
@@ -56,6 +60,23 @@ public final class SyntaxFastFileCache {
     public SyntaxFastFileCache(Path diskDir, int maxEntries) {
         this.diskDir = diskDir == null ? null : diskDir.toAbsolutePath().normalize();
         this.maxEntries = Math.max(128, maxEntries);
+        this.diskKnownEmpty = isDiskCacheEmpty(this.diskDir);
+        this.createdPrefixDirs = ConcurrentHashMap.newKeySet();
+        if (this.diskDir != null) {
+            ThreadPoolExecutor writer = new ThreadPoolExecutor(
+                    1, 1, 5L, TimeUnit.SECONDS,
+                    new LinkedBlockingQueue<>(4096),
+                    r -> {
+                        Thread t = new Thread(r, "evo-sfp1-disk-writer");
+                        t.setDaemon(true);
+                        return t;
+                    },
+                    new ThreadPoolExecutor.DiscardPolicy());
+            writer.allowCoreThreadTimeOut(true);
+            this.diskWriter = writer;
+        } else {
+            this.diskWriter = null;
+        }
         this.pass1Memory = Collections.synchronizedMap(new LinkedHashMap<>(256, 0.75f, true) {
             @Override
             protected boolean removeEldestEntry(Map.Entry<ContentDigest, Pass1File> eldest) {
@@ -74,6 +95,31 @@ public final class SyntaxFastFileCache {
                 return size() > SyntaxFastFileCache.this.maxEntries;
             }
         });
+    }
+
+    private static boolean isDiskCacheEmpty(Path dir) {
+        if (dir == null || !Files.isDirectory(dir, LinkOption.NOFOLLOW_LINKS)) {
+            return true;
+        }
+        try (var stream = Files.list(dir)) {
+            return stream.findFirst().isEmpty();
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
+    /** Waits deterministically for queued background Pass-1 disk writes to finish (for restart/persistence tests). */
+    public void flushDiskWrites() {
+        if (diskWriter == null) {
+            return;
+        }
+        try {
+            diskWriter.submit(() -> {}).get(15, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException | TimeoutException | RejectedExecutionException ignored) {
+            // Best-effort flush for pure acceleration cache.
+        }
     }
 
     public record Stats(long pass1Hits, long pass1Misses, long pass2Hits, long pass2Misses) {}
@@ -116,7 +162,7 @@ public final class SyntaxFastFileCache {
             pass1Hits.incrementAndGet();
             return Optional.of(mem);
         }
-        if (diskDir != null) {
+        if (diskDir != null && !diskKnownEmpty) {
             Optional<Pass1File> fromDisk = readDiskPass1(key);
             if (fromDisk.isPresent()) {
                 pass1Memory.put(key, fromDisk.orElseThrow());
@@ -133,8 +179,8 @@ public final class SyntaxFastFileCache {
             return;
         }
         pass1Memory.put(key, value);
-        if (diskDir != null) {
-            writeDiskPass1(key, value);
+        if (diskWriter != null) {
+            diskWriter.execute(() -> writeDiskPass1(key, value));
         }
     }
 
@@ -379,10 +425,15 @@ public final class SyntaxFastFileCache {
     private void writeDiskPass1(ContentDigest key, Pass1File pf) {
         Path target = diskPath(key);
         if (Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) {
+            diskKnownEmpty = false;
             return;
         }
         try {
-            Files.createDirectories(target.getParent());
+            Path parent = target.getParent();
+            String prefix = parent.getFileName().toString();
+            if (createdPrefixDirs.add(prefix)) {
+                Files.createDirectories(parent);
+            }
             var baos = new ByteArrayOutputStream(1024);
             try (var out = new DataOutputStream(baos)) {
                 out.write(MAGIC);
@@ -394,7 +445,7 @@ public final class SyntaxFastFileCache {
             byte[] trailer = MessageDigest.getInstance("SHA-256").digest(body);
             byte[] full = Arrays.copyOf(body, body.length + 32);
             System.arraycopy(trailer, 0, full, body.length, 32);
-            Path tmp = Files.createTempFile(target.getParent(), "sfp1-", ".tmp");
+            Path tmp = Files.createTempFile(parent, "sfp1-", ".tmp");
             try {
                 Files.write(tmp, full, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
                 try {
@@ -402,6 +453,7 @@ public final class SyntaxFastFileCache {
                 } catch (IOException atomicUnsupported) {
                     Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
                 }
+                diskKnownEmpty = false;
             } finally {
                 Files.deleteIfExists(tmp);
             }

@@ -929,6 +929,7 @@ class TreeSitterSourceFrontendTest {
         assertEquals(1L, cache.stats().pass1Misses());
 
         // Fresh cache loads all 3 .sfp1 entries from disk cleanly
+        cache.flushDiskWrites();
         var reloadedCache = new SyntaxFastFileCache(cacheDir);
         var rReload = frontend.indexSyntaxFast(editedBody, true, reloadedCache, () -> false);
         assertEquals(coldBody.canonicalDigest(), rReload.canonicalDigest());
