@@ -1326,7 +1326,38 @@
     return src.replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || 'GH';
   };
 
-  const model = {terminal, label, pageInfo, request, assessment, reviewSummary, summaryCards, scoreEvidence, apiError, realizationRequest, compareEdges, completePage, shortDigest, humanReason, summarizeGaps, policyTemplates, parseCitations, classifySseToolEvent, buildImpactQuery, rankApplicableRecipes, classifyGapObligation, formatContextOption, selectDefaultContext, findPreferredSpringContext, shouldAutoExpandRunLog, jobProgress, formatHealthRange, confidenceBadge, v2DimensionTone, v2OverallTone, subMetricPosition, isPreliminaryTier, truthTierInfo, formatEtaDuration, formatThroughput, summarizeIncremental, buildCompareHash, parseToolHash, parseRepositoryInput, parseUnifiedDiffFiles, summarizePatch, formatScoreV2Delta, repairTrustMeta, behavioralVerdictMeta, springPreservationMeta, evaluateConfirmationGate, metricPlainHelp, explainMetric, gapRemediationActions, pipelineStageSummary, isSafeHttpUrl, buildGitHubPermalink, matchCodeownersForPath, formatQualityGateBadge, formatRateLimit, formatRelativeTime, formatPlainSpringCondition, sanitizeAvatarMonogram};
+  const inputProblemMessage = problem => {
+    const reasonMessages = {
+      ROOT_NOT_FOUND: 'The repository folder could not be found. Reconnect using its current path.',
+      ROOT_READ_FAILED: 'The repository folder could not be read. Check its permissions.',
+      ROOT_NOT_DIRECTORY: 'The selected path is no longer a folder.',
+      DIRECTORY_READ_FAILED: 'A directory could not be read. Check its permissions.',
+      FILE_READ_FAILED: 'A repository file could not be read. Check its permissions.',
+      FILE_CHANGED_DURING_READ: 'A file changed during capture. Retry after writes to the repository finish.',
+      DIRECTORY_CHANGED_DURING_READ: 'A directory changed during capture. Retry after writes to the repository finish.'
+    };
+    const subject = String(problem?.subject || '').trim();
+    const subjectMessages = {
+      JOURNAL_BUSY: 'The analysis acquisition store was busy with another job or cleanup. Retry now.',
+      GIT_NOT_FOUND: 'The remote repository or branch could not be found. Check the URL, branch name, or repository visibility.',
+      GIT_ACCESS_REQUIRED: 'Authentication is required to clone this repository. Connect via GitHub or provide an access token.',
+      GIT_TRANSFER_INCOMPLETE: 'The Git download was interrupted or timed out before completing. Retry the analysis.',
+      GIT_IDLE_OR_CANCELLED: 'The Git download stopped due to inactivity or cancellation. Retry the analysis.',
+      REMOTE_TIMEOUT: apiError('REMOTE_TIMEOUT'),
+      REMOTE_SIZE_LIMIT: apiError('REMOTE_SIZE_LIMIT'),
+      REMOTE_FETCH_FAILED: apiError('REMOTE_FETCH_FAILED')
+    };
+    if (subjectMessages[subject]) return subjectMessages[subject];
+    const httpMatch = /^REMOTE_HTTP_(\d{3})$/.exec(subject);
+    if (httpMatch) {
+      if (httpMatch[1] === '401' || httpMatch[1] === '403') return subjectMessages.GIT_ACCESS_REQUIRED;
+      if (httpMatch[1] === '404') return subjectMessages.GIT_NOT_FOUND;
+      return `The remote Git host returned HTTP ${httpMatch[1]}. Check the repository URL and access permissions.`;
+    }
+    return reasonMessages[problem?.reason] || '';
+  };
+
+  const model = {terminal, label, pageInfo, request, assessment, reviewSummary, summaryCards, scoreEvidence, apiError, inputProblemMessage, realizationRequest, compareEdges, completePage, shortDigest, humanReason, summarizeGaps, policyTemplates, parseCitations, classifySseToolEvent, buildImpactQuery, rankApplicableRecipes, classifyGapObligation, formatContextOption, selectDefaultContext, findPreferredSpringContext, shouldAutoExpandRunLog, jobProgress, formatHealthRange, confidenceBadge, v2DimensionTone, v2OverallTone, subMetricPosition, isPreliminaryTier, truthTierInfo, formatEtaDuration, formatThroughput, summarizeIncremental, buildCompareHash, parseToolHash, parseRepositoryInput, parseUnifiedDiffFiles, summarizePatch, formatScoreV2Delta, repairTrustMeta, behavioralVerdictMeta, springPreservationMeta, evaluateConfirmationGate, metricPlainHelp, explainMetric, gapRemediationActions, pipelineStageSummary, isSafeHttpUrl, buildGitHubPermalink, matchCodeownersForPath, formatQualityGateBadge, formatRateLimit, formatRelativeTime, formatPlainSpringCondition, sanitizeAvatarMonogram};
   if (typeof module !== 'undefined') module.exports = model;
   else root.EvoModel = model;
 })(globalThis);

@@ -56,4 +56,34 @@ class GitSnapshotAcquirerTest {
         for(String invalid:List.of("https://user:token@example.com/repo","https://example.com/a/../repo","http://example.com/repo","https://example.com/repo?token=x"))assertThrows(IllegalArgumentException.class,()->GitHostPolicy.syntax(invalid));
         assertThrows(IOException.class,()->policy.endpoint(URI.create("ssh://git@example.com/repo.git")));
     }
+
+    @Test void hydratesLargeBatchOverPipeBufferWithoutDeadlocking()throws Exception{
+        Path source=Files.createDirectory(temp.resolve("large-batch-src"));git(source,"init","--quiet");
+        var treeEntries=new TreeMap<String,String>();
+        String padding="x".repeat(512);
+        for(int i=0;i<280;i++){
+            String name=String.format("file_%03d.txt",i);
+            byte[] payload=("blob-"+i+"-"+padding).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            treeEntries.put(name,object(source,"blob",payload));
+        }
+        var treeBytes=new ByteArrayOutputStream();
+        for(var entry:treeEntries.entrySet()){
+            treeBytes.write(("100644 "+entry.getKey()+"\0").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            treeBytes.write(HexFormat.of().parseHex(entry.getValue()));
+        }
+        String tree=object(source,"tree",treeBytes.toByteArray());
+        String commit=object(source,"commit",("tree "+tree+"\nauthor Fixture <fixture@example.invalid> 0 +0000\ncommitter Fixture <fixture@example.invalid> 0 +0000\n\nbatch\n").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        Files.writeString(source.resolve(".git/refs/heads/master"),commit+"\n");Files.writeString(source.resolve(".git/HEAD"),"ref: refs/heads/master\n");
+        Path workspace=Files.createDirectory(temp.resolve("large-batch-ws"));git(workspace,"clone","--bare","--quiet",source.toString(),"objects.git");
+        var cas=new StreamingContentStore(temp.resolve("large-batch-cas"));
+        URI uri=URI.create("https://git.example.invalid/large-batch.git");
+        var request=new StreamingAcquisitionRequest(RepositoryIdentity.fromCanonicalCoordinate(uri.toString()),Optional.empty(),false,List.of());
+        try(var store=new SqliteInventoryStore(temp.resolve("large-batch-meta"),cas)){
+            var job=store.create("batch-git",CanonicalJson.sha256(List.of(request.identity(),uri.toString(),"HEAD")),Optional.empty());
+            store.transition("batch-git",job.revision(),JobJournal.State.RUNNING,"PINNED_COMMIT",Optional.of(cas.put(new ByteArrayInputStream(commit.getBytes(java.nio.charset.StandardCharsets.US_ASCII)),()->false)));
+            var receipt=new GitSnapshotAcquirer(cas,store,new GitHostPolicy(),"git",1000).acquire(workspace,"batch-git",uri,"HEAD",request,()->false);
+            assertEquals(JobJournal.State.COMPLETE,receipt.state(),receipt.reason());
+            assertEquals(280,receipt.manifest().orElseThrow().files());
+        }
+    }
 }

@@ -779,71 +779,117 @@ public final class GitSnapshotAcquirer {
             oids.write(item.object().getBytes(StandardCharsets.US_ASCII));
             oids.write('\n');
         }
-        blobs.input.write(oids.toByteArray());
-        blobs.input.flush();
-
-        for (var item : pending) {
-            if (cancelled.getAsBoolean()) throw new CancellationException();
-            byte[] headerLine = terminated(blobs.output, 10, 1024);
-            if (headerLine == null) throw new IOException("GIT_OBJECT_UNAVAILABLE");
-            String[] info = new String(headerLine, StandardCharsets.US_ASCII).split(" ");
-            if (info.length != 3 || !info[0].equals(item.object()) || !info[1].equals(item.gitType())) {
-                throw new IOException("GIT_OBJECT_UNAVAILABLE");
-            }
-            long length;
+        byte[] requestBytes = oids.toByteArray();
+        var writerFailure = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        // Write batch OIDs asynchronously so reading responses prevents Windows 4 KB pipe deadlocks.
+        Thread writer = Thread.ofVirtual().name("git-cat-file-writer").start(() -> {
             try {
-                length = Long.parseLong(info[2]);
-                if (length < 0) throw new NumberFormatException();
-            } catch (NumberFormatException bad) {
-                throw new IOException("GIT_INVALID_OBJECT_SIZE");
+                blobs.input.write(requestBytes);
+                blobs.input.flush();
+            } catch (Throwable failed) {
+                writerFailure.compareAndSet(null, failed);
             }
-            MessageDigest gitDigest;
-            try {
-                gitDigest = MessageDigest.getInstance(item.object().length() == 40 ? "SHA-1" : "SHA-256");
-            } catch (NoSuchAlgorithmException impossible) {
-                throw new IllegalStateException(impossible);
-            }
-            gitDigest.update((item.gitType() + " " + length + "\0").getBytes(StandardCharsets.US_ASCII));
+        });
 
-            ContentHandle captured;
-            byte[] inMemory = null;
-            if (length <= SmallBlobPacks.MAX_BLOB) {
-                inMemory = blobs.output.readNBytes((int) length);
-                if (inMemory.length != length || blobs.output.read() != 10) {
-                    throw new IOException("GIT_OBJECT_CHECKSUM_MISMATCH");
+        Throwable readFailure = null;
+        try {
+            for (var item : pending) {
+                if (cancelled.getAsBoolean()) throw new CancellationException();
+                byte[] headerLine = terminated(blobs.output, 10, 1024);
+                if (headerLine == null) throw new IOException("GIT_OBJECT_UNAVAILABLE");
+                String[] info = new String(headerLine, StandardCharsets.US_ASCII).split(" ");
+                if (info.length != 3 || !info[0].equals(item.object()) || !info[1].equals(item.gitType())) {
+                    throw new IOException("GIT_OBJECT_UNAVAILABLE");
                 }
-                gitDigest.update(inMemory);
-                if (!item.object().equals(HexFormat.of().formatHex(gitDigest.digest()))) {
-                    throw new IOException("GIT_OBJECT_CHECKSUM_MISMATCH");
-                }
-                MessageDigest casMd = StreamingContentStore.borrowSha256();
+                long length;
                 try {
-                    captured = new ContentHandle(
-                            new ContentDigest("sha256:" + HexFormat.of().formatHex(casMd.digest(inMemory))),
-                            inMemory.length);
-                } finally {
-                    StreamingContentStore.releaseSha256(casMd);
+                    length = Long.parseLong(info[2]);
+                    if (length < 0) throw new NumberFormatException();
+                } catch (NumberFormatException bad) {
+                    throw new IOException("GIT_INVALID_OBJECT_SIZE");
                 }
-                if (!verifiedInRun.contains(captured)) {
-                    small.putIfAbsent(captured, inMemory);
-                    if (small.size() >= SmallBlobPacks.MAX_ROWS) {
-                        content.putSmallBatch(small, verifiedInRun);
-                        small.clear();
+                MessageDigest gitDigest;
+                try {
+                    gitDigest = MessageDigest.getInstance(item.object().length() == 40 ? "SHA-1" : "SHA-256");
+                } catch (NoSuchAlgorithmException impossible) {
+                    throw new IllegalStateException(impossible);
+                }
+                gitDigest.update((item.gitType() + " " + length + "\0").getBytes(StandardCharsets.US_ASCII));
+
+                ContentHandle captured;
+                byte[] inMemory = null;
+                if (length <= SmallBlobPacks.MAX_BLOB) {
+                    inMemory = blobs.output.readNBytes((int) length);
+                    if (inMemory.length != length || blobs.output.read() != 10) {
+                        throw new IOException("GIT_OBJECT_CHECKSUM_MISMATCH");
+                    }
+                    gitDigest.update(inMemory);
+                    if (!item.object().equals(HexFormat.of().formatHex(gitDigest.digest()))) {
+                        throw new IOException("GIT_OBJECT_CHECKSUM_MISMATCH");
+                    }
+                    MessageDigest casMd = StreamingContentStore.borrowSha256();
+                    try {
+                        captured = new ContentHandle(
+                                new ContentDigest("sha256:" + HexFormat.of().formatHex(casMd.digest(inMemory))),
+                                inMemory.length);
+                    } finally {
+                        StreamingContentStore.releaseSha256(casMd);
+                    }
+                    if (!verifiedInRun.contains(captured)) {
+                        small.putIfAbsent(captured, inMemory);
+                        if (small.size() >= SmallBlobPacks.MAX_ROWS) {
+                            content.putSmallBatch(small, verifiedInRun);
+                            small.clear();
+                        }
+                    }
+                } else {
+                    var limited = new LimitedInput(blobs.output, length);
+                    captured = content.put(new DigestInputStream(limited, gitDigest), cancelled);
+                    if (limited.remaining != 0 || blobs.output.read() != 10
+                            || !item.object().equals(HexFormat.of().formatHex(gitDigest.digest()))) {
+                        throw new IOException("GIT_OBJECT_CHECKSUM_MISMATCH");
+                    }
+                    verifiedInRun.add(captured);
+                }
+
+                InventoryEntry entry = buildHydratedEntry(item.path(), item.kind(), item.mode(), item.logical(), captured, inMemory);
+                batch.add(new SqliteInventoryStore.Observation(entry, item.object()));
+                flushIfFull(revision, small, batch, verifiedInRun);
+            }
+        } catch (Throwable err) {
+            readFailure = err;
+            try {
+                blobs.close();
+            } catch (Throwable suppressed) {
+                err.addSuppressed(suppressed);
+            }
+            throw err;
+        } finally {
+            boolean interrupted = false;
+            while (true) {
+                try {
+                    writer.join();
+                    break;
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    if (readFailure == null) {
+                        try {
+                            blobs.close();
+                        } catch (RuntimeException ignored) {
+                        }
                     }
                 }
-            } else {
-                var limited = new LimitedInput(blobs.output, length);
-                captured = content.put(new DigestInputStream(limited, gitDigest), cancelled);
-                if (limited.remaining != 0 || blobs.output.read() != 10
-                        || !item.object().equals(HexFormat.of().formatHex(gitDigest.digest()))) {
-                    throw new IOException("GIT_OBJECT_CHECKSUM_MISMATCH");
-                }
-                verifiedInRun.add(captured);
             }
-
-            InventoryEntry entry = buildHydratedEntry(item.path(), item.kind(), item.mode(), item.logical(), captured, inMemory);
-            batch.add(new SqliteInventoryStore.Observation(entry, item.object()));
-            flushIfFull(revision, small, batch, verifiedInRun);
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
+        Throwable writeErr = writerFailure.get();
+        if (writeErr != null) {
+            if (writeErr instanceof IOException io) throw io;
+            if (writeErr instanceof RuntimeException runtime) throw runtime;
+            if (writeErr instanceof Error error) throw error;
+            throw new IOException("GIT_BATCH_WRITE_FAILED", writeErr);
         }
         pending.clear();
     }

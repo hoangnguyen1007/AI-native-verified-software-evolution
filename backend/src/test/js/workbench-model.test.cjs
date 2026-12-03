@@ -1075,3 +1075,12 @@ test('Wave A: plain Spring condition formatter and scoreV2/sccCount trend extrac
   assert.equal(pts[0].sccs, 2);
   assert.equal(pts[0].gaps, 3);
 });
+
+test('inputProblemMessage distinguishes JOURNAL_BUSY and remote Git failures from local folder permission errors', () => {
+  assert.match(model.inputProblemMessage({ reason: 'ROOT_READ_FAILED', subject: 'JOURNAL_BUSY' }), /busy/i);
+  assert.doesNotMatch(model.inputProblemMessage({ reason: 'ROOT_READ_FAILED', subject: 'JOURNAL_BUSY' }), /folder permissions|Check its permissions/i);
+  assert.match(model.inputProblemMessage({ reason: 'ROOT_READ_FAILED', subject: 'GIT_NOT_FOUND' }), /could not be found/i);
+  assert.match(model.inputProblemMessage({ reason: 'ROOT_READ_FAILED', subject: 'REMOTE_HTTP_403' }), /Authentication is required/i);
+  assert.match(model.inputProblemMessage({ reason: 'ROOT_READ_FAILED', subject: 'REMOTE_HTTP_502' }), /HTTP 502/);
+  assert.match(model.inputProblemMessage({ reason: 'ROOT_READ_FAILED', subject: '/tmp/repo' }), /permissions/i);
+});

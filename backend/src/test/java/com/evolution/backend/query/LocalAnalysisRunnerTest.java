@@ -902,4 +902,44 @@ class LocalAnalysisRunnerTest {
                                                         || g.reasonCode().equals("GRADLE_BINARY_UNAVAILABLE")));
                 }
         }
+
+        @Test
+        void concurrentAcquisitionLockWaitsCleanlyAndRespectsCancellation() throws Exception {
+                Path acqDir = directory.resolve("concurrent-acq");
+                var holder = new RepositoryIntake(acqDir);
+                var released = new java.util.concurrent.CountDownLatch(1);
+                Thread releaser = Thread.ofVirtual().start(() -> {
+                        try {
+                                Thread.sleep(180);
+                                holder.close();
+                        } catch (Exception ignored) {
+                        } finally {
+                                released.countDown();
+                        }
+                });
+                try (var waited = RepositoryConnections.openWritableIntake(acqDir, () -> false, 5_000L)) {
+                        assertNotNull(waited);
+                } finally {
+                        released.await(5, TimeUnit.SECONDS);
+                        releaser.join(5_000);
+                }
+
+                try (var secondHolder = new RepositoryIntake(acqDir)) {
+                        var cancelled = new java.util.concurrent.atomic.AtomicBoolean(false);
+                        Thread canceller = Thread.ofVirtual().start(() -> {
+                                try {
+                                        Thread.sleep(100);
+                                } catch (InterruptedException ignored) {
+                                }
+                                cancelled.set(true);
+                        });
+                        assertThrows(java.util.concurrent.CancellationException.class, () -> {
+                                try (var unused = RepositoryConnections.openWritableIntake(
+                                                acqDir, cancelled::get, 5_000L)) {
+                                        fail("Expected CancellationException while waiting on writer lock");
+                                }
+                        });
+                        canceller.join(5_000);
+                }
+        }
 }

@@ -844,15 +844,7 @@
     USER_CANCELLED: 'Cancellation was acknowledged.',
     SERVICE_CLOSED: 'The analysis server shut down during this run.'
   };
-  const inputFailureMessages = {
-    ROOT_NOT_FOUND: 'The repository folder could not be found. Reconnect using its current path.',
-    ROOT_READ_FAILED: 'The repository folder could not be read. Check its permissions.',
-    ROOT_NOT_DIRECTORY: 'The selected path is no longer a folder.',
-    DIRECTORY_READ_FAILED: 'A directory could not be read. Check its permissions.',
-    FILE_READ_FAILED: 'A repository file could not be read. Check its permissions.',
-    FILE_CHANGED_DURING_READ: 'A file changed during capture. Retry after writes to the repository finish.',
-    DIRECTORY_CHANGED_DURING_READ: 'A directory changed during capture. Retry after writes to the repository finish.'
-  };
+  const inputProblemMessage = problem => M.inputProblemMessage(problem);
   const activityTime = ms => {
     const seconds = Math.floor(Math.max(0, ms) / 1000);
     if (seconds < 60) return seconds + ' s';
@@ -986,7 +978,7 @@
     const generation = state.pollGeneration;
     api('/analysis/jobs/' + job.id + '/input-diagnostics', { size: 5 }, undefined, 'POST', 8000).then(data => {
       if (!selectedJob(job.id, generation)) return;
-      const messages = [...new Set(data.items.map(item => inputFailureMessages[item.problem?.reason]).filter(Boolean))];
+      const messages = [...new Set(data.items.map(item => inputProblemMessage(item.problem)).filter(Boolean))];
       if (messages.length) node.textContent = messages.join(' ');
     }).catch(() => { /* The failure reported by the job remains visible. */ });
   }

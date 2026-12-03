@@ -434,7 +434,8 @@ public final class RepositoryConnections {
     public Object readiness(String revision, String section, int size, Optional<String> cursor) throws IOException {
         if (!revision.matches("[A-Za-z0-9._-]{1,256}"))
             throw new IllegalArgumentException("Invalid acquisition revision");
-        try (var intake = new RepositoryIntake(directory.resolve("acquisition"))) {
+        try (var intake = openWritableIntake(directory.resolve("acquisition"),
+                () -> Thread.currentThread().isInterrupted(), INTERACTIVE_ACQUISITION_LOCK_WAIT_MILLIS)) {
             return intake.readinessPage(revision, section, size, cursor);
         }
     }
@@ -476,14 +477,56 @@ public final class RepositoryConnections {
         return "REMOTE_FETCH_FAILED";
     }
 
+    public static final long DEFAULT_ACQUISITION_LOCK_WAIT_MILLIS = 600_000L;
+    public static final long INTERACTIVE_ACQUISITION_LOCK_WAIT_MILLIS = 3_000L;
+
+    /**
+     * Opens a write-capable {@link RepositoryIntake}, waiting cleanly when another
+     * concurrent job or a cancelling cleanup momentarily holds {@code writer.lock}.
+     */
+    public static RepositoryIntake openWritableIntake(
+            Path acquisitionDirectory,
+            java.util.function.BooleanSupplier cancelled,
+            long maxWaitMillis) throws IOException {
+        Objects.requireNonNull(acquisitionDirectory, "acquisitionDirectory");
+        Objects.requireNonNull(cancelled, "cancelled");
+        long deadlineNanos = System.nanoTime() + Math.max(0L, maxWaitMillis) * 1_000_000L;
+        long sleepMillis = 25L;
+        while (true) {
+            if (cancelled.getAsBoolean()) {
+                throw new java.util.concurrent.CancellationException();
+            }
+            try {
+                return new RepositoryIntake(acquisitionDirectory);
+            } catch (IOException busy) {
+                if (!"JOURNAL_BUSY".equals(busy.getMessage())) {
+                    throw busy;
+                }
+                long remainingMillis = (deadlineNanos - System.nanoTime()) / 1_000_000L;
+                if (remainingMillis <= 0L) {
+                    throw busy;
+                }
+                try {
+                    Thread.sleep(Math.min(sleepMillis, remainingMillis));
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new java.util.concurrent.CancellationException();
+                }
+                sleepMillis = Math.min(150L, sleepMillis + 25L);
+            }
+        }
+    }
+
     private AnalysisJobs.RunResult cloneAndRun(String url, RepositoryIdentity repository,
             Optional<LocalAnalysisRunner.PolicyInput> policy, AnalysisJobs.Control control) throws Exception {
         control.stage(AnalysisJobs.Stage.ACQUISITION);
+        control.checkpoint();
         String targetRef = control.requestedRef().orElse("HEAD");
         String code = "REMOTE_FETCH_FAILED";
         RepositoryAcquisitionResult acquisition = null;
         Optional<String> pin = Optional.empty();
-        try (var intake = new RepositoryIntake(directory.resolve("acquisition"))) {
+        try (var intake = openWritableIntake(directory.resolve("acquisition"), control,
+                DEFAULT_ACQUISITION_LOCK_WAIT_MILLIS)) {
             var request = new StreamingAcquisitionRequest(repository, Optional.empty(), false, List.of());
             boolean incremental = !Boolean.getBoolean("evo.incremental.disabled");
             StreamingRepositoryAcquirer.Receipt receipt;
@@ -505,6 +548,7 @@ public final class RepositoryConnections {
                 code = sanitizeRemoteCode(receipt.reason());
             }
         } catch (IOException unavailable) {
+            control.checkpoint();
             code = sanitizeRemoteCode(unavailable.getMessage());
         }
         if (acquisition != null)

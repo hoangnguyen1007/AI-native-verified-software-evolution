@@ -656,7 +656,8 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
         ReadinessPlan readiness;
         boolean verifiedInventory = false;
         AcquisitionDeltaContext deltaCtx = AcquisitionDeltaContext.cold("NO_PRIOR_SNAPSHOT");
-        try (var intake = new RepositoryIntake(intakeDirectory)) {
+        try (var intake = RepositoryConnections.openWritableIntake(intakeDirectory, control,
+                RepositoryConnections.DEFAULT_ACQUISITION_LOCK_WAIT_MILLIS)) {
             if (!sourceDirExists && intake.inventory().manifest(control.id()).isEmpty()) {
                 var unavailable = new FilesystemRepositoryAcquirer().acquire(source,
                         new RepositoryAcquisitionRequest(input.repository(), input.revision(), input.dirty(), "pom.xml",
@@ -804,7 +805,8 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
                     false,
                     incrementalEnabled ? "PRECAPTURED_INPUT" : "INCREMENTAL_DISABLED",
                     Optional.empty());
-            try (var intake = new RepositoryIntake(intakeDirectory)) {
+            try (var intake = RepositoryConnections.openWritableIntake(intakeDirectory, control,
+                    RepositoryConnections.DEFAULT_ACQUISITION_LOCK_WAIT_MILLIS)) {
                 control.stage(AnalysisJobs.Stage.PLATFORM);
                 readiness = intake.readinessIncremental(control.id(), Optional.empty(),
                         ReadinessPlanner.Policy.comprehensive(), control, control.mode().isFastArchitecture());
@@ -1323,7 +1325,8 @@ public final class LocalAnalysisRunner implements AnalysisJobs.Runner {
             PartitionedGraphStore.MerklePublication merklePub;
             try (FileAnalysisWorkspace diskWorkspace = new FileAnalysisWorkspace(
                     intakeDirectory.resolve("analysis-work-" + control.id()));
-                 var abiIntake = new RepositoryIntake(intakeDirectory)) {
+                 var abiIntake = RepositoryConnections.openWritableIntake(intakeDirectory, control,
+                         RepositoryConnections.DEFAULT_ACQUISITION_LOCK_WAIT_MILLIS)) {
                 int aggregationWorkers = diskWorkspace.concurrentTables()
                         ? com.evolution.analysis.concurrent.BoundedTasks.automaticWorkers()
                         : 1;
