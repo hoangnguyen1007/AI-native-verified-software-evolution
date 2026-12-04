@@ -7,7 +7,7 @@ Spring-free HTTP workbench server, asynchronous analysis job orchestration, Grap
 From the repository root (JDK 21 required):
 
 ```powershell
-.\mvnw.cmd -B -ntp -pl backend -am package -DskipTests
+.\mvnw.cmd -B -ntp -pl .,backend -am package -DskipTests
 java -Xms512m -Xmx4g -jar backend/target/evo-workbench.jar --online
 ```
 

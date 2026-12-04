@@ -60,12 +60,16 @@
 }
 .evo-layer-pill:hover {
   border-color: var(--accent, #6366f1);
-  color: var(--text-1, #f8fafc);
+  color: var(--text);
+}
+[data-theme="light"] .evo-layer-pill:hover {
+  color: #0f172a;
+  background: rgba(15, 23, 42, 0.06);
 }
 .evo-layer-pill.is-active {
   background: color-mix(in srgb, var(--accent, #6366f1) 18%, transparent);
   border-color: var(--accent, #6366f1);
-  color: var(--text-1, #f8fafc);
+  color: var(--text);
 }
 .evo-layer-pill.is-drift.is-active {
   background: rgba(245, 158, 11, 0.2);

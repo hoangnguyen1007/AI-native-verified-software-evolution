@@ -583,8 +583,8 @@
     }, 'button primary');
 
     const shaInput = el('input', 'rs-input mono');
-    shaInput.value = meta?.headSha || meta?.commitSha || '0'.repeat(40);
-    shaInput.placeholder = '40-character Git commit SHA';
+    shaInput.value = meta?.headSha || meta?.commitSha || '';
+    shaInput.placeholder = '40-character Git commit SHA (required)';
     const refInput = el('input', 'rs-input mono');
     const selectedRef = window.EvoGitHubHub?.getSelectedRef?.(setupId) || meta?.defaultBranch || 'main';
     refInput.value = selectedRef.startsWith('refs/') ? selectedRef : `refs/heads/${selectedRef}`;
@@ -595,13 +595,19 @@
     confirmUpload.id = 'gh-sarif-upload-confirm';
 
     const uploadBtn = btn('Confirm & Upload SARIF to GitHub Code Scanning', async () => {
+      const sha = shaInput.value.trim();
+      if (!/^[0-9a-f]{40}$/i.test(sha) || /^0{40}$/.test(sha)) {
+        statusBox.replaceChildren(el('p', 'form-error', 'Enter a valid 40-character Git commit SHA (non-zero) before uploading SARIF.'));
+        shaInput.focus();
+        return;
+      }
       uploadBtn.disabled = true;
       statusBox.replaceChildren(el('p', 'small muted', 'Uploading gzipped SARIF to GitHub Code Scanning API…'));
       try {
         const res = await api(`/github/connections/${encodeURIComponent(setupId)}/code-scanning/sarif`, {
           graph: graphId,
           report: reportSel.value,
-          commitSha: shaInput.value.trim(),
+          commitSha: sha,
           ref: refInput.value.trim(),
           confirmedByUser: true
         }, signal, 'POST', 25000);

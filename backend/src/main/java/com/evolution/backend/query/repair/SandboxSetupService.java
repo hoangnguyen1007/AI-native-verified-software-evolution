@@ -404,6 +404,9 @@ public final class SandboxSetupService {
             throw new IllegalArgumentException("Invalid pythonExecutable");
         }
         String trimmed = py.strip();
+        if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) {
+            throw new IllegalArgumentException("Network or UNC paths are not allowed for pythonExecutable");
+        }
         if (multiUser) {
             if (trimmed.contains("/") || trimmed.contains("\\") || trimmed.contains(":")
                     || !MULTI_USER_PYTHON_ALLOWLIST.contains(trimmed.toLowerCase(Locale.ROOT))) {

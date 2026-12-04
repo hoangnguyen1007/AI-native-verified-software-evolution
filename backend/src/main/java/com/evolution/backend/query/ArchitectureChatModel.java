@@ -648,11 +648,22 @@ public final class ArchitectureChatModel {
     }
 
     private static Rejected mapException(LlmProviderAdapter.LlmException ex) {
+        String detail = ex.detail() == null ? "" : ex.detail();
         return switch (ex.code()) {
-            case BUSY -> new Rejected(Failure.CHAT_BUSY, ex.detail());
-            case RESOURCE_LIMIT -> new Rejected(Failure.CHAT_RESOURCE_LIMIT, ex.detail());
-            case INVALID_MODEL_OUTPUT -> new Rejected(Failure.CHAT_INVALID_MODEL_OUTPUT, ex.detail());
-            case PROVIDER_UNAVAILABLE, RATE_LIMITED, AUTH_FAILED -> new Rejected(Failure.CHAT_PROVIDER_UNAVAILABLE, ex.detail());
+            case BUSY -> new Rejected(Failure.CHAT_BUSY, detail);
+            case RESOURCE_LIMIT -> new Rejected(Failure.CHAT_RESOURCE_LIMIT, detail);
+            case INVALID_MODEL_OUTPUT -> new Rejected(Failure.CHAT_INVALID_MODEL_OUTPUT, detail);
+            case RATE_LIMITED -> {
+                String lower = detail.toLowerCase(Locale.ROOT);
+                String msg = lower.contains("rate limit") || lower.contains("too many requests") || lower.contains("429")
+                        ? detail
+                        : ("Rate limit exceeded by LLM provider" + (detail.isBlank() ? "." : ": " + detail));
+                yield new Rejected(Failure.CHAT_PROVIDER_UNAVAILABLE, msg);
+            }
+            case AUTH_FAILED -> new Rejected(Failure.CHAT_PROVIDER_UNAVAILABLE,
+                    detail.isBlank() ? "LLM provider authentication failed; check API key."
+                            : "LLM provider authentication failed; check API key. (" + detail + ")");
+            case PROVIDER_UNAVAILABLE -> new Rejected(Failure.CHAT_PROVIDER_UNAVAILABLE, detail);
         };
     }
 

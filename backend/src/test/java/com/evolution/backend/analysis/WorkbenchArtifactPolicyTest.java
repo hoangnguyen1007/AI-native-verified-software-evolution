@@ -27,7 +27,7 @@ class WorkbenchArtifactPolicyTest {
                 WorkbenchApiMain.JITPACK), defaultPolicy.remoteRepositories());
         assertEquals(4096, defaultPolicy.maxCoordinates());
         assertEquals(2_147_483_648L, defaultPolicy.maxTotalBytes());
-        assertEquals(8, defaultPolicy.maxConcurrentDownloads());
+        assertEquals(16, defaultPolicy.maxConcurrentDownloads());
         assertTrue(WorkbenchApiMain.artifactPolicy("offline").isEmpty());
         assertTrue(WorkbenchApiMain.artifactPolicy("none").isEmpty());
         assertEquals(2_147_483_648L, LocalAnalysisRunner.CACHE_ONLY.maxTotalBytes());

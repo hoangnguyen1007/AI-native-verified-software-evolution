@@ -1179,10 +1179,11 @@
 
       const scopeRow = el('div', 'evo-pat-scopes-row');
       scopeRow.append(el('span', 'small muted', 'Scopes:'));
+      const isViewerAccount = String(authMe?.user?.role || '').toUpperCase() === 'VIEWER';
       const scopeDefs = [
         ['mcp:read', 'mcp:read (IDE MCP tools & resources)', true],
         ['api:read', 'api:read (Read-only REST queries)', false],
-        ['api:write', 'api:write (Mutations & admin ops)', false]
+        ...(isViewerAccount ? [] : [['api:write', 'api:write (Mutations & admin ops)', false]])
       ];
       const scopeChecks = new Map();
       for (const [scopeKey, scopeDesc, checked] of scopeDefs) {
@@ -1342,7 +1343,7 @@
         append(el('div', 'gh-profile-id-meta'),
           append(el('div', 'gh-profile-name-row'),
             el('strong', '', m.displayName),
-            el('span', 'gh-role-pill' + (m.isAdmin ? ' is-admin' : ''), m.isAdmin ? 'Admin' : 'Member'),
+            el('span', 'gh-role-pill' + (m.isAdmin ? ' is-admin' : ''), m.isAdmin ? 'Admin' : (m.isViewer ? 'Viewer' : 'Member')),
             el('span', 'gh-auth-method-pill', authMethodBadge(u.authMethod))
           ),
           el('span', 'small muted', '@' + u.login + (u.email ? ' · ' + u.email : ''))
@@ -1514,7 +1515,7 @@
           const controls = el('div', 'gh-team-controls');
           const roleSel = el('select', 'gh-team-role-select');
           roleSel.setAttribute('aria-label', `Role for @${member.login}`);
-          for (const [val, txt] of [['ADMIN', 'Admin'], ['MEMBER', 'Member']]) {
+          for (const [val, txt] of [['ADMIN', 'Admin'], ['MEMBER', 'Member'], ['VIEWER', 'Viewer']]) {
             const opt = el('option', '', txt);
             opt.value = val;
             if (String(member.role || 'MEMBER').toUpperCase() === val) opt.selected = true;

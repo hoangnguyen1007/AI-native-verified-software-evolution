@@ -1084,3 +1084,33 @@ test('inputProblemMessage distinguishes JOURNAL_BUSY and remote Git failures fro
   assert.match(model.inputProblemMessage({ reason: 'ROOT_READ_FAILED', subject: 'REMOTE_HTTP_502' }), /HTTP 502/);
   assert.match(model.inputProblemMessage({ reason: 'ROOT_READ_FAILED', subject: '/tmp/repo' }), /permissions/i);
 });
+
+test('P0 UI helpers format Spring entity labels and WITHHELD score reasons clearly', () => {
+  assert.equal(model.label({ kind: 'ENDPOINT', httpMethod: 'get', route: '/owners/{ownerId}' }), 'GET /owners/{ownerId}');
+  assert.equal(model.label({ kind: 'BEAN_PRODUCER', beanName: 'vetRepository', targetType: 'com.acme.VetRepository' }), 'vetRepository (VetRepository)');
+  assert.equal(model.label({ kind: 'INJECTION_USE', ownerType: 'com.acme.OwnerController', fieldName: 'owners' }), 'OwnerController.owners');
+
+  assert.match(model.formatScoreReason('CROSS_SERVICE_STATIC_CANDIDATE_TOPOLOGY_INCLUDED'), /static candidates/i);
+  assert.match(model.formatScoreReason('REQUIRED_EVIDENCE_BELOW_CONFIDENCE_FLOOR'), /confidence floor/i);
+  assert.equal(model.formatScoreReason('CUSTOM_NEW_REASON'), 'Custom new reason');
+});
+
+test('P1 helpers: safeRandomId fallback, online apiError wording, and Evolution snapshot repo labels', () => {
+  const id1 = model.safeRandomId();
+  const id2 = model.safeRandomId();
+  assert.ok(typeof id1 === 'string' && id1.length >= 16);
+  assert.notEqual(id1, id2);
+
+  assert.doesNotMatch(model.apiError('REMOTE_TIMEOUT', '', true), /local checkout/i);
+  assert.match(model.apiError('REMOTE_TIMEOUT', '', false), /local checkout/i);
+
+  const Wave3 = require('../../main/resources/web/wave3-workbench.js');
+  const groups = Wave3.buildSnapshotGroups([{
+    id: 'job-1',
+    setup: 's1',
+    submittedAt: '2026-12-03T10:00:00Z',
+    result: { graph: 'sha256:2222222222222222', scoreV2: 91.2 }
+  }], [{ id: 's1', repository: 'https://github.com/DescartesResearch/TeaStore.git' }]);
+  assert.match(groups[0].items[0].label, /^DescartesResearch\/TeaStore\b/);
+  assert.match(groups[0].items[0].label, /Score 91\.2/);
+});

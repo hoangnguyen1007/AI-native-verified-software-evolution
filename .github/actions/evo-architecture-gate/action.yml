@@ -89,6 +89,7 @@ runs:
             -e EVO_ONLINE_MODE=true \
             -e EVO_BIND_HOST=0.0.0.0 \
             -e EVO_PORT=8080 \
+            -e EVO_GITHUB_ALLOW_HOST_TOKEN=true \
             -e EVO_GITHUB_TOKEN="${GITHUB_TOKEN:-}" \
             "$INPUT_IMAGE")
           EVO_URL="http://127.0.0.1:8080"

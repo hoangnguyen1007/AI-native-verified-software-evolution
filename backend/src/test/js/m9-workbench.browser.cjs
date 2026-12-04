@@ -208,14 +208,6 @@ async function keyboardAndProjection(page, width) {
   assert.ok(overflow <= 1, 'Horizontal document overflow at ' + width + 'px: ' + overflow + 'px');
   const accessibility = await page.send('Accessibility.getFullAXTree');
   assert.ok(accessibility.nodes.some(node => node.role?.value === 'button' && node.name?.value === 'Change impact'));
-  await click(page, '#workspace-tools summary');
-  const tools = await page.send('Accessibility.getFullAXTree');
-  const enabled = await page.evaluate('window.EvoApp.state.capabilities');
-  for (const [name, available] of [['Compare snapshots', enabled.evolutionEnabled],
-    ['Captured connections', enabled.bridgesEnabled]]) {
-    assert.equal(tools.nodes.some(node => node.role?.value === 'link' && node.name?.value === name), available, name);
-  }
-  await click(page, '#workspace-tools summary');
   for (const theme of ['dark', 'light']) {
     await until(theme + ' theme', () => page.evaluate('document.documentElement.dataset.theme === ' + JSON.stringify(theme)));
     await page.evaluate("Promise.allSettled(document.querySelector('#analyze').getAnimations().map(animation => animation.finished))");

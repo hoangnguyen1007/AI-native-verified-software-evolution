@@ -260,14 +260,17 @@
       const ts = job.submittedAt ? new Date(job.submittedAt).toISOString().replace('T', ' ').slice(0, 16) : 'snapshot';
       const rev = job.revision != null ? `r${job.revision}` : '';
       const rawScore = job.result?.scoreV2 ?? job.result?.score ?? job.result?.architectureScore;
-      const scoreVal = rawScore != null ? ` · Score ${Number(rawScore).toFixed(1)}` : '';
+      const scoreVal = rawScore != null ? `Score ${Number(rawScore).toFixed(1)}` : '';
+      const cleanRepo = String(repoLabel || '').replace(/\.git$/i, '').replace(/\/+$/, '');
+      const parts = cleanRepo.split('/').filter(Boolean);
+      const shortRepo = parts.length >= 2 ? parts.slice(-2).join('/') : (parts[0] || setupId);
       groupsMap.get(repoLabel).items.push({
         jobId: job.id,
         setupId,
         repository: repoLabel,
         graph: job.result.graph,
         submittedAt: job.submittedAt || '',
-        label: [ts, rev, shortSha(job.result.graph) + scoreVal].filter(Boolean).join(' · ')
+        label: [shortRepo, ts, rev, shortSha(job.result.graph), scoreVal].filter(Boolean).join(' · ')
       });
     }
     return [...groupsMap.values()];
@@ -699,13 +702,16 @@
   // Upgrade #4: Offline Pure-SVG Multi-Snapshot Trend Chart
   // -------------------------------------------------------------------------
 
-  function renderArchitectureTrendCard(jobs) {
+  function renderArchitectureTrendCard(jobs, repoName = '') {
     const points = extractTrendPoints(jobs);
     const cardNode = el('section', 'evo-trend-card');
+    const cleanRepo = String(repoName || '').trim().replace(/\.git$/i, '').replace(/\/+$/, '');
+    const parts = cleanRepo.split('/').filter(Boolean);
+    const shortRepo = parts.length >= 2 ? parts.slice(-2).join('/') : (parts[0] || cleanRepo);
     cardNode.append(
       append(el('div', 'evo-w3-head'),
         el('h3', 'evo-w3-title', 'Multi-Snapshot Architecture Trend (Offline SVG)'),
-        el('span', 'badge', `${points.length} snapshot(s)`))
+        el('span', 'badge', shortRepo ? `${shortRepo} · ${points.length} snapshot(s)` : `${points.length} snapshot(s)`))
     );
     if (!points.length) {
       cardNode.append(el('p', 'small muted', 'Run at least 2 analyses on this workspace to visualize Score v2 & CapabilityGap trajectories.'));

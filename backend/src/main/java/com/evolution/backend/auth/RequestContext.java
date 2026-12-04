@@ -31,12 +31,18 @@ public final class RequestContext {
 
     private static final ThreadLocal<ActiveRequest> CURRENT = new ThreadLocal<>();
     private static final ThreadLocal<String> SERVER_ORIGIN = new ThreadLocal<>();
+    private static final ThreadLocal<String> OAUTH_NONCE = new ThreadLocal<>();
 
     private RequestContext() {
     }
 
     public static Optional<ActiveRequest> current() {
         return Optional.ofNullable(CURRENT.get());
+    }
+
+    public static Optional<String> currentOAuthNonce() {
+        String nonce = OAUTH_NONCE.get();
+        return (nonce == null || nonce.isBlank()) ? Optional.empty() : Optional.of(nonce);
     }
 
     public static String currentServerOrigin() {
@@ -72,13 +78,18 @@ public final class RequestContext {
     }
 
     public static <T> T runWith(ActiveRequest context, Supplier<T> action) {
-        return runWith(context, null, action);
+        return runWith(context, null, null, action);
     }
 
     public static <T> T runWith(ActiveRequest context, String serverOrigin, Supplier<T> action) {
+        return runWith(context, serverOrigin, null, action);
+    }
+
+    public static <T> T runWith(ActiveRequest context, String serverOrigin, String oauthNonce, Supplier<T> action) {
         Objects.requireNonNull(action, "action");
         ActiveRequest previous = CURRENT.get();
         String previousOrigin = SERVER_ORIGIN.get();
+        String previousNonce = OAUTH_NONCE.get();
         if (context == null) {
             CURRENT.remove();
         } else {
@@ -88,6 +99,11 @@ public final class RequestContext {
             SERVER_ORIGIN.remove();
         } else {
             SERVER_ORIGIN.set(serverOrigin.strip());
+        }
+        if (oauthNonce == null || oauthNonce.isBlank()) {
+            OAUTH_NONCE.remove();
+        } else {
+            OAUTH_NONCE.set(oauthNonce.strip());
         }
         try {
             return action.get();
@@ -101,6 +117,11 @@ public final class RequestContext {
                 SERVER_ORIGIN.remove();
             } else {
                 SERVER_ORIGIN.set(previousOrigin);
+            }
+            if (previousNonce == null) {
+                OAUTH_NONCE.remove();
+            } else {
+                OAUTH_NONCE.set(previousNonce);
             }
         }
     }

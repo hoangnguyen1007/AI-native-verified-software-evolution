@@ -17,7 +17,7 @@ public final class ChatCompletions {
     public record Settings(int requestBytes, int outputTokens, String tokenParameter, boolean jsonMode, Duration timeout) {
         public Settings {
             if (requestBytes < 16 * 1024 || requestBytes > 8 * 1024 * 1024 || outputTokens < 256 || outputTokens > 65_536
-                    || !java.util.Set.of("max_tokens", "max_completion_tokens").contains(tokenParameter))
+                    || !java.util.Set.of("max_tokens", "max_completion_tokens", "maxOutputTokens").contains(tokenParameter))
                 throw new IllegalArgumentException("Invalid Chat Completions limits or token parameter");
         }
 

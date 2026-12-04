@@ -7,14 +7,14 @@ Terminal command palette and scriptable CLI for Evo.
 From the repository root (JDK 21 required):
 
 ```powershell
-.\mvnw.cmd -B -ntp -pl cli -am package -DskipTests
+.\mvnw.cmd -B -ntp -pl .,cli -am package -DskipTests
 .\evo.cmd --lang vi
 ```
 
 On POSIX shells:
 
 ```sh
-./mvnw -B -ntp -pl cli -am package -DskipTests
+./mvnw -B -ntp -pl .,cli -am package -DskipTests
 ./evo --lang en
 ```
 

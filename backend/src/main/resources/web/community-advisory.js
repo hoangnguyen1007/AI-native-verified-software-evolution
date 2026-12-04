@@ -177,6 +177,8 @@
       const superLabel = collapsed
         ? `${c.label} (${count}) · ${cohPct}%` + (driftCount > 0 ? ` · ${driftCount} drift` : '')
         : `${c.label} (${count} members · ${cohPct}% cohesion)`;
+      const calcWidth = (text, minW) => Math.min(250, Math.max(minW, Math.round(String(text || '').length * 7.6 + 28)));
+      const superWidth = collapsed ? calcWidth(superLabel, 160) : 160;
       visibleNodes.push({
         data: {
           ...c,
@@ -184,7 +186,8 @@
           fullLabel: c.label,
           isSuperNode: collapsed,
           communityCollapsed: collapsed,
-          nodeWidth: collapsed ? Math.min(240, 130 + String(superLabel).length * 4) : 140,
+          nodeWidth: superWidth,
+          textMaxWidth: Math.max(120, superWidth - 18),
           memberCount: count,
           cohesion: props.cohesion,
           dominantPackage: props.dominantPackage || '',
@@ -200,6 +203,7 @@
       const collapsed = collapsedSet.has(externalCompound.id);
       const count = externalCompound.properties?.memberCount ?? leaves.filter(l => l.parent === externalCompound.id).length;
       const extLabel = `${externalCompound.label || 'External Dependencies'} (${count})`;
+      const extWidth = collapsed ? Math.min(250, Math.max(160, Math.round(String(extLabel).length * 7.6 + 28))) : 160;
       visibleNodes.push({
         data: {
           ...externalCompound,
@@ -209,7 +213,8 @@
           externalGroup: true,
           isSuperNode: collapsed,
           communityCollapsed: collapsed,
-          nodeWidth: collapsed ? Math.min(240, 130 + String(extLabel).length * 4) : 140,
+          nodeWidth: extWidth,
+          textMaxWidth: Math.max(120, extWidth - 18),
           memberCount: count
         }
       });
@@ -227,12 +232,15 @@
       perCommRendered.set(parentId || '', seen + 1);
       includedLeafIds.add(leaf.id);
       const deg = degreeMap.get(leaf.id) || 0;
+      const leafLabel = labelFn(leaf);
+      const leafWidth = Math.min(240, Math.max(96 + Math.min(24, deg * 2), Math.round(String(leafLabel || '').length * 7.6 + 26)));
       visibleNodes.push({
         data: {
           ...leaf,
-          label: labelFn(leaf),
+          label: leafLabel,
           fullLabel: fullLabelFn(leaf),
-          nodeWidth: Math.min(152, 88 + deg * 4),
+          nodeWidth: leafWidth,
+          textMaxWidth: Math.max(76, leafWidth - 16),
           parent: parentId && containerById.has(parentId) ? parentId : undefined,
           activationStatus: leaf.properties?.activationStatus,
           external: Boolean(leaf.origin && leaf.origin !== 'PROJECT'),

@@ -1486,7 +1486,7 @@ pre code {
   background: var(--bg);
   position: sticky;
   top: 0;
-  z-index: 10;
+  z-index: 500;
   flex-shrink: 0;
 }
 
@@ -6609,11 +6609,60 @@ dialog#disconnect-dialog {
   padding-inline: 8px;
 }
 
+.graph-controls-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--wb-rule);
+}
+
+.graph-controls-strip .graph-filter-chips {
+  margin-bottom: 0;
+}
+
+.graph-controls-strip .evo-layer-pills {
+  margin-top: 0;
+}
+
 .dependency-map .graph-canvas {
   height: clamp(320px, 58vh, 680px);
   border: 0;
   border-radius: 0;
   background: radial-gradient(circle, var(--map-grid) 1px, transparent 1.3px) 0 0 / 17px 17px, var(--map-paper);
+}
+
+@media (max-height: 780px), (max-width: 1366px) {
+  .workbench-page .analysis-toolbar {
+    gap: 6px !important;
+    padding: 0 0 8px !important;
+  }
+  .workbench-page .context-bar {
+    padding: 0 0 6px;
+  }
+  .repo-header {
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+  }
+  .view-links {
+    margin-bottom: 6px;
+  }
+  .graph-query-controls {
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .graph-stage-controls {
+    padding: 6px 10px;
+  }
+  .graph-controls-strip {
+    padding: 5px 8px;
+    gap: 4px 8px;
+  }
+  .dependency-map .graph-canvas {
+    min-height: 300px;
+    height: clamp(300px, 52vh, 520px);
+  }
 }
 
 .dependency-map .map-legend {
@@ -9264,7 +9313,10 @@ dialog.command-palette::backdrop {
   top: calc(100% + 8px);
   left: 0;
   z-index: 420;
-  width: min(390px, calc(100vw - 24px));
+  width: min(420px, calc(100vw - 24px));
+  max-width: min(420px, calc(100vw - 24px));
+  box-sizing: border-box;
+  overflow: hidden;
   padding: 7px;
   border-radius: 14px;
   background: var(--ux-surface);
@@ -9368,6 +9420,9 @@ dialog.command-palette::backdrop {
   align-items: center;
   gap: 10px;
   min-height: 40px;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
   padding: 6px 10px 6px 8px;
   border-radius: 9px;
   cursor: pointer;
@@ -9392,7 +9447,12 @@ dialog.command-palette::backdrop {
 }
 
 .evo-u430 .u430-o .u430-av {
+  flex: none;
   min-width: 44px;
+  max-width: 72px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   height: 22px;
   border-radius: 6px;
   font-size: 9.5px;
@@ -10007,4 +10067,40 @@ dialog.command-palette::backdrop {
   color: var(--text);
   font-size: 12.5px;
   line-height: 1.45;
+}
+
+.welcome-quick-open {
+  margin-top: 20px;
+  width: min(680px, 100%);
+  text-align: left;
+}
+.welcome-quick-open-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+.welcome-quick-open-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 8px;
+}
+.welcome-quick-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-mid);
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.welcome-quick-card:hover {
+  border-color: var(--accent);
+  background: var(--surface-2);
 }

@@ -1090,6 +1090,11 @@ final class Extraction {
             return assembled;
         }
 
+        if (prevEntry.hasPassiveStubs()) {
+            incrementalStats = ModuleIncrementalCache.IncrementalStats.cold(0, "previous-passive-stubs");
+            return Optional.empty();
+        }
+
         // 4. CASE A (Early Cutoff) & CASE B (Unbounded Fixpoint +
         // LazySkeletonTypeSolver)
         // Parse ONLY changedOrAddedInputs first!
@@ -1619,7 +1624,8 @@ final class Extraction {
 
         ModuleIncrementalCache.put(new ModuleIncrementalCache.ModuleEntry(
                 moduleContextKey, Set.of(), Map.copyOf(nextUnitEntries), Map.copyOf(nextReactorAbis), false,
-                nextRecoverySignatures, prevEntry.hasPassiveStubs(), prevEntry.passiveStubFqns()));
+                nextRecoverySignatures, prevEntry.hasPassiveStubs(), prevEntry.passiveStubFqns(),
+                prevEntry.passiveStubCount(), prevEntry.passiveStubGenerators()));
         progress.onModuleCompleted(
                 request.module().value(),
                 request.sourceSet().name(),

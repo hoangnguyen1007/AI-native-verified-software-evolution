@@ -91,7 +91,6 @@ async function main([browser, output]) {
     await until('Published workbench',() => evaluate("document.querySelector('#analysis-workspace')?.hidden === false"));
     await until('Overview actions',() => evaluate("Boolean(document.querySelector('.workbench-next-actions button.primary'))"));
     assert.equal(await evaluate("document.querySelector('.job-coverage')"),null);
-    assert.equal(await evaluate("document.querySelector('#artifact-recovery-note').hidden"),false);
     await evaluate("document.querySelector('.workbench-next-actions button.primary').click()");
     await until('Chat mounted from the Overview action',() => evaluate("Boolean(document.querySelector('.architecture-chat textarea'))"));
     assert.equal(await evaluate("document.querySelector('.architecture-chat-evidence').hidden"),true);

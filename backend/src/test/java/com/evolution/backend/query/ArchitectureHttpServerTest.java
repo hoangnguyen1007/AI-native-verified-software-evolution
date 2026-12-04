@@ -120,7 +120,7 @@ class ArchitectureHttpServerTest {
             assertFalse(index.body().contains("fonts.googleapis.com"));
             assertFalse(index.body().contains("cytoscape-3.30.2.min.js"));
             for (var asset : List.of("/styles.css","/app.js","/model.js","/architecture-chat.js","/architecture-chat.css",
-                    "/vendor/cytoscape-3.30.2.min.js")) {
+                    "/onboarding-tour.js","/onboarding-tour.css","/vendor/cytoscape-3.30.2.min.js")) {
                 assertEquals(200,send(server,"GET",asset,null,"").statusCode(),asset);
                 var head=send(server,"HEAD",asset,null,""); assertEquals(200,head.statusCode()); assertTrue(head.body().isEmpty());
             }
@@ -402,6 +402,186 @@ class ArchitectureHttpServerTest {
             socket.getOutputStream().flush();
             return new String(socket.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         }
+    }
+
+    @Test void onlineModeHardeningAndRedosAndGeminiStartupWorkSafely(@org.junit.jupiter.api.io.TempDir java.nio.file.Path tmpDir) throws Exception {
+        // 1. GeminiNativeAdapter must build ArchitectureChatModel without throwing IllegalArgumentException
+        var geminiEnv = Map.of(
+                "EVO_ARCH_CHAT_PROVIDER", "gemini",
+                "EVO_ARCH_CHAT_ENDPOINT", "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash",
+                "EVO_ARCH_CHAT_MODEL", "gemini-2.5-flash",
+                "EVO_ARCH_CHAT_API_KEY", "AIza-test-dummy-key",
+                "EVO_ARCH_CHAT_ALLOW_REMOTE", "true");
+        var geminiRegistry = com.evolution.backend.query.llm.LlmConfigRegistry.fromLookups(
+                k -> null, geminiEnv::get);
+        var geminiApi = ArchitectureQueryApi.withLlmRegistry(
+                new ArchitectureQueryApi(new QueryFixture().store(), new PublishedReports(), ApiLimits.defaults()),
+                geminiRegistry);
+        assertNotNull(geminiApi);
+
+        // 2. CapturedFileIndex ReDoS guard aborts catastrophic backtracking cleanly
+        var repo = com.evolution.analysis.contract.identity.RepositoryIdentity.fromCanonicalCoordinate("https://example.test/redos.git");
+        var snap = com.evolution.analysis.contract.identity.SnapshotIdentity.from(repo, ContentDigest.sha256Utf8("redos-snap"));
+        var snapEv = com.evolution.analysis.graph.GraphEvidence.capture("repository.snapshot", Map.of("snapshot", snap));
+        byte[] evilBytes = ("a".repeat(160) + "!").getBytes(StandardCharsets.UTF_8);
+        var fileEv = com.evolution.analysis.graph.GraphEvidence.capture("source.bytes", Map.of(
+                "document", Map.of("path", "src/Evil.java", "contentDigest", ContentDigest.sha256(evilBytes).value()),
+                "size", evilBytes.length,
+                "bytesBase64", Base64.getEncoder().encodeToString(evilBytes)));
+        var srcGraph = new KnowledgeGraph(snap,
+                List.of(new KnowledgeGraph.Context(snap.value(), snap, Optional.empty(), snapEv.identity())),
+                List.of(new KnowledgeGraph.Node(KnowledgeGraph.derivedIdentity("source-doc", List.of("src/Evil.java")),
+                        snap.value(), "SOURCE_DOCUMENT", List.of(fileEv.identity()))),
+                List.of(),
+                List.of(snapEv, fileEv));
+        var index = CapturedFileIndex.forGraph(srcGraph);
+        var searchRes = index.search(srcGraph, "(a+a+)+b", true, null, null, 10,
+                () -> com.evolution.analysis.query.ArchitectureQuery.StopReason.NONE);
+        assertTrue(searchRes.truncated(), "Catastrophic backtracking regex must hit op budget and truncate cleanly");
+        assertTrue(searchRes.matches().isEmpty());
+
+        // 3. --online mode security hardening: blocks sandbox, strips /mcp/setup paths, requires auth on /mcp,
+        //    blocks anonymous /auth/github/setup, and assigns MEMBER (not ADMIN) to first web registrant.
+        var store = new InMemoryGraphStore();
+        var reports = new PublishedReports();
+        var jobs = new com.evolution.backend.analysis.AnalysisJobs(
+                List.of(), store, reports, new com.evolution.backend.analysis.AnalysisJobs.Limits(1, 1, 4, 30_000, 100));
+        var onlineConns = new com.evolution.backend.analysis.RepositoryConnections(
+                jobs, java.nio.file.Path.of(System.getProperty("java.home")), 21,
+                tmpDir.resolve("m2"), tmpDir.resolve("state"), Optional.empty(),
+                "git", new com.evolution.analysis.filesystem.GitHostPolicy(), Optional.empty(), true);
+        try (var accountStore = new com.evolution.backend.auth.UserAccountStore(tmpDir.resolve("accounts.db"));
+             var sessionStore = new com.evolution.backend.auth.UserSessionStore()) {
+            var oauthCfg = new com.evolution.backend.auth.GitHubOAuthService.Config(
+                    false, "", "", "github.com",
+                    com.evolution.backend.auth.GitHubOAuthService.DEFAULT_SCOPES, false,
+                    Optional.empty(), Optional.empty(), Optional.empty());
+            var tokenBroker = new com.evolution.backend.github.GitHubTokenBroker(k -> null, h -> Optional.empty());
+            com.evolution.backend.github.GitHubRestClient.Transport noopTransport =
+                    (uri, method, headers, body, cancelled) -> new com.evolution.backend.github.GitHubRestClient.RawResponse(404, Map.of(), new byte[0]);
+            var rest = new com.evolution.backend.github.GitHubRestClient(
+                    tokenBroker, noopTransport, URI.create("https://api.github.com"));
+            var oauth = new com.evolution.backend.auth.GitHubOAuthService(
+                    oauthCfg, sessionStore, noopTransport, null, accountStore);
+            var authApi = new com.evolution.backend.auth.AuthHttpApi(oauth, rest, ApiLimits.defaults())
+                    .withOnlineMode(true);
+            var onlineApi = ArchitectureQueryApi.withAuth(
+                    new ArchitectureQueryApi(store, reports, ApiLimits.defaults(), jobs, onlineConns), authApi);
+
+            try (var server = new ArchitectureHttpServer(onlineApi, 0)) {
+                server.start();
+
+                var htmlResp = send(server, "GET", "/", null, "");
+                assertEquals(200, htmlResp.statusCode());
+                assertEquals("no-cache", htmlResp.headers().firstValue("Cache-Control").orElse(""));
+
+                var sandboxGet = send(server, "GET", "/api/v1/repairs/sandbox/setup", null, "");
+                assertEquals(403, sandboxGet.statusCode(), sandboxGet.body());
+                assertTrue(sandboxGet.body().contains("ONLINE_MODE_FORBIDDEN"), sandboxGet.body());
+
+                var sandboxProbe = send(server, "POST", "/api/v1/repairs/sandbox/probe", "application/json", "{}");
+                assertEquals(403, sandboxProbe.statusCode(), sandboxProbe.body());
+                assertTrue(sandboxProbe.body().contains("ONLINE_MODE_FORBIDDEN"), sandboxProbe.body());
+
+                var applyPreview = send(server, "POST",
+                        "/api/v1/repairs/sha256:0000000000000000000000000000000000000000000000000000000000000000/apply/preview",
+                        "application/json", "{}");
+                assertEquals(403, applyPreview.statusCode(), applyPreview.body());
+                assertTrue(applyPreview.body().contains("ONLINE_MODE_FORBIDDEN"), applyPreview.body());
+
+                var applyConfirm = send(server, "POST",
+                        "/api/v1/repairs/sha256:0000000000000000000000000000000000000000000000000000000000000000/apply/confirm",
+                        "application/json", "{}");
+                assertEquals(403, applyConfirm.statusCode(), applyConfirm.body());
+                assertTrue(applyConfirm.body().contains("ONLINE_MODE_FORBIDDEN"), applyConfirm.body());
+
+                var mcpSetup = send(server, "GET", "/api/v1/mcp/setup", null, "");
+                assertEquals(200, mcpSetup.statusCode(), mcpSetup.body());
+                assertFalse(mcpSetup.body().contains("resolvedJarPath"), mcpSetup.body());
+                assertFalse(mcpSetup.body().contains("storeDir"), mcpSetup.body());
+                assertFalse(mcpSetup.body().contains("\"stdio\""), mcpSetup.body());
+
+                var unauthMcp = send(server, "POST", "/mcp", "application/json",
+                        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
+                        "Accept", "application/json, text/event-stream");
+                assertEquals(401, unauthMcp.statusCode(), unauthMcp.body());
+
+                var anonGhSetup = send(server, "POST", "/api/v1/auth/github/setup", "application/json",
+                        "{\"clientId\":\"abc\"}");
+                assertEquals(401, anonGhSetup.statusCode(), anonGhSetup.body());
+
+                var unauthScip = send(server, "POST",
+                        "/api/v1/graphs/sha256:0000000000000000000000000000000000000000000000000000000000000000/scip/ingest",
+                        "application/json", "{}");
+                assertEquals(401, unauthScip.statusCode(), unauthScip.body());
+                assertTrue(unauthScip.body().contains("AUTH_REQUIRED"), unauthScip.body());
+
+                var firstReg = send(server, "POST", "/api/v1/auth/register", "application/json",
+                        "{\"email\":\"visitor@example.com\",\"password\":\"Str0ngDemoPass!\"}");
+                assertEquals(201, firstReg.statusCode(), firstReg.body());
+                assertTrue(firstReg.body().contains("\"role\":\"MEMBER\""), firstReg.body());
+                assertFalse(firstReg.body().contains("\"role\":\"ADMIN\""), firstReg.body());
+            }
+        } finally {
+            jobs.close();
+        }
+    }
+
+    @Test void p1CiWorkflowMcpPromptAndTimeoutResilienceGuardWorkCorrectly() {
+        var wf = com.evolution.backend.github.GitHubCiWorkflowGenerator.generate(null, "main", true, 80);
+        assertTrue(wf.yaml().contains("scan ."), wf.yaml());
+        assertTrue(wf.yaml().contains("arch-score --json"), wf.yaml());
+        assertTrue(wf.yaml().contains("export sarif --out .evo-out/evo-architecture.sarif"), wf.yaml());
+        assertFalse(wf.yaml().contains("--source "), wf.yaml());
+        assertFalse(wf.yaml().contains("--sarif-out"), wf.yaml());
+
+        var prompt = com.evolution.backend.query.mcp.McpToolDispatcher.getPrompt(
+                Map.of("name", "audit-pr-cascading-risk"));
+        assertTrue(String.valueOf(prompt).contains("get_architecture_score"), String.valueOf(prompt));
+
+        var repo = com.evolution.analysis.contract.identity.RepositoryIdentity.fromCanonicalCoordinate("https://example.test/timeout.git");
+        var docId = com.evolution.analysis.contract.identity.SourceDocumentIdentity.from(repo, "src/Svc.java");
+        var d = ContentDigest.sha256Utf8("svc");
+
+        String safeOptionalAndThreadLocal = """
+                package com.acme;
+                import java.util.Optional;
+                public class Svc {
+                    private final ThreadLocal<String> tl = new ThreadLocal<>();
+                    public String read(Optional<String> opt) {
+                        String a = opt.get();
+                        String b = tl.get();
+                        return a + b;
+                    }
+                }
+                """;
+        var safeFile = new RepairSource.File("src/Svc.java", d, d, safeOptionalAndThreadLocal, true, ".",
+                com.evolution.analysis.contract.source.SourceClassification.MAIN, List.of(new FindingDiagnosis.Citation(d, "ctx", d, "src", "src/Svc.java",
+                new com.evolution.analysis.contract.source.SourceSpan(docId, 5, 1, 9, 5), d)));
+        var safeOut = JavaRepairRecipes.candidates(
+                JavaRepairRecipes.Recipe.FAIL_CLOSE_ADD_TIMEOUT_RESILIENCE,
+                safeFile,
+                JavaRepairSyntax.parse(safeOptionalAndThreadLocal, JavaRepairSyntax.defaultProfile()));
+        assertTrue(safeOut.isEmpty(), "Optional.get() and ThreadLocal.get() must never become timed Future.get(): " + safeOut);
+
+        String futureCode = """
+                package com.acme;
+                import java.util.concurrent.CompletableFuture;
+                public class Svc {
+                    public String fetch(CompletableFuture<String> future) throws Exception {
+                        return future.get();
+                    }
+                }
+                """;
+        var futureFile = new RepairSource.File("src/Svc.java", d, d, futureCode, true, ".",
+                com.evolution.analysis.contract.source.SourceClassification.MAIN, List.of(new FindingDiagnosis.Citation(d, "ctx", d, "src", "src/Svc.java",
+                new com.evolution.analysis.contract.source.SourceSpan(docId, 4, 1, 6, 5), d)));
+        var futureOut = JavaRepairRecipes.candidates(
+                JavaRepairRecipes.Recipe.FAIL_CLOSE_ADD_TIMEOUT_RESILIENCE,
+                futureFile,
+                JavaRepairSyntax.parse(futureCode, JavaRepairSyntax.defaultProfile()));
+        assertFalse(futureOut.isEmpty(), "CompletableFuture.get() must receive bounded timeout");
+        assertTrue(futureOut.getFirst().contains("future.get(3L, TimeUnit.SECONDS)"), futureOut.getFirst());
     }
 
     private static String rawHttpGet(int port, String path, String headers) throws Exception {

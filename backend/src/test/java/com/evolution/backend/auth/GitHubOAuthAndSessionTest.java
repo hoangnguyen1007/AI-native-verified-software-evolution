@@ -657,6 +657,24 @@ class GitHubOAuthAndSessionTest {
         assertTrue(cfg.oauthWebEnabled());
     }
 
+    @Test
+    void userAccountStoreCapsSqlLiteReaderPoolAcrossVirtualThreads(@org.junit.jupiter.api.io.TempDir Path tmpDir) throws Exception {
+        try (var accounts = new UserAccountStore(tmpDir.resolve("vt-accounts.db"))) {
+            accounts.register("alice@example.com", java.util.Optional.of("alice"), java.util.Optional.of("Alice"), "Str0ngPass!1".toCharArray(), false);
+            try (var exec = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+                var futures = new java.util.ArrayList<java.util.concurrent.Future<Boolean>>();
+                for (int i = 0; i < 40; i++) {
+                    futures.add(exec.submit(() -> accounts.hasRegisteredUsers() && accounts.listUsers().size() == 1));
+                }
+                for (var f : futures) {
+                    assertTrue(f.get());
+                }
+            }
+            assertTrue(accounts.openReaderConnectionCount() <= 8,
+                    "Bounded reader pool must cap SQLite connections across virtual threads, saw " + accounts.openReaderConnectionCount());
+        }
+    }
+
     private static String extractDataString(String json, String field) {
         var root = GraphJson.object(GraphJson.read(json, GraphJson.Limits.defaults()));
         var data = GraphJson.object(root.get("data"));

@@ -178,7 +178,7 @@
       return api(path, body, signal, method, timeoutMillis, true);
     }
     if (!response.ok || envelope.error) {
-      throw Object.assign(new Error(envelope.error?.message || M.apiError(envelope.error?.code) || `Server error (${response.status}).`),
+      throw Object.assign(new Error(envelope.error?.message || M.apiError(envelope.error?.code, '', isOnlineOnlyMode()) || `Server error (${response.status}).`),
         { code: envelope.error?.code, status: response.status, supersededBy: envelope.error?.supersededBy || envelope.supersededBy || null });
     }
     return envelope.data;
@@ -235,7 +235,9 @@
     return Boolean(state.capabilities?.onlineMode || state.capabilities?.localCheckoutAllowed === false);
   }
   function syncOnlineModeUi() {
-    if (!isOnlineOnlyMode()) return;
+    const online = isOnlineOnlyMode();
+    document.body.dataset.onlineMode = online ? 'true' : 'false';
+    if (!online) return;
     $('connection-status').textContent = 'Online server connected';
     const tabManual = $('connect-tab-manual');
     if (tabManual) tabManual.textContent = 'Git / GitHub URL';
@@ -245,6 +247,26 @@
     if (sourceHelp) sourceHelp.textContent = 'Public or private GitHub URL, owner/repo, or PR URL. Source is acquired online and never executed on the host.';
     const firstPillar = document.querySelector('#welcome .welcome-pillar');
     if (firstPillar) firstPillar.textContent = 'Online GitHub & HTTPS Git';
+  }
+  function renderWelcomeQuickOpen() {
+    $('welcome-quick-open')?.remove();
+    if (!state.setups?.length || document.body.classList.contains('auth-gate-active')) return;
+    const wrap = el('section', 'welcome-quick-open');
+    wrap.id = 'welcome-quick-open';
+    wrap.setAttribute('aria-label', 'Connected workspaces');
+    wrap.append(el('h3', 'welcome-quick-open-title', `Ready workspaces (${state.setups.length})`));
+    const grid = el('div', 'welcome-quick-open-grid');
+    for (const s of state.setups.slice(0, 6)) {
+      const latest = state.jobs.find(j => j.setup === s.id && j.result?.graph) || state.jobs.find(j => j.setup === s.id);
+      const statusTxt = latest?.result?.graph
+        ? (latest.submittedAt ? `Analyzed · ${new Date(latest.submittedAt).toLocaleDateString()}` : 'Analyzed')
+        : (latest ? latest.state : 'Ready to analyze');
+      const cardBtn = btn('', () => safe(() => selectRepo(s.id)), 'welcome-quick-card');
+      cardBtn.append(el('strong', '', repoLabel(s.id)), el('span', 'small muted', statusTxt));
+      grid.append(cardBtn);
+    }
+    wrap.append(grid);
+    $('welcome')?.append(wrap);
   }
   function showRepositoryPrompt() {
     window.EvoGitHubAuth?.clearInlineAuthGate?.($('welcome'));
@@ -257,11 +279,14 @@
     $('welcome').querySelector('p').textContent = 'See how your code fits together and what needs attention.';
     syncOnlineModeUi();
     const connectBtn = $('welcome').querySelector('button[data-action=connect]');
-    if (connectBtn) connectBtn.hidden = false;
+    const viewerReadOnly = Boolean(window.EvoGitHubAuth?.isViewer?.());
+    if (connectBtn) connectBtn.hidden = viewerReadOnly;
     const signInCta = $('welcome-github-signin');
     if (signInCta) signInCta.hidden = true;
+    renderWelcomeQuickOpen();
   }
   function showMultiUserSignInPrompt() {
+    $('welcome-quick-open')?.remove();
     $('repository-title').textContent = 'Sign in to your workspace';
     $('repository-description').textContent = 'Multi-user mode is active. Sign in with your workspace account or GitHub to browse organizations, import repositories, and run isolated analyses.';
     $('repository-description').hidden = false;
@@ -507,7 +532,14 @@
       ]);
       state.setups = setups?.items ?? [];
       state.connections = connections?.items ?? [];
-      document.querySelectorAll('[data-action=connect]').forEach(n => { n.disabled = !state.capabilities.repositoryConnectionsEnabled; n.title = n.disabled ? 'Repository connections are not enabled by this server.' : ''; });
+      const viewerReadOnly = Boolean(window.EvoGitHubAuth?.isViewer?.());
+      document.querySelectorAll('[data-action=connect]').forEach(n => {
+        n.disabled = viewerReadOnly || !state.capabilities.repositoryConnectionsEnabled;
+        n.hidden = viewerReadOnly;
+        n.title = viewerReadOnly
+          ? 'Read-only Viewer role'
+          : (n.disabled ? 'Repository connections are not enabled by this server.' : '');
+      });
       if (state.setup && !state.setups.some(setup => setup.id === state.setup)) {
         state.setup = null; state.job = null; resetResult(); $('job-panel').hidden = true;
         showRepositoryPrompt();
@@ -607,7 +639,7 @@
       } else if (!state.job && state.setup === connection.setup) {
         await safe(() => submit());
       }
-    } catch (error) { $('connect-error').textContent = error.code ? M.apiError(error.code, 'connect') : error.message; $('connect-error').hidden = false; $('repository-source').focus(); }
+    } catch (error) { $('connect-error').textContent = error.code ? M.apiError(error.code, 'connect', isOnlineOnlyMode()) : error.message; $('connect-error').hidden = false; $('repository-source').focus(); }
     finally { $('connect-submit').disabled = false; }
   }
   let pendingDisconnectSetup = null;
@@ -787,7 +819,7 @@
     )) {
       state.retry = null;
     }
-    const request = state.retry ||= { setup, idempotencyKey: crypto.randomUUID(), projectionProfile, progressivePreviews: true, ...(force ? { force: true } : {}), ...(mode && mode !== 'FULL' ? { mode } : {}), ...(selectedRef ? { ref: selectedRef } : {}) };
+    const request = state.retry ||= { setup, idempotencyKey: M.safeRandomId(), projectionProfile, progressivePreviews: true, ...(force ? { force: true } : {}), ...(mode && mode !== 'FULL' ? { mode } : {}), ...(selectedRef ? { ref: selectedRef } : {}) };
     state.autoOpenLog = true;
     $('run-options').open = false; state.submitting = request; syncRunControls(); updateResultStatus();
     showSubmittingLog(mode, projectionProfile);
@@ -810,7 +842,7 @@
           $('job-events').replaceChildren();
           if (!state.graph) $('welcome').hidden = false;
         }
-        notice(error.code ? M.apiError(error.code, 'job') : error.message, true);
+        notice(error.code ? M.apiError(error.code, 'job', isOnlineOnlyMode()) : error.message, true);
       }
     } finally {
       if (state.submitting === request) state.submitting = null;
@@ -2247,7 +2279,7 @@
     const tabName = $('view-' + tab)?.textContent ?? $('tab-' + tab)?.textContent ?? tab;
     $('view-status').textContent = 'Loading ' + tabName + '…';
     try {
-      const reports = ['policy', 'metrics', 'rules'].includes(tab) && !M.isPreliminaryTier(state.truthTier) ? loadReports() : null;
+      const reports = ['policy', 'metrics', 'rules', 'repair'].includes(tab) && !M.isPreliminaryTier(state.truthTier) ? loadReports() : null;
       if (tab !== 'overview' && state.context) {
         await labelContext(state.context);
         void labelContextOptions();
@@ -2316,7 +2348,7 @@
       const value = page?.items && previousItems.length ? { ...page, items: [...previousItems, ...page.items] } : page;
       state.details = value; const body = $('inspector-body'); body.replaceChildren();
       const finish = () => {
-        if (actions.length) body.append(append(el('div', 'detail-actions'), ...actions.map(action => btn(action.label, action.run, 'button subtle'))));
+        if (actions.length) body.append(append(el('div', 'detail-actions'), ...actions.map(action => btn(action.label, action.run, action.primary ? 'button primary' : 'button subtle'))));
         $('download-details').disabled = false;
       };
       if (render) { render(body, value); finish(); return; }
@@ -2326,7 +2358,7 @@
         const dd = el('dd');
         if (typeof val === 'string' && /^sha256:[0-9a-f]{16,}$/i.test(val)) dd.append(digestChip(val));
         else dd.textContent = String(val);
-        append(fields, append(el('div', 'data-field'), el('dt', '', key.replace(/([A-Z])/g, ' $1')), dd));
+        append(fields, append(el('div', 'data-field'), el('dt', '', humanFieldLabel(key)), dd));
       }
       body.append(fields);
       if (Array.isArray(value?.items)) {
@@ -2357,6 +2389,20 @@
       finish();
     } catch (error) { if (!controller.signal.aborted) $('inspector-body').replaceChildren(empty('Details unavailable', error.message)); }
   }
+  const FIELD_LABELS = Object.freeze({
+    bundle: 'Evidence bundle',
+    rule: 'Policy rule',
+    region: 'Configuration region',
+    sources: 'Source locations',
+    path: 'Dependency path',
+    witness: 'Witness assignment',
+    counterWitness: 'Counterexample assignment'
+  });
+  function humanFieldLabel(key) {
+    if (FIELD_LABELS[key]) return FIELD_LABELS[key];
+    const spaced = String(key || '').replace(/([A-Z])/g, ' $1').trim();
+    return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : '';
+  }
   function technicalField(key, value) {
     return /gap|limitation|diagnostic|^bounds$|^confidence$|^evidenceStatus$|^isTruncated$/i.test(key)
       || /status$/i.test(key) && ['COMPLETE', 'PARTIAL'].includes(value);
@@ -2371,9 +2417,9 @@
         const dd = el('dd');
         if (typeof resolved === 'string' && /^sha256:[0-9a-f]{16,}$/i.test(resolved)) dd.append(digestChip(resolved));
         else dd.textContent = String(resolved);
-        append(fields, append(el('div', 'data-field'), el('dt', '', key.replace(/([A-Z])/g, ' $1')), dd));
+        append(fields, append(el('div', 'data-field'), el('dt', '', humanFieldLabel(key)), dd));
       } else if (depth < 3 && Object.keys(val).length) {
-        const detail = append(el('details'), el('summary', '', key.replace(/([A-Z])/g, ' $1')));
+        const detail = append(el('details'), el('summary', '', humanFieldLabel(key)));
         if (['entity', 'span', 'sourceSpan', 'declaration', 'path', 'dimensions', 'record', 'humanExplanation'].includes(key)) detail.open = true;
         renderFields(detail, val, depth + 1, false, includeTechnical); fields.append(detail);
       }
@@ -2410,7 +2456,7 @@
     const finding = item.result, bundle = finding.bundle, rule = finding.rule?.header || finding.rule, actions = [];
     if (bundle) {
       if (item.bundleIdentity) {
-        actions.push({ label: 'Diagnose finding', run: () => inspectDiagnosis(item, reportId, env) });
+        actions.push({ label: 'Diagnose finding', primary: true, run: () => inspectDiagnosis(item, reportId, env) });
         if (state.capabilities?.architectureChatEnabled)
           actions.push({ label: 'Ask architecture chat', run: () => askAboutFinding(item, reportId, env) });
       }
@@ -2453,14 +2499,22 @@
       const status = el('div', 'notice'); status.setAttribute('role', 'status');
       const local = diagnosis.mode === 'LOCAL_REPLAY';
       const validated = diagnosis.status === 'CITATIONS_VALIDATED';
-      append(status, el('strong', '', (local ? 'Local replay' : 'Live model') + ' · ' + (validated ? 'Citations validated' : 'Diagnosis withheld')),
-        el('p', 'small', local ? 'Uses an authored response. No live AI model was called.'
-          : 'The local model selects citations. The explanation comes from checked graph evidence.'));
+      const f = item.result || {};
+      const hasStructuralCycle = !validated && f.kind === 'ACYCLIC' && Array.isArray(f.bundle?.path) && f.bundle.path.length > 0;
+      if (hasStructuralCycle) {
+        append(status, el('strong', '', 'Structural cycle diagnosis · Verified from graph evidence'),
+          el('p', 'small', 'This cycle path is directly evidenced by the captured dependency graph (no live AI prose required).'));
+      } else {
+        append(status, el('strong', '', (local ? 'Local replay' : 'Live model') + ' · ' + (validated ? 'Citations validated' : 'Diagnosis withheld')),
+          el('p', 'small', local ? 'Uses an authored response. No live AI model was called.'
+            : 'The local model selects citations. The explanation comes from checked graph evidence.'));
+      }
       body.append(status);
       if (!validated) {
-        body.append(empty('Diagnosis unavailable', diagnosisReasons[diagnosis.reason] || ''));
-        const f = item.result || {};
-        if (f.kind === 'ACYCLIC' && f.bundle?.path) {
+        if (!hasStructuralCycle) {
+          body.append(empty('Diagnosis unavailable', diagnosisReasons[diagnosis.reason] || ''));
+        }
+        if (hasStructuralCycle) {
           const cycleCard = el('div', 'notice');
           cycleCard.style.marginTop = '12px';
           const cycleText = el('p', 'small', `This finding represents a circular dependency cycle across ${f.bundle.path.length} classes: ${f.bundle.path.map(id => state.labels.get(id) || M.shortDigest(id)).join(' → ')}.`);
@@ -3003,11 +3057,16 @@
       const conf = M.confidenceBadge(v2.confidence);
       const numericScore = v2.score != null && v2.status !== 'WITHHELD' ? Number(v2.score) : null;
 
+      const hasUncertaintyInterval = numericScore != null && v2.low != null && v2.high != null
+        && Math.abs(Number(v2.high) - Number(v2.low)) >= 0.05;
+      const scopeSubtitle = v2.scopeMode === 'WHOLE_REPOSITORY' ? 'Whole repository' : 'Selected context';
       const showcase = renderScoreShowcase({
         mode: 'dimensions',
         rawScore: numericScore,
         displayText: rangeText,
-        subtitle: v2.scopeMode === 'WHOLE_REPOSITORY' ? 'Whole repository' : 'Selected context',
+        subtitle: hasUncertaintyInterval
+          ? `${scopeSubtitle} · Range shows conservative lower bound to point estimate (adjusted for partial coverage).`
+          : scopeSubtitle,
         statusLabel: v2.healthBand || (numericScore == null ? 'Withheld' : undefined),
         statusTone: overallTone,
         breakdownRows: []
@@ -3018,7 +3077,9 @@
 
       if (v2.status === 'WITHHELD' || numericScore == null) {
         const jobMode = String(state.resultJob?.mode || 'FULL').toUpperCase();
-        const reasonList = Array.isArray(v2.reasons) && v2.reasons.length ? v2.reasons.join(' · ') : '';
+        const reasonList = Array.isArray(v2.reasons) && v2.reasons.length
+          ? v2.reasons.map(r => M.formatScoreReason ? M.formatScoreReason(r) : r).filter(Boolean).join('; ')
+          : '';
         const modeHint = jobMode !== 'FULL'
           ? `Health score is withheld because this snapshot ran in ${jobMode} mode without full semantic/classpath resolution.`
           : (reasonList
@@ -3042,6 +3103,9 @@
 
       // Architecture Dimensions
       const dimsWrap = el('div', 'evo-v2-dims-list');
+      if (Array.isArray(v2.dimensions) && v2.dimensions.length) {
+        dimsWrap.append(el('p', 'small muted', 'Nominal dimension weights are automatically renormalized across applicable dimensions (N/A excluded).'));
+      }
       for (const dim of v2.dimensions || []) {
         const dTone = M.v2DimensionTone(dim, conf.tier);
         const dNum = dim.score != null && Number.isFinite(Number(dim.score)) ? Number(dim.score) : null;
@@ -3093,7 +3157,8 @@
           drawer.append(sCard);
         }
         if (!drawer.childElementCount) {
-          drawer.append(el('p', 'small muted', (dim.reasons || []).join(' · ') || 'No sub-metrics applicable in this context.'));
+          const formattedDimReasons = (dim.reasons || []).map(r => M.formatScoreReason ? M.formatScoreReason(r) : r).filter(Boolean).join('; ');
+          drawer.append(el('p', 'small muted', formattedDimReasons || 'No sub-metrics applicable in this context.'));
         }
         dDetails.append(drawer);
         dimsWrap.append(dDetails);
@@ -3115,9 +3180,12 @@
               return loadTab(state.tab);
             }
           }, 'evo-context-score-row');
+          const resolvedCtxLabel = state.contextLabels?.get(item.contextId)
+            || (item.label && !item.label.includes('sha256:') ? item.label : null)
+            || formatContext(contextRecord(item.contextId)).label;
           append(cBtn,
             append(el('div'),
-              el('strong', '', item.label || item.contextId),
+              el('strong', '', resolvedCtxLabel),
               el('p', 'small muted', `${item.kind} · ${Number(item.entityCount || 0).toLocaleString()} entities`)),
             el('strong', 'evo-ledger-val', scoreLabel));
           ctxList.append(cBtn);
@@ -3850,18 +3918,37 @@
               const finding = item.result, rule = finding.rule?.header || finding.rule;
               const label = rule?.name || rule?.id || finding.kind || 'Evaluated rule';
               const wrap = el('div', 'rs-finding-item-wrap');
-              const repairAction = { label: 'Propose a code change', run: () => {
+              const repairAction = { label: 'Open in Repair Studio', primary: true, run: () => {
                 closeInspector();
-                repair.open(item);
+                state.activePolicyReports.set(env.context, id);
+                state.pendingRepairFinding = item;
+                return loadTab('repair');
               } };
               const issueBtn = (isGh && state.capabilities?.githubEnterpriseEnabled && window.EvoGitHubEnterprise?.openCreateIssueModal)
                 ? { label: 'Create GitHub issue', run: () => window.EvoGitHubEnterprise.openCreateIssueModal(env.setup, {
                     graph: env.graph, report: id, findingId: item.identity, title: label, filePath: finding.path || ''
                   }) }
                 : null;
+              const baseMeta = [rule?.severity, finding.status].filter(Boolean).join(' · ');
+              const pathIds = Array.isArray(finding.bundle?.path) ? finding.bundle.path : [];
+              const formatPathPreview = () => {
+                if (!pathIds.length) return baseMeta;
+                const names = pathIds.slice(0, 3).map(id => {
+                  const lbl = state.labels.get(id) || M.shortDigest(id);
+                  return lbl.includes('.') && !lbl.includes(' ') ? lbl.split('.').pop() : lbl;
+                });
+                const suffix = pathIds.length > 3 ? ` (+${pathIds.length - 3})` : '';
+                return `${baseMeta} · ${names.join(' → ')}${suffix}`;
+              };
               const r = row({ label, kind: finding.classification || finding.status }, () =>
                 inspectFinding(item, id, env, issueBtn ? [repairAction, issueBtn] : [repairAction]),
-              [rule?.severity, finding.status].filter(Boolean).join(' · '));
+                formatPathPreview());
+              if (pathIds.length) {
+                resolveLabels(pathIds.slice(0, 4), env).then(() => {
+                  const pEl = r.querySelector('p');
+                  if (!env.signal.aborted && pEl && pEl.isConnected) pEl.textContent = formatPathPreview();
+                }).catch(() => {});
+              }
               r.dataset.findingId = item.identity;
               wrap.append(r);
               return wrap;
@@ -3875,10 +3962,27 @@
           await pagedList(target, env, cursor => env.report(id, op, {}, { size: 50, ...(cursor ? { cursor } : {}) }), item => {
             const finding = item.result, rule = finding.rule?.header || finding.rule;
             const label = rule?.name || rule?.id || finding.kind || 'Evaluated rule';
+            const baseMeta = [rule?.severity, finding.status].filter(Boolean).join(' · ');
+            const pathIds = Array.isArray(finding.bundle?.path) ? finding.bundle.path : [];
+            const formatPathPreview = () => {
+              if (!pathIds.length) return baseMeta;
+              const names = pathIds.slice(0, 3).map(pid => {
+                const lbl = state.labels.get(pid) || M.shortDigest(pid);
+                return lbl.includes('.') && !lbl.includes(' ') ? lbl.split('.').pop() : lbl;
+              });
+              const suffix = pathIds.length > 3 ? ` (+${pathIds.length - 3})` : '';
+              return `${baseMeta} · ${names.join(' → ')}${suffix}`;
+            };
             const r = row({ label, kind: finding.classification || finding.status }, () => {
               if (op === 'findings') return inspectFinding(item, id, env);
               inspect(label, 'POLICY EVIDENCE', finding);
-            }, [rule?.severity, finding.status].filter(Boolean).join(' · '));
+            }, formatPathPreview());
+            if (pathIds.length) {
+              resolveLabels(pathIds.slice(0, 4), env).then(() => {
+                const pEl = r.querySelector('p');
+                if (!env.signal.aborted && pEl && pEl.isConnected) pEl.textContent = formatPathPreview();
+              }).catch(() => {});
+            }
             r.dataset.findingId = item.identity;
             return r;
           }, op === 'findings' ? 'No findings reported' : 'No evaluated rules', 'Choose another report to see its checks.');
@@ -3890,6 +3994,49 @@
         safe(load);
       });
       kinds.addEventListener('change', () => safe(load)); await load(); return node;
+    },
+    async repair(env) {
+      const node = card('Repair Studio', 'Generate verified AST & AI patch proposals, run sandbox checks, and certify architectural improvements.');
+      if (M.isPreliminaryTier?.(state.truthTier)) {
+        node.append(empty('Repair Studio pending',
+          'Preliminary structure is currently loaded. Automated repair and sandbox verification unlock automatically when deep semantic analysis completes.'));
+        return node;
+      }
+      await ensureRepairStudioAssets();
+      if (state.capabilities?.githubEnterpriseEnabled) {
+        void ensureGitHubEnterpriseAssets().catch(() => {});
+      }
+      if (!window.EvoRepairStudio?.mount) {
+        node.append(empty('Repair Studio unavailable', 'The Repair Studio module could not be loaded.'));
+        return node;
+      }
+      const conn = state.connections.find(c => c.setup === env.setup);
+      const setupRec = state.setups.find(s => s.id === env.setup);
+      const isGh = Boolean(window.EvoGitHubHub?.isGitHubConnection?.(conn, setupRec));
+      const active = state.activePolicyReports?.get(env.context);
+      const defaultReport = env.reportIds.find(report => report.identity === active)
+        || env.reportIds.find(report => report.findingCount > 0) || env.reportIds[0] || null;
+      const reportId = defaultReport?.identity || null;
+      const loadedFindings = [];
+      if (reportId) {
+        try {
+          const page = await env.report(reportId, 'findings', {}, { size: 50 });
+          if (Array.isArray(page?.items)) loadedFindings.push(...page.items);
+        } catch (_) {}
+      }
+      if (env.signal.aborted) return node;
+      const host = el('div', 'repair-studio-subtab-host');
+      node.append(host);
+      const studio = window.EvoRepairStudio.mount(host, {
+        env, reportId, findings: loadedFindings, api, resolveLabels, openCapturedSource: openCapturedSourceModal,
+        inspectFinding, askAboutFinding, downloadBlob, capabilities: state.capabilities, setupId: env.setup, isGitHubRepo: isGh
+      });
+      const pendingFinding = state.pendingRepairFinding;
+      if (pendingFinding) {
+        state.pendingRepairFinding = null;
+        studio?.selectFinding?.(pendingFinding);
+      }
+      return node;
     },
     async spring(env) {
       const node = card('Spring Architecture & Configuration Space', 'Inspect detected Spring beans, injection points, HTTP endpoints, registration decisions, and symbolic configuration conditions.');
@@ -3927,8 +4074,8 @@
       async function loadPlainDiagnostics(queryCtx, current) {
         try {
           const [truthRes, proxyRes] = await Promise.all([
-            api('/graphs/' + env.graph + '/spring-truth-regions', { context: queryCtx, limit: 8 }, env.signal).catch(() => null),
-            api('/graphs/' + env.graph + '/spring-proxy-traps', { context: queryCtx, limit: 6 }, env.signal).catch(() => null)
+            api('/graphs/' + env.graph + '/queries/spring-truth-regions', { context: queryCtx, limit: 8 }, env.signal).catch(() => null),
+            api('/graphs/' + env.graph + '/queries/spring-proxy-traps', { context: queryCtx, limit: 6 }, env.signal).catch(() => null)
           ]);
           if (env.signal.aborted || current !== version) return;
           const regions = Array.isArray(truthRes?.regions) ? truthRes.regions : [];
@@ -4051,7 +4198,10 @@
       const metricNames = { 'metric.ca': 'Incoming coupling (Ca)', 'metric.ce': 'Outgoing coupling (Ce)', 'metric.scc': 'Connected components (SCC)', 'metric.physical-loc': 'Physical lines of code (LOC)', 'metric.inventory': 'Captured inventory', 'metric.fan-in': 'Incoming dependencies (Fan-in)', 'metric.fan-out': 'Outgoing dependencies (Fan-out)', 'metric.hotspots': 'Dependency hotspots', 'metric.crossings': 'Layer boundary crossings', 'metric.operational': 'Measured runtime', 'metric.spring': 'Spring inventory' };
       const metric = selectControl('Metric', catalog.items.filter(id => id !== 'metric.quality').map(id => [id, metricNames[id] || id.replace(/^metric\./, '').replaceAll('-', ' ').replace(/^./, letter => letter.toUpperCase())]), env.springContext ? 'metric.spring' : 'metric.inventory');
       const subject = state.metricSubject; state.metricSubject = null;
-      const scope = selectControl('Metric scope', [['TYPE', 'Classes'], ['PACKAGE', 'Packages'], ['MODULE', 'Modules'], ['SPRING_COMPONENT', 'Spring components'], ['ENTITY', 'All entities']], subject ? (['TYPE', 'PACKAGE', 'MODULE'].includes(subject.kind) ? subject.kind : 'ENTITY') : (env.springContext ? 'SPRING_COMPONENT' : 'TYPE'));
+      const defaultMetricScope = subject
+        ? (['TYPE', 'PACKAGE', 'MODULE'].includes(subject.kind) ? subject.kind : 'ENTITY')
+        : (env.springContext ? 'SPRING_COMPONENT' : (env.contextFamily === 'snapshot' ? 'ENTITY' : 'TYPE'));
+      const scope = selectControl('Metric scope', [['TYPE', 'Classes'], ['PACKAGE', 'Packages'], ['MODULE', 'Modules'], ['SPRING_COMPONENT', 'Spring components'], ['ENTITY', 'All entities']], defaultMetricScope);
       const subjectLabel = el('p', 'small muted', subject ? 'Selected subject: ' + M.label(subject) : 'Subject: the complete selected analysis context. Choose an entity’s Metric details to drill down.'); metricCard.append(subjectLabel);
       let selectedSubject = subject?.identity || env.context, version = 0;
       const toolbar = append(el('div', 'toolbar'), field('Metric', metric), field('Scope', scope)), definition = el('div'), result = el('div'); metricCard.append(toolbar, definition, result);
@@ -4171,16 +4321,38 @@
       await pagedList(entries, env,
         cursor => env.query('relationships', {}, { size: 12, ...(cursor ? { cursor } : {}) }, overrides), item => {
           const candidate = item.kind.endsWith('.candidate') || item.targetState !== 'RESOLVED';
-          return append(btn('', () => inspect(kinds[item.kind], candidate ? 'CANDIDATE CONNECTION' : 'CAPTURED CONNECTION',
+          const kindTitle = kinds[item.kind] || 'Cross-language connection';
+          const shortLbl = id => {
+            const lbl = state.labels.get(id) || M.shortDigest(id);
+            return lbl.includes('.') && !lbl.includes(' ') ? lbl.split('.').pop() : lbl;
+          };
+          const formatConnTitle = () => {
+            const src = shortLbl(item.source);
+            const tgts = Array.isArray(item.targets) ? item.targets : [];
+            if (!tgts.length) return `${src} · ${kindTitle}`;
+            const firstTgt = shortLbl(tgts[0]);
+            const extra = tgts.length > 1 ? ` (+${tgts.length - 1})` : '';
+            return `${src} → ${firstTgt}${extra}`;
+          };
+          const countLabel = item.targets.length + (item.targets.length === 1 ? ' recorded target' : ' recorded targets');
+          const rowBtn = append(btn('', () => inspect(kindTitle, candidate ? 'CANDIDATE CONNECTION' : 'CAPTURED CONNECTION',
             { kind: item.kind, targetState: item.targetState, source: item.source, targets: item.targets, evidence: item.evidence },
             (item.evidence ?? []).slice(0, 8).map((reference, index) => ({
               label: 'Open evidence ' + (index + 1),
               run: () => inspect('Connection evidence', 'SOURCE EVIDENCE', signal =>
                 api('/graphs/' + env.graph + '/queries/evidence',
                   { request: { ...env.request, ...overrides }, arguments: { reference } }, signal))
-            }))), 'entity-row'), append(el('div'), el('strong', '', kinds[item.kind]),
-              el('p', '', item.targets.length + (item.targets.length === 1 ? ' recorded target' : ' recorded targets'))),
+            }))), 'entity-row'), append(el('div'), el('strong', '', formatConnTitle()),
+              el('p', '', `${kindTitle} · ${countLabel}`)),
             badge(candidate ? 'Candidate' : 'Recorded'));
+          const idsToResolve = [item.source, ...(item.targets || []).slice(0, 2)].filter(Boolean);
+          if (idsToResolve.length) {
+            resolveLabels(idsToResolve, env).then(() => {
+              const titleEl = rowBtn.querySelector('strong');
+              if (!env.signal.aborted && titleEl && titleEl.isConnected) titleEl.textContent = formatConnTitle();
+            }).catch(() => {});
+          }
+          return rowBtn;
         }, 'No connections in this capture', 'The available analysis has no cross-language connection records for this snapshot.');
       return node;
     },
@@ -4672,7 +4844,7 @@
     window.EvoBus.on('evo:repair-seed', payload => {
       if (!state.graph || !payload) return;
       state.pendingRepairSeed = payload;
-      if (state.tab !== 'policy') void safe(() => loadTab('policy'));
+      if (state.tab !== 'repair') void safe(() => loadTab('repair'));
     });
     window.EvoBus.on('evo:trace-open', payload => {
       if (!state.graph || !payload) return;

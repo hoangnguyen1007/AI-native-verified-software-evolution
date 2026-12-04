@@ -2,7 +2,19 @@ function mountEvolution(root) {
   'use strict';
   const $ = id => root.querySelector('#' + id);
   const state = {controller: null, page: null, result: null, job: null, pageController: null,
-    cursor: null, previous: [], history: new Map(), historyCursor: null, request: null};
+    cursor: null, previous: [], history: new Map(), historyCursor: null, request: null, trendRepo: ''};
+  const safeRandomId = () => {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const b = new Uint8Array(16);
+      crypto.getRandomValues(b);
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+      return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+    }
+    return 'id-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  };
   const idPattern = /^sha256:[0-9a-f]{64}$/;
   const label = side => side === 'LEFT' ? 'Baseline' : 'Target';
   const short = value => typeof value === 'string' && value.length > 24 ? value.slice(0, 20) + '…' : value;
@@ -27,8 +39,25 @@ function mountEvolution(root) {
     INVALID_REQUEST: 'The request, selection or continuation is invalid.',
     RESPONSE_TOO_LARGE: 'The response is oversized. Narrow the selected page or use the local export.'
   };
-  async function envelope(path, body, signal) {
-    const csrf = body === undefined ? '' : (window.EvoGitHubAuth?.getCsrfToken?.() || '');
+  let cachedCsrfToken = '';
+  async function ensureCsrfToken(force = false) {
+    const liveToken = window.EvoGitHubAuth?.getCsrfToken?.();
+    if (!force && liveToken) return liveToken;
+    if (!force && cachedCsrfToken) return cachedCsrfToken;
+    try {
+      const me = await fetch('/api/v1/auth/me', { credentials: 'same-origin' });
+      if (me.ok) {
+        const json = await me.json();
+        if (json?.data?.csrfToken) {
+          cachedCsrfToken = String(json.data.csrfToken);
+          return cachedCsrfToken;
+        }
+      }
+    } catch (_) {}
+    return cachedCsrfToken || '';
+  }
+  async function envelope(path, body, signal, _csrfRetried = false) {
+    const csrf = body === undefined ? '' : await ensureCsrfToken(_csrfRetried);
     const response = await fetch(path, {method: body === undefined ? 'GET' : 'POST',
       credentials: 'same-origin',
       ...(body === undefined ? {} : {headers:{'Content-Type':'application/json', ...(csrf ? {'X-Evo-CSRF': csrf} : {})}, body:JSON.stringify(body)}),
@@ -39,6 +68,10 @@ function mountEvolution(root) {
       payload = text ? JSON.parse(text) : {};
     } catch (_) {
       payload = {};
+    }
+    if (response.status === 403 && payload?.error?.code === 'CSRF_TOKEN_INVALID' && body !== undefined && !_csrfRetried) {
+      cachedCsrfToken = '';
+      return envelope(path, body, signal, true);
     }
     if (!response.ok || payload.error) throw new Error(errors[payload.error?.code] || payload.error?.message || 'The local API could not complete this request.');
     return payload;
@@ -98,7 +131,38 @@ function mountEvolution(root) {
         }
         const trendSlot = $('evolution-trend-slot');
         if (trendSlot && window.EvoWave3?.renderArchitectureTrendCard) {
-          trendSlot.replaceChildren(window.EvoWave3.renderArchitectureTrendCard([...state.history.values()]));
+          const allEntries = [...state.history.values()];
+          const repoCounts = new Map();
+          for (const e of allEntries) repoCounts.set(e.repo, (repoCounts.get(e.repo) || 0) + 1);
+          const repos = [...repoCounts.entries()].sort((a, b) => b[1] - a[1]).map(([r]) => r);
+          if (!state.trendRepo || !repoCounts.has(state.trendRepo)) {
+            state.trendRepo = repos[0] || '';
+          }
+          const renderTrendForRepo = chosenRepo => {
+            state.trendRepo = chosenRepo;
+            const filtered = chosenRepo ? allEntries.filter(e => e.repo === chosenRepo) : allEntries;
+            const cardEl = window.EvoWave3.renderArchitectureTrendCard(filtered, chosenRepo);
+            if (repos.length > 1) {
+              const bar = document.createElement('div');
+              bar.className = 'evo-trend-repo-filter';
+              bar.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;';
+              const lbl = strong('label', 'Trend repository');
+              lbl.className = 'small muted';
+              const sel = document.createElement('select');
+              sel.setAttribute('aria-label', 'Trend repository');
+              for (const r of repos) {
+                const opt = new Option(`${r} (${repoCounts.get(r)} snapshot${repoCounts.get(r) === 1 ? '' : 's'})`, r);
+                sel.append(opt);
+              }
+              sel.value = chosenRepo;
+              sel.addEventListener('change', () => renderTrendForRepo(sel.value));
+              bar.append(lbl, sel);
+              trendSlot.replaceChildren(bar, cardEl);
+            } else {
+              trendSlot.replaceChildren(cardEl);
+            }
+          };
+          renderTrendForRepo(state.trendRepo);
         }
       } else {
         for (const entry of rawItems) {
@@ -121,7 +185,15 @@ function mountEvolution(root) {
     inputChanged();
     const chosen = state.history.get($(side).value);
     $(side + '-id').value = chosen?.result.graph || '';
-    if (chosen) $('repository-id').value = chosen.repo;
+    if (chosen) {
+      $('repository-id').value = chosen.repo;
+      state.trendRepo = chosen.repo;
+      const sel = root.querySelector('#evolution-trend-slot select');
+      if (sel && sel.value !== chosen.repo && [...sel.options].some(o => o.value === chosen.repo)) {
+        sel.value = chosen.repo;
+        sel.dispatchEvent(new Event('change'));
+      }
+    }
   }
   async function capturedReports(entry, side, signal) {
     if (!entry?.result?.reports?.length) return [];
@@ -428,7 +500,7 @@ function mountEvolution(root) {
       if (token.signal.aborted) return;
       const canonical = JSON.stringify(pinned);
       if (state.pendingSubmission?.request !== canonical)
-        state.pendingSubmission = {request:canonical,key:crypto.randomUUID()};
+        state.pendingSubmission = {request:canonical,key:safeRandomId()};
       const pending = state.pendingSubmission;
       const job = await api('jobs',{request:pinned,idempotencyKey:pending.key},token.signal);
       if (state.pendingSubmission === pending) state.pendingSubmission = null;

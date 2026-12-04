@@ -517,6 +517,32 @@ public final class RepositoryConnections {
         }
     }
 
+    private long onlineMaxDiskBytes() {
+        String prop = System.getProperty("evo.online.maxDiskMb");
+        String env = (prop != null && !prop.isBlank()) ? prop : System.getenv("EVO_ONLINE_MAX_DISK_MB");
+        long mb = 2048L;
+        if (env != null && !env.isBlank()) {
+            try {
+                mb = Math.max(1L, Long.parseLong(env.strip()));
+            } catch (NumberFormatException ignored) {}
+        }
+        return mb * 1024L * 1024L;
+    }
+
+    private static long directorySizeBytes(Path dir) {
+        if (dir == null || !Files.exists(dir, LinkOption.NOFOLLOW_LINKS)) {
+            return 0L;
+        }
+        try (var stream = Files.walk(dir)) {
+            return stream.filter(p -> Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS))
+                    .mapToLong(p -> {
+                        try { return Files.size(p); } catch (IOException ignored) { return 0L; }
+                    }).sum();
+        } catch (IOException ignored) {
+            return 0L;
+        }
+    }
+
     private AnalysisJobs.RunResult cloneAndRun(String url, RepositoryIdentity repository,
             Optional<LocalAnalysisRunner.PolicyInput> policy, AnalysisJobs.Control control) throws Exception {
         control.stage(AnalysisJobs.Stage.ACQUISITION);
@@ -525,31 +551,35 @@ public final class RepositoryConnections {
         String code = "REMOTE_FETCH_FAILED";
         RepositoryAcquisitionResult acquisition = null;
         Optional<String> pin = Optional.empty();
-        try (var intake = openWritableIntake(directory.resolve("acquisition"), control,
-                DEFAULT_ACQUISITION_LOCK_WAIT_MILLIS)) {
-            var request = new StreamingAcquisitionRequest(repository, Optional.empty(), false, List.of());
-            boolean incremental = !Boolean.getBoolean("evo.incremental.disabled");
-            StreamingRepositoryAcquirer.Receipt receipt;
-            if (incremental) {
-                Optional<String> baseRevision = intake.latestSealed(repository, request.identity())
-                        .map(com.evolution.analysis.filesystem.SqliteInventoryStore.SealedHead::revision);
-                receipt = intake.gitIncremental(URI.create(url), targetRef, control.id(), baseRevision,
-                        request, hostPolicy, gitExecutable, control).receipt();
-            } else {
-                receipt = intake.git(URI.create(url), targetRef, control.id(), request, hostPolicy, gitExecutable,
-                        control);
+        if (onlineOnly && directorySizeBytes(directory.resolve("acquisition")) >= onlineMaxDiskBytes()) {
+            code = "REMOTE_SIZE_LIMIT";
+        } else {
+            try (var intake = openWritableIntake(directory.resolve("acquisition"), control,
+                    DEFAULT_ACQUISITION_LOCK_WAIT_MILLIS)) {
+                var request = new StreamingAcquisitionRequest(repository, Optional.empty(), false, List.of());
+                boolean incremental = !Boolean.getBoolean("evo.incremental.disabled");
+                StreamingRepositoryAcquirer.Receipt receipt;
+                if (incremental) {
+                    Optional<String> baseRevision = intake.latestSealed(repository, request.identity())
+                            .map(com.evolution.analysis.filesystem.SqliteInventoryStore.SealedHead::revision);
+                    receipt = intake.gitIncremental(URI.create(url), targetRef, control.id(), baseRevision,
+                            request, hostPolicy, gitExecutable, control).receipt();
+                } else {
+                    receipt = intake.git(URI.create(url), targetRef, control.id(), request, hostPolicy, gitExecutable,
+                            control);
+                }
+                control.checkpoint();
+                if (receipt.manifest().isPresent()) {
+                    pin = intake.pinnedCommit(control.id());
+                    acquisition = intake.compatibility(control.id(), repository, pin, false, false, false, List.of());
+                }
+                if (receipt.reason() != null && !receipt.reason().isBlank()) {
+                    code = sanitizeRemoteCode(receipt.reason());
+                }
+            } catch (IOException unavailable) {
+                control.checkpoint();
+                code = sanitizeRemoteCode(unavailable.getMessage());
             }
-            control.checkpoint();
-            if (receipt.manifest().isPresent()) {
-                pin = intake.pinnedCommit(control.id());
-                acquisition = intake.compatibility(control.id(), repository, pin, false, false, false, List.of());
-            }
-            if (receipt.reason() != null && !receipt.reason().isBlank()) {
-                code = sanitizeRemoteCode(receipt.reason());
-            }
-        } catch (IOException unavailable) {
-            control.checkpoint();
-            code = sanitizeRemoteCode(unavailable.getMessage());
         }
         if (acquisition != null)
             return new LocalAnalysisRunner(input(directory, repository, pin, false, policy),

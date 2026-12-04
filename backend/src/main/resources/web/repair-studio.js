@@ -1285,12 +1285,12 @@
         };
 
         const pollFallback = async () => {
-          for (let i = 0; i < 60 && !env.signal.aborted; i++) {
-            await new Promise(r => setTimeout(r, 500));
+          for (let i = 0; i < 300 && !env.signal.aborted; i++) {
+            await new Promise(r => setTimeout(r, 1000));
             const cur = await api(`/repairs/jobs/${encodeURIComponent(jobId)}`, undefined, env.signal, 'GET', 12000);
             if (env.signal.aborted) return;
             const st = String(cur.stage || cur.status || 'RUNNING').toUpperCase();
-            setStatus(`Sandbox stage: ${st}`, cur.progress != null ? Math.round(cur.progress * 100) : Math.min(92, 20 + i * 10));
+            setStatus(`Sandbox stage: ${st}`, cur.progress != null ? Math.round(cur.progress * 100) : Math.min(92, 20 + Math.floor(i * 0.25)));
             if (cur.logTail) appendLog(Array.isArray(cur.logTail) ? cur.logTail.join('\n') : String(cur.logTail));
             if (st === 'INTERRUPTED_ON_RESTART' && !cur.report && !cur.verdict) {
               setStatus('Verification job was interrupted by server restart (persisted in jobs.db).', 100);
@@ -1303,6 +1303,15 @@
               renderAll();
               return;
             }
+          }
+          if (!env.signal.aborted) {
+            setStatus('Verification is still running in the background. Click Refresh or re-open later to check its final verdict.', 95);
+          }
+        };
+
+        const handleBgError = err => {
+          if (!env.signal.aborted) {
+            setStatus(`Verification check failed: ${err?.message || 'Unknown error'}`, 100);
           }
         };
 
@@ -1320,7 +1329,7 @@
             if (st === 'REPORT_READY' || st === 'FAILED' || st === 'CANCELLED' || st === 'INTERRUPTED_ON_RESTART') {
               if (!handledTerminal) {
                 handledTerminal = true;
-                void finishFromJob();
+                void finishFromJob().catch(handleBgError);
               }
             }
           });
@@ -1344,7 +1353,7 @@
               studio.step = 3;
               renderAll();
             } else {
-              void finishFromJob();
+              void finishFromJob().catch(handleBgError);
             }
           };
           es.addEventListener('completed', onDone);
@@ -1353,7 +1362,7 @@
           es.onerror = () => {
             if (handledTerminal) return;
             stopVerifyStream();
-            void pollFallback();
+            void pollFallback().catch(handleBgError);
           };
         } else {
           await pollFallback();

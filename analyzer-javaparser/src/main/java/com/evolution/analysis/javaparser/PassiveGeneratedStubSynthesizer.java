@@ -436,10 +436,11 @@ public final class PassiveGeneratedStubSynthesizer {
                 Map.of(
                         "trustTier", TrustTier.SYNTHETIC_GENERATED_PASSIVE.name(),
                         "synthesizedCount", String.valueOf(synthesizedCount),
-                        "generators", generatorsSummary == null ? "{}" : generatorsSummary));
+                        "generators", (generatorsSummary == null || generatorsSummary.isBlank()) ? "{}" : generatorsSummary));
     }
 
     Diagnostic toDiagnostic(ModuleIdentity module) {
+        String summary = generatorSummary().toString();
         return new Diagnostic(
                 DiagnosticSeverity.INFO,
                 "java.passive-generated-stub",
@@ -449,7 +450,7 @@ public final class PassiveGeneratedStubSynthesizer {
                         "module", module.value(),
                         "trustTier", TrustTier.SYNTHETIC_GENERATED_PASSIVE.name(),
                         "synthesizedCount", String.valueOf(synthesized.size()),
-                        "generators", generatorSummary().toString()));
+                        "generators", summary.isBlank() ? "{}" : summary));
     }
 
     public CapabilityGapRecord toCapabilityGap(EvidenceContext context, ModuleIdentity module) {

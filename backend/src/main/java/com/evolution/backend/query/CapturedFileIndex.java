@@ -31,6 +31,8 @@ public final class CapturedFileIndex {
     private static final long MAX_SEARCH_FILE_BYTES = CapturedSearchIndex.MAX_INDEXABLE_FILE_BYTES;
     private static final int MAX_MATCH_LINE_CHARS = 300;
     private static final int MAX_CODE_SEARCH_SNIPPET_CHARS = 600;
+    private static final int MAX_SEARCH_REGEX_CHARS = 256;
+    private static final int MAX_REGEX_CHAR_OPS = 2_000_000;
     private static final GraphJson.Limits EVIDENCE_JSON = new GraphJson.Limits(4 * 1024 * 1024, 32, 32_768);
     private static final Pattern ATX_HEADING = Pattern.compile("^\\s{0,3}(#{1,6})\\s+(.+?)\\s*#*\\s*$");
     private static final Pattern FENCE_OPEN = Pattern.compile("^\\s{0,3}(`{3,}|~{3,})");
@@ -593,6 +595,10 @@ public final class CapturedFileIndex {
 
         Pattern pattern;
         try {
+            if (regex && query.length() > MAX_SEARCH_REGEX_CHARS) {
+                throw new IllegalArgumentException(
+                        "Search regex exceeds maximum length (" + MAX_SEARCH_REGEX_CHARS + " characters)");
+            }
             pattern = regex
                     ? Pattern.compile(query, Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE)
                     : Pattern.compile(Pattern.quote(query), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
@@ -612,58 +618,110 @@ public final class CapturedFileIndex {
         int redactedSecrets = 0;
         boolean truncated = false;
 
-        for (var entry : sortedEntries) {
-            if (stop != null && stop.get() != StopReason.NONE) {
-                truncated = true;
-                break;
-            }
-            if (!langFilter.isEmpty() && !entry.language().equalsIgnoreCase(langFilter)) continue;
-            if (!pf.isEmpty()) {
-                boolean pathHit = pathGlob != null
-                        ? pathGlob.matcher(entry.path()).matches()
-                        : entry.path().toLowerCase(Locale.ROOT).contains(pfLower);
-                if (!pathHit) continue;
-            }
-            if (!entry.readable() || entry.size() > MAX_SEARCH_FILE_BYTES || isKnownBinary(entry.path())) {
-                omitted++;
-                continue;
-            }
-            var textOpt = readText(graph, entry);
-            if (textOpt.isEmpty()) {
-                omitted++;
-                continue;
-            }
-            scanned++;
-            String text = textOpt.orElseThrow();
-            // Redact multi-line blocks, config secrets, and high-entropy tokens BEFORE line splitting while keeping exact line numbers
-            var doc = LlmTransport.redactDocumentForPath(entry.path(), text);
-            redactedSecrets += doc.totalRedactedCount();
-            List<String> lines = doc.lines();
-            boolean fileMatched = false;
-            for (int i = 0; i < lines.size(); i++) {
-                String safeLine = lines.get(i);
-                if (pattern.matcher(safeLine).find()) {
-                    fileMatched = true;
-                    String snippet = safeLine.length() > MAX_MATCH_LINE_CHARS
-                            ? safeLine.substring(0, MAX_MATCH_LINE_CHARS) + "…" : safeLine;
-                    matches.add(new SearchMatch(entry.path(), entry.language(), i + 1, snippet,
-                            entry.digest(), entry.evidenceId()));
-                    matchedPaths.add(entry.path());
-                    if (matches.size() >= cap) {
-                        truncated = true;
-                        break;
+        int[] regexOpsRemaining = new int[] { MAX_REGEX_CHAR_OPS };
+        try {
+            for (var entry : sortedEntries) {
+                if (stop != null && stop.get() != StopReason.NONE) {
+                    truncated = true;
+                    break;
+                }
+                if (!langFilter.isEmpty() && !entry.language().equalsIgnoreCase(langFilter)) continue;
+                if (!pf.isEmpty()) {
+                    boolean pathHit = pathGlob != null
+                            ? pathGlob.matcher(entry.path()).matches()
+                            : entry.path().toLowerCase(Locale.ROOT).contains(pfLower);
+                    if (!pathHit) continue;
+                }
+                if (!entry.readable() || entry.size() > MAX_SEARCH_FILE_BYTES || isKnownBinary(entry.path())) {
+                    omitted++;
+                    continue;
+                }
+                var textOpt = readText(graph, entry);
+                if (textOpt.isEmpty()) {
+                    omitted++;
+                    continue;
+                }
+                scanned++;
+                String text = textOpt.orElseThrow();
+                // Redact multi-line blocks, config secrets, and high-entropy tokens BEFORE line splitting while keeping exact line numbers
+                var doc = LlmTransport.redactDocumentForPath(entry.path(), text);
+                redactedSecrets += doc.totalRedactedCount();
+                List<String> lines = doc.lines();
+                boolean fileMatched = false;
+                for (int i = 0; i < lines.size(); i++) {
+                    String safeLine = lines.get(i);
+                    CharSequence matchTarget = regex
+                            ? new BoundedInterruptibleCharSequence(safeLine, regexOpsRemaining, stop)
+                            : safeLine;
+                    if (pattern.matcher(matchTarget).find()) {
+                        fileMatched = true;
+                        String snippet = safeLine.length() > MAX_MATCH_LINE_CHARS
+                                ? safeLine.substring(0, MAX_MATCH_LINE_CHARS) + "…" : safeLine;
+                        matches.add(new SearchMatch(entry.path(), entry.language(), i + 1, snippet,
+                                entry.digest(), entry.evidenceId()));
+                        matchedPaths.add(entry.path());
+                        if (matches.size() >= cap) {
+                            truncated = true;
+                            break;
+                        }
                     }
                 }
+                if (fileMatched && entry.digest().isPresent()) {
+                    readSources.putIfAbsent(entry.path(),
+                            new ArchitectureChatModel.SourceUse(entry.path(), entry.digest().orElseThrow(), false));
+                }
+                if (matches.size() >= cap) break;
             }
-            if (fileMatched && entry.digest().isPresent()) {
-                readSources.putIfAbsent(entry.path(),
-                        new ArchitectureChatModel.SourceUse(entry.path(), entry.digest().orElseThrow(), false));
-            }
-            if (matches.size() >= cap) break;
+        } catch (SearchAbortedException aborted) {
+            truncated = true;
         }
         return new SearchResult(query, regex, scanned, matchedPaths.size(), truncated,
                 List.copyOf(matches), List.copyOf(readSources.values()),
                 CapturedSearchIndex.ENGINE_STREAMING_FALLBACK, omitted, redactedSecrets);
+    }
+
+    private static final class SearchAbortedException extends RuntimeException {
+    }
+
+    private static final class BoundedInterruptibleCharSequence implements CharSequence {
+        private final String delegate;
+        private final int[] budget;
+        private final Supplier<StopReason> stop;
+        private int localOps;
+
+        BoundedInterruptibleCharSequence(String delegate, int[] budget, Supplier<StopReason> stop) {
+            this.delegate = delegate;
+            this.budget = budget;
+            this.stop = stop;
+        }
+
+        @Override
+        public int length() {
+            return delegate.length();
+        }
+
+        @Override
+        public char charAt(int index) {
+            if (--budget[0] <= 0) {
+                throw new SearchAbortedException();
+            }
+            if ((++localOps & 0xFF) == 0) {
+                if ((stop != null && stop.get() != StopReason.NONE) || Thread.currentThread().isInterrupted()) {
+                    throw new SearchAbortedException();
+                }
+            }
+            return delegate.charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(int start, int end) {
+            return new BoundedInterruptibleCharSequence(delegate.substring(start, end), budget, stop);
+        }
+
+        @Override
+        public String toString() {
+            return delegate;
+        }
     }
 
     /**

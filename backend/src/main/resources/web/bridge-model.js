@@ -71,7 +71,7 @@
       summary.accounting?{key:'coverage',label:'Coverage checks',value:summary.accounting.evidenceObligations,help:'Evidence obligations without a concrete source endpoint. These remain open; they are not failed bindings.',section:'REQUIREMENTS'}:{key:'missing',label:'Untracked',value:summary.missingCensus,help:'Missing context/category census records; not checked or non-applicable.',section:'GAPS'}
     ];
   }
-  function error(code) { if (/CURSOR|STALE/.test(code)) return 'Evidence changed. Refresh this view.';if (/POLICY/.test(code))return 'Read policy unavailable or revoked.';if (/NOT_FOUND/.test(code))return 'Not found in the current analysis.';if (/CANCELLED|AbortError/.test(code))return 'Cancelled.';return 'Unable to load evidence. Retry or inspect metadata.'; }
+  function error(code) { if (/BRIDGE_QUERIES_UNAVAILABLE/.test(code)) return 'Standalone Polyglot Bridge Store is not mounted in Workbench online mode. Use Architecture → Connections in the main Workbench instead.'; if (/CURSOR|STALE/.test(code)) return 'Evidence changed. Refresh this view.';if (/POLICY/.test(code))return 'Read policy unavailable or revoked.';if (/NOT_FOUND/.test(code))return 'Not found in the current analysis.';if (/CANCELLED|AbortError/.test(code))return 'Cancelled.';return 'Unable to load evidence. Retry or inspect metadata.'; }
   function structure(partition){return partition&&partition.fields&&partition.fields.child?'FACTS':'DOCUMENTS';}
   function impactReference(row){const f=row.fields||{};return [...(Array.isArray(f.targets)?f.targets:[]),f.from].find(ref=>ref&&typeof ref==='object'&&/^sha256:[a-f0-9]{64}$/.test(ref.identity||''))||null;}
   function evidenceLabel(evidence,row,partitions,documents,index){

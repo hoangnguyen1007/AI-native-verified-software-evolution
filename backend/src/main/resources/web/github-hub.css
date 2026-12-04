@@ -131,6 +131,22 @@
 }
 .github-hub-bar[hidden] { display: none; }
 
+@media (max-height: 780px), (max-width: 1366px) {
+  .github-hub-bar {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    gap: 8px;
+    padding: 5px 10px;
+    margin: 0 0 6px;
+    scrollbar-width: thin;
+  }
+  .gh-bar-left,
+  .gh-bar-controls {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+  }
+}
+
 .gh-bar-left {
   display: flex;
   flex-wrap: wrap;

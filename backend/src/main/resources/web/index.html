@@ -10,7 +10,8 @@
 <link rel="stylesheet" href="/github-auth.css">
 <link rel="stylesheet" href="/github-hub.css">
 <link rel="stylesheet" href="/workbench-craft.css">
-<script defer src="/model.js"></script><script defer src="/evo-bus.js"></script><script defer src="/trust-badges.js"></script><script defer src="/lucian-components.js"></script><script defer src="/github-auth.js"></script><script defer src="/github-hub.js"></script><script defer src="/app.js?v=20261201b"></script><script defer src="/ux.js"></script><script defer src="/sidebar-ux.js"></script>
+<link rel="stylesheet" href="/onboarding-tour.css">
+<script defer src="/model.js"></script><script defer src="/evo-bus.js"></script><script defer src="/trust-badges.js"></script><script defer src="/lucian-components.js"></script><script defer src="/github-auth.js"></script><script defer src="/github-hub.js"></script><script defer src="/app.js"></script><script defer src="/ux.js"></script><script defer src="/sidebar-ux.js"></script><script defer src="/onboarding-tour.js"></script>
 </head>
 <body class="workbench-page">
 <a class="skip-link" href="#main">Skip to content</a>
@@ -73,6 +74,9 @@
 
     <span class="workbench-title">Repository analysis</span>
     <div class="topbar-actions">
+      <button id="tour-trigger" type="button" class="icon-button evo-tour-trigger" aria-label="Quick guide" data-tooltip>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 4.8.8c0 1.6-2.3 2.1-2.3 3.2"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      </button>
       <!-- Lucian UX/UI Prompt #219 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#219 -->
       <button id="theme-toggle" class="icon-button u219-tg" aria-label="Switch theme" data-tooltip>
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
@@ -276,11 +280,13 @@
         <section role="tabpanel" id="review-views" aria-labelledby="tab-policy" data-view-group="policy" tabindex="0" hidden>
           <nav class="view-links" aria-label="Review views">
             <button type="button" id="view-policy" data-open-tab="policy">Findings</button>
+            <button type="button" id="view-repair" data-open-tab="repair">Repair Studio</button>
             <button type="button" id="view-metrics" data-open-tab="metrics">Metrics</button>
             <button type="button" id="view-impact" data-open-tab="impact">Change impact</button>
             <button type="button" id="view-coverage" data-open-tab="coverage" hidden>Analysis limits</button>
           </nav>
           <section id="panel-policy" aria-labelledby="view-policy" data-group-panel hidden></section>
+          <section id="panel-repair" aria-labelledby="view-repair" data-group-panel hidden></section>
           <section id="panel-metrics" aria-labelledby="view-metrics" data-group-panel hidden></section>
           <section id="panel-impact" aria-labelledby="view-impact" data-group-panel hidden></section>
           <section id="panel-coverage" aria-labelledby="view-coverage" data-group-panel hidden></section>

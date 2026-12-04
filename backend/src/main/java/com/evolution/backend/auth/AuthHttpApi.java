@@ -23,7 +23,9 @@ import java.util.function.BooleanSupplier;
 public final class AuthHttpApi {
     public static final String PREFIX = "/api/v1/auth/";
     public static final String CSRF_HEADER = "X-Evo-CSRF";
+    public static final String OAUTH_NONCE_COOKIE_NAME = "evo_oauth_nonce";
     private static final long COOKIE_MAX_AGE_SECONDS = 12L * 3600L;
+    private static final long OAUTH_NONCE_MAX_AGE_SECONDS = 600L;
 
     public record OidcSsoConfig(
             boolean enabled,
@@ -81,6 +83,7 @@ public final class AuthHttpApi {
     private final BooleanSupplier webhookConfiguredSupplier;
     private final OidcSsoConfig oidcConfig;
     private final AuthRateLimiter rateLimiter;
+    private volatile boolean onlineMode = false;
 
     public AuthHttpApi(GitHubOAuthService oauthService, GitHubRestClient restClient, ApiLimits limits) {
         this(oauthService, restClient, limits, () -> false, OidcSsoConfig.fromEnvironment(),
@@ -145,6 +148,16 @@ public final class AuthHttpApi {
         return oauthService.config().multiUserMode();
     }
 
+    public AuthHttpApi withOnlineMode(boolean onlineMode) {
+        this.onlineMode = onlineMode;
+        this.oauthService.setAllowFirstUserAdmin(!onlineMode);
+        return this;
+    }
+
+    public boolean isOnlineMode() {
+        return onlineMode;
+    }
+
     public static String allowedMethods(String path) {
         if (path.equals("/api/v1/auth/config")
                 || path.equals("/api/v1/auth/me")
@@ -177,7 +190,12 @@ public final class AuthHttpApi {
 
     /** Extracts the {@code evo_session} cookie value from raw Cookie header(s). */
     public static Optional<String> extractSessionCookie(List<String> cookieHeaders) {
-        if (cookieHeaders == null || cookieHeaders.isEmpty()) {
+        return extractCookie(cookieHeaders, UserSessionStore.SESSION_COOKIE_NAME);
+    }
+
+    /** Extracts a named cookie value from raw Cookie header(s). */
+    public static Optional<String> extractCookie(List<String> cookieHeaders, String cookieName) {
+        if (cookieHeaders == null || cookieHeaders.isEmpty() || cookieName == null || cookieName.isBlank()) {
             return Optional.empty();
         }
         for (String header : cookieHeaders) {
@@ -186,7 +204,7 @@ public final class AuthHttpApi {
                 int eq = part.indexOf('=');
                 if (eq <= 0) continue;
                 String name = part.substring(0, eq).strip();
-                if (UserSessionStore.SESSION_COOKIE_NAME.equals(name)) {
+                if (cookieName.equals(name)) {
                     String value = part.substring(eq + 1).strip();
                     if (!value.isEmpty() && value.length() <= 256
                             && value.indexOf('\r') < 0 && value.indexOf('\n') < 0) {
@@ -228,6 +246,25 @@ public final class AuthHttpApi {
     public String clearSessionCookieHeader(String serverOrigin) {
         StringBuilder sb = new StringBuilder();
         sb.append(UserSessionStore.SESSION_COOKIE_NAME).append("=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+        if (isSecureCookieOrigin(serverOrigin)) {
+            sb.append("; Secure");
+        }
+        return sb.toString();
+    }
+
+    private String oauthNonceCookieHeader(String nonce, String serverOrigin) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(OAUTH_NONCE_COOKIE_NAME).append('=').append(nonce)
+                .append("; Path=/api/v1/auth/github; HttpOnly; SameSite=Lax; Max-Age=").append(OAUTH_NONCE_MAX_AGE_SECONDS);
+        if (isSecureCookieOrigin(serverOrigin)) {
+            sb.append("; Secure");
+        }
+        return sb.toString();
+    }
+
+    private String clearOAuthNonceCookieHeader(String serverOrigin) {
+        StringBuilder sb = new StringBuilder();
+        sb.append(OAUTH_NONCE_COOKIE_NAME).append("=; Path=/api/v1/auth/github; HttpOnly; SameSite=Lax; Max-Age=0");
         if (isSecureCookieOrigin(serverOrigin)) {
             sb.append("; Secure");
         }
@@ -340,7 +377,7 @@ public final class AuthHttpApi {
         if (active.isPresent() && active.orElseThrow().user().isAuthenticated()) {
             return active.orElseThrow().user().isAdmin();
         }
-        return !hasUsers;
+        return !onlineMode && !hasUsers;
     }
 
     private void requireCanConfigureGitHubSetup(Optional<RequestContext.ActiveRequest> active) {
@@ -353,7 +390,7 @@ public final class AuthHttpApi {
             }
             return;
         }
-        if (hasUsers) {
+        if (onlineMode || hasUsers) {
             throw new GitHubOAuthService.OAuthException(401, "AUTH_REQUIRED",
                     "Sign in as an administrator to configure GitHub OAuth.");
         }
@@ -445,7 +482,8 @@ public final class AuthHttpApi {
                 if (!acctLimit.allowed()) {
                     return rateLimitExceeded(acctLimit);
                 }
-                UserAccountStore.Account created = accounts.register(email, username, displayName, passwordStr.toCharArray());
+                UserAccountStore.Account created = accounts.register(
+                        email, username, displayName, passwordStr.toCharArray(), !onlineMode);
                 var session = createLocalPasswordSession(created);
                 return ok(201, Map.of(
                                 "authenticated", true,
@@ -677,9 +715,10 @@ public final class AuthHttpApi {
                 requireMethod(method, "GET");
                 requireEmpty(body);
                 Optional<String> returnTo = queryParam(rawQuery, "returnTo");
-                URI authorizeUri = oauthService.startWebLogin(serverOrigin, returnTo);
+                var started = oauthService.startWebLoginWithNonce(serverOrigin, returnTo);
                 return new ArchitectureQueryApi.Response(302, new byte[0], Map.of(
-                        "Location", List.of(authorizeUri.toASCIIString()),
+                        "Location", List.of(started.authorizeUri().toASCIIString()),
+                        "Set-Cookie", List.of(oauthNonceCookieHeader(started.oauthNonce(), serverOrigin)),
                         "Cache-Control", List.of("no-store")));
             }
 
@@ -690,14 +729,18 @@ public final class AuthHttpApi {
                 if (oauthError.isPresent()) {
                     return new ArchitectureQueryApi.Response(302, new byte[0], Map.of(
                             "Location", List.of("/?auth=denied"),
+                            "Set-Cookie", List.of(clearOAuthNonceCookieHeader(serverOrigin)),
                             "Cache-Control", List.of("no-store")));
                 }
                 String code = queryParam(rawQuery, "code").orElse("");
                 String state = queryParam(rawQuery, "state").orElse("");
-                var outcome = oauthService.completeWebCallback(code, state, cancelCheck);
+                var outcome = oauthService.completeWebCallback(
+                        code, state, RequestContext.currentOAuthNonce(), onlineMode, cancelCheck);
                 return new ArchitectureQueryApi.Response(302, new byte[0], Map.of(
                         "Location", List.of(outcome.returnTo()),
-                        "Set-Cookie", List.of(sessionCookieHeader(outcome.session().sessionId(), serverOrigin)),
+                        "Set-Cookie", List.of(
+                                sessionCookieHeader(outcome.session().sessionId(), serverOrigin),
+                                clearOAuthNonceCookieHeader(serverOrigin)),
                         "Cache-Control", List.of("no-store")));
             }
 

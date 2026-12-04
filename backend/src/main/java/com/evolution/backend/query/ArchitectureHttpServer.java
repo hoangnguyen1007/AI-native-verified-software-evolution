@@ -65,6 +65,10 @@ public final class ArchitectureHttpServer implements AutoCloseable {
     private final long sseHeartbeatMillis;
     private final AtomicBoolean closed = new AtomicBoolean();
     private final ConcurrentHashMap<String, CachedStatic> staticCache = new ConcurrentHashMap<>();
+    private final com.evolution.backend.auth.AuthRateLimiter onlineChatLimiter =
+            new com.evolution.backend.auth.AuthRateLimiter(60_000L, 30, 30, System::currentTimeMillis);
+    private final com.evolution.backend.auth.AuthRateLimiter onlineJobLimiter =
+            new com.evolution.backend.auth.AuthRateLimiter(60_000L, 20, 20, System::currentTimeMillis);
 
     private record CachedStatic(byte[] raw, byte[] gzip, String etag, String mimeType, boolean compressible) {}
 
@@ -269,7 +273,25 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                     return;
                 }
             }
+            if (api.isOnlineMode()) {
+                if (isChatRateLimitedRoute(method, rawPath)) {
+                    var chatDecision = onlineChatLimiter.checkIp(resolveClientIp(exchange));
+                    if (!chatDecision.allowed()) {
+                        sendJsonResponse(exchange, rateLimitedResponse(chatDecision));
+                        return;
+                    }
+                } else if (isJobRateLimitedRoute(method, rawPath)) {
+                    var jobDecision = onlineJobLimiter.checkIp(resolveClientIp(exchange));
+                    if (!jobDecision.allowed()) {
+                        sendJsonResponse(exchange, rateLimitedResponse(jobDecision));
+                        return;
+                    }
+                }
+            }
             boolean multiUserAuthDenied = authApi != null && authApi.isMultiUserMode()
+                    && (activeReq == null || !activeReq.user().isAuthenticated());
+            boolean onlineMcpAuthDenied = isMcpRoute && api.isOnlineMode()
+                    && !Boolean.parseBoolean(System.getenv("EVO_MCP_PUBLIC"))
                     && (activeReq == null || !activeReq.user().isAuthenticated());
             boolean patScopeDenied = activeReq != null
                     && activeReq.user().authMethod() == com.evolution.backend.auth.AuthenticatedUser.AuthMethod.PERSONAL_ACCESS_TOKEN
@@ -365,7 +387,7 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                 return;
             }
             if (isMcpRoute) {
-                if (multiUserAuthDenied) {
+                if (multiUserAuthDenied || onlineMcpAuthDenied) {
                     sendJsonResponse(exchange, api.mcpUnauthorizedResponse(resolveServerOrigin(exchange)));
                     return;
                 }
@@ -415,13 +437,28 @@ public final class ArchitectureHttpServer implements AutoCloseable {
             else if (exchange.getRequestHeaders().containsKey("Content-Encoding")) response=api.error(415,"UNSUPPORTED_MEDIA_TYPE");
             else if (exchange.getRequestHeaders().getOrDefault("Content-Type",List.of()).size()>1) response=api.error(415,"UNSUPPORTED_MEDIA_TYPE");
             else {
-                int maxBodyBytes = isScipIngestRoute(method, rawPath)
+                boolean scipIngest = isScipIngestRoute(method, rawPath);
+                if (scipIngest) {
+                    if (multiUserAuthDenied || (api.isOnlineMode() && (activeReq == null || !activeReq.user().isAuthenticated()))) {
+                        sendJsonResponse(exchange, api.error(401, "AUTH_REQUIRED"));
+                        return;
+                    }
+                    if (patScopeDenied) {
+                        sendJsonResponse(exchange, api.error(403, "INSUFFICIENT_TOKEN_SCOPE"));
+                        return;
+                    }
+                }
+                int maxBodyBytes = scipIngest
                         ? Math.max(api.limits().requestBytes(), ArchitectureQueryApi.MAX_SCIP_JSON_REQUEST_BYTES)
                         : api.limits().requestBytes();
                 byte[] body=exchange.getRequestBody().readNBytes(maxBodyBytes+1);
                 String serverOrigin = resolveServerOrigin(exchange);
+                String oauthNonce = com.evolution.backend.auth.AuthHttpApi
+                        .extractCookie(exchange.getRequestHeaders().get("Cookie"),
+                                com.evolution.backend.auth.AuthHttpApi.OAUTH_NONCE_COOKIE_NAME)
+                        .orElse(null);
                 String mcpSessionId = isMcpRoute ? exchange.getRequestHeaders().getFirst("Mcp-Session-Id") : null;
-                response=com.evolution.backend.auth.RequestContext.runWith(activeReq, serverOrigin, () ->
+                response=com.evolution.backend.auth.RequestContext.runWith(activeReq, serverOrigin, oauthNonce, () ->
                         isMcpRoute
                                 ? api.handleMcpHttp(method, rawQuery,
                                         exchange.getRequestHeaders().getFirst("Content-Type"), body,
@@ -493,7 +530,7 @@ public final class ArchitectureHttpServer implements AutoCloseable {
 
     private String resolveServerOrigin(HttpExchange exchange) {
         String directHost = singleValidHost(exchange.getRequestHeaders().get("Host"));
-        if (trustProxyHeaders) {
+        if (isTrustedProxyPeer(exchange)) {
             String fwdProto = firstForwardedProto(exchange.getRequestHeaders().get("X-Forwarded-Proto"));
             String fwdHost = firstForwardedHost(exchange.getRequestHeaders().get("X-Forwarded-Host"));
             if (fwdProto != null || fwdHost != null) {
@@ -1077,8 +1114,31 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                         || "/api/v1/auth/profile".equals(rawPath));
     }
 
+    private static boolean isChatRateLimitedRoute(String method, String rawPath) {
+        return "POST".equals(method)
+                && rawPath.startsWith("/api/v1/graphs/")
+                && (rawPath.endsWith("/architecture-chat") || rawPath.endsWith("/architecture-chat/stream"));
+    }
+
+    private static boolean isJobRateLimitedRoute(String method, String rawPath) {
+        return "POST".equals(method)
+                && ("/api/v1/analysis/jobs".equals(rawPath) || "/api/v1/analysis/connections".equals(rawPath));
+    }
+
+    private boolean isTrustedProxyPeer(HttpExchange exchange) {
+        if (!trustProxyHeaders) {
+            return false;
+        }
+        var remote = exchange.getRemoteAddress();
+        if (remote == null || remote.getAddress() == null) {
+            return false;
+        }
+        var addr = remote.getAddress();
+        return addr.isLoopbackAddress() || addr.isSiteLocalAddress();
+    }
+
     private String resolveClientIp(HttpExchange exchange) {
-        if (trustProxyHeaders) {
+        if (isTrustedProxyPeer(exchange)) {
             String cfIp = exchange.getRequestHeaders().getFirst("CF-Connecting-IP");
             if (cfIp != null && !cfIp.isBlank()) {
                 return cfIp.strip();
@@ -1191,7 +1251,9 @@ public final class ArchitectureHttpServer implements AutoCloseable {
         }
         var headers = exchange.getResponseHeaders();
         headers.set("Content-Type", cached.mimeType());
-        headers.set("Cache-Control", "public, max-age=300, must-revalidate");
+        headers.set("Cache-Control", cached.mimeType().startsWith("text/html")
+                ? "no-cache"
+                : "public, max-age=300, must-revalidate");
         headers.set("ETag", cached.etag());
         headers.set("Vary", "Accept-Encoding");
         headers.set("X-Content-Type-Options", "nosniff");
@@ -1360,7 +1422,7 @@ public final class ArchitectureHttpServer implements AutoCloseable {
         }
         boolean proxyHostAllowed = false;
         String trustedFwdProto = null;
-        if (trustProxyHeaders) {
+        if (isTrustedProxyPeer(exchange)) {
             String fwdHost = firstForwardedHost(exchange.getRequestHeaders().get("X-Forwarded-Host"));
             trustedFwdProto = firstForwardedProto(exchange.getRequestHeaders().get("X-Forwarded-Proto"));
             if (fwdHost != null) {
@@ -1400,7 +1462,7 @@ public final class ArchitectureHttpServer implements AutoCloseable {
         if (origins.size() != 1) return false;
         String origin = origins.getFirst().strip().toLowerCase(Locale.ROOT);
         var matcher = LOOPBACK_HTTP_ORIGIN.matcher(origin);
-        if (matcher.matches()) {
+        if (matcher.matches() && !api.isOnlineMode()) {
             String portText = matcher.group(1);
             if (portText == null) return true;
             try {

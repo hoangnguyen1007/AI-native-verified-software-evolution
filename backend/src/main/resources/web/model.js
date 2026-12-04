@@ -2,7 +2,31 @@
 // Presentation helpers shared by the browser and bounded Node regression checks.
 (function (root) {
   const terminal = job => !['QUEUED', 'RUNNING', 'CANCELLING'].includes(job.state);
-  const label = row => row.kind==='PACKAGE'&&row.qualifiedName===''?'(default package)':row.qualifiedName || row.spelling || row.canonicalName || row.label || row.kind?.toLowerCase().replaceAll('_',' ') || row.identity;
+  const springLabel = row => {
+    const attrs = row.attributes && typeof row.attributes === 'object' ? row.attributes : null;
+    const httpMethod = row.httpMethod || attrs?.httpMethod || attrs?.method;
+    const route = row.route || row.path || attrs?.route || attrs?.path;
+    if (row.kind === 'ENDPOINT' && route) {
+      return [httpMethod ? String(httpMethod).toUpperCase() : '', route].filter(Boolean).join(' ');
+    }
+    const bean = row.beanName || attrs?.beanName || row.name || attrs?.name;
+    const typeName = row.targetType || row.beanType || row.ownerType || attrs?.targetType || attrs?.beanType || attrs?.ownerType || attrs?.type;
+    const shortType = typeof typeName === 'string' && typeName.includes('.') ? typeName.split('.').pop() : typeName;
+    const member = row.fieldName || row.methodName || attrs?.fieldName || attrs?.methodName;
+    if (bean && shortType && bean !== shortType) return `${bean} (${shortType})`;
+    if (bean) return bean;
+    if (shortType && member) return `${shortType}.${member}`;
+    if (shortType) return shortType;
+    if (member) return member;
+    return null;
+  };
+  const label = row => {
+    if (!row || typeof row !== 'object') return '';
+    if (row.kind === 'PACKAGE' && row.qualifiedName === '') return '(default package)';
+    return row.qualifiedName || row.spelling || row.canonicalName || row.label
+      || springLabel(row)
+      || row.kind?.toLowerCase().replaceAll('_', ' ') || row.identity;
+  };
   const pageInfo = result => {
     const shown = result.items?.length || 0;
     const total = result.exactTotal ?? result.total;
@@ -49,10 +73,24 @@
       a: left.has(id) ? 'Present' : completePage(a) ? 'Absent in this view' : 'Not established',
       b: right.has(id) ? 'Present' : completePage(b) ? 'Absent in this view' : 'Not established'}));
   };
-  const apiError = (code, context = '') => ({
+  const safeRandomId = () => {
+    if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+      const b = new Uint8Array(16);
+      crypto.getRandomValues(b);
+      b[6] = (b[6] & 0x0f) | 0x40;
+      b[8] = (b[8] & 0x3f) | 0x80;
+      const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+      return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+    }
+    return 'id-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+  };
+  const apiError = (code, context = '', online = false) => ({
     INVALID_REQUEST: context === 'job'
       ? 'The analysis request parameters were rejected by the server. Refresh the page and try running analysis again.'
-      : 'Check the input. Use an existing local folder or a public HTTPS repository URL allowed by the endpoint policy.',
+      : (online
+          ? 'Check the input. Enter a public HTTPS repository URL or GitHub owner/repo allowed by the server policy.'
+          : 'Check the input. Use an existing local folder or a public HTTPS repository URL allowed by the endpoint policy.'),
     LOCAL_CHECKOUT_DISABLED_IN_ONLINE_MODE: 'Local host folders are disabled in online mode. Enter a public HTTPS Git URL or GitHub owner/repo shorthand (for example, owner/repository).',
     FORBIDDEN_ORIGIN: 'Request blocked by the server origin security policy.',
     CONNECTIONS_UNAVAILABLE: 'This server does not enable repository connections.',
@@ -67,9 +105,15 @@
     DIAGNOSIS_INPUT_MISMATCH: 'The diagnosis input changed. Reopen the finding and run diagnosis again.',
     REPAIR_PROPOSAL_MISMATCH: 'The proposal could not be reproduced. Reopen the diagnosis and review the current proposal.',
     GRAPH_STORE_UNAVAILABLE: 'The verified analysis snapshot could not be read.',
-    REMOTE_FETCH_FAILED: 'The public repository could not be downloaded. Check the URL, network and Git installation. Private repositories require a local checkout.',
-    REMOTE_TIMEOUT: 'Repository download exceeded two minutes. Use a local checkout.',
-    REMOTE_SIZE_LIMIT: 'Repository download reached the current acquisition limit. Connect a full local checkout; if it also reaches a limit, inspect input diagnostics for the exact blocker.',
+    REMOTE_FETCH_FAILED: online
+      ? 'The public repository could not be downloaded. Check the URL, network and Git credentials.'
+      : 'The public repository could not be downloaded. Check the URL, network and Git installation. Private repositories require a local checkout.',
+    REMOTE_TIMEOUT: online
+      ? 'Repository download exceeded two minutes. Check repository size and network connectivity, then retry.'
+      : 'Repository download exceeded two minutes. Use a local checkout.',
+    REMOTE_SIZE_LIMIT: online
+      ? 'Repository download or server cache reached the current online acquisition limit. Disconnect unused repositories or inspect input diagnostics for details.'
+      : 'Repository download reached the current acquisition limit. Connect a full local checkout; if it also reaches a limit, inspect input diagnostics for the exact blocker.',
     CONNECTION_NOT_FOUND: 'The repository is no longer connected.',
     SETUP_CAPACITY: 'The maximum repository limit (32) has been reached. Disconnect unused repositories to connect more.',
     JOB_RUNNING: 'An analysis is currently running for this repository. Wait for it to complete or cancel it before disconnecting.',
@@ -1337,15 +1381,16 @@
       DIRECTORY_CHANGED_DURING_READ: 'A directory changed during capture. Retry after writes to the repository finish.'
     };
     const subject = String(problem?.subject || '').trim();
+    const fallbackOnline = typeof document !== 'undefined' && document.body?.dataset?.onlineMode === 'true';
     const subjectMessages = {
       JOURNAL_BUSY: 'The analysis acquisition store was busy with another job or cleanup. Retry now.',
       GIT_NOT_FOUND: 'The remote repository or branch could not be found. Check the URL, branch name, or repository visibility.',
       GIT_ACCESS_REQUIRED: 'Authentication is required to clone this repository. Connect via GitHub or provide an access token.',
       GIT_TRANSFER_INCOMPLETE: 'The Git download was interrupted or timed out before completing. Retry the analysis.',
       GIT_IDLE_OR_CANCELLED: 'The Git download stopped due to inactivity or cancellation. Retry the analysis.',
-      REMOTE_TIMEOUT: apiError('REMOTE_TIMEOUT'),
-      REMOTE_SIZE_LIMIT: apiError('REMOTE_SIZE_LIMIT'),
-      REMOTE_FETCH_FAILED: apiError('REMOTE_FETCH_FAILED')
+      REMOTE_TIMEOUT: apiError('REMOTE_TIMEOUT', '', fallbackOnline),
+      REMOTE_SIZE_LIMIT: apiError('REMOTE_SIZE_LIMIT', '', fallbackOnline),
+      REMOTE_FETCH_FAILED: apiError('REMOTE_FETCH_FAILED', '', fallbackOnline)
     };
     if (subjectMessages[subject]) return subjectMessages[subject];
     const httpMatch = /^REMOTE_HTTP_(\d{3})$/.exec(subject);
@@ -1357,7 +1402,25 @@
     return reasonMessages[problem?.reason] || '';
   };
 
-  const model = {terminal, label, pageInfo, request, assessment, reviewSummary, summaryCards, scoreEvidence, apiError, inputProblemMessage, realizationRequest, compareEdges, completePage, shortDigest, humanReason, summarizeGaps, policyTemplates, parseCitations, classifySseToolEvent, buildImpactQuery, rankApplicableRecipes, classifyGapObligation, formatContextOption, selectDefaultContext, findPreferredSpringContext, shouldAutoExpandRunLog, jobProgress, formatHealthRange, confidenceBadge, v2DimensionTone, v2OverallTone, subMetricPosition, isPreliminaryTier, truthTierInfo, formatEtaDuration, formatThroughput, summarizeIncremental, buildCompareHash, parseToolHash, parseRepositoryInput, parseUnifiedDiffFiles, summarizePatch, formatScoreV2Delta, repairTrustMeta, behavioralVerdictMeta, springPreservationMeta, evaluateConfirmationGate, metricPlainHelp, explainMetric, gapRemediationActions, pipelineStageSummary, isSafeHttpUrl, buildGitHubPermalink, matchCodeownersForPath, formatQualityGateBadge, formatRateLimit, formatRelativeTime, formatPlainSpringCondition, sanitizeAvatarMonogram};
+  const formatScoreReason = code => {
+    const key = String(code || '').trim().toUpperCase();
+    if (!key) return '';
+    const reasons = {
+      CROSS_SERVICE_STATIC_CANDIDATE_TOPOLOGY_INCLUDED: 'Cross-service links are static candidates pending runtime or contract verification',
+      REQUIRED_EVIDENCE_BELOW_CONFIDENCE_FLOOR: 'Required dependency or build evidence is below the scoring confidence floor',
+      SIZE_WEIGHTED_MULTI_CONTEXT_AGGREGATION: 'Aggregated across multiple module contexts with uneven coverage',
+      MISSING_REQUIRED_DIMENSIONS: 'One or more required architecture dimensions lacked sufficient evidence',
+      PARTIAL_DEPENDENCY_GRAPH: 'Dependency graph is partial due to missing build or classpath context',
+      SYNTAX_ONLY_MODE: 'Fast syntax scan ran without full type or Spring resolution',
+      TOPOLOGY_FAST_MODE: 'Fast topology scan ran without full semantic resolution',
+      WITHHELD_LOW_CONFIDENCE: 'Evidence confidence is below the reporting threshold'
+    };
+    if (reasons[key]) return reasons[key];
+    const clean = key.toLowerCase().replaceAll('_', ' ');
+    return clean.charAt(0).toUpperCase() + clean.slice(1);
+  };
+
+  const model = {terminal, label, formatScoreReason, safeRandomId, pageInfo, request, assessment, reviewSummary, summaryCards, scoreEvidence, apiError, inputProblemMessage, realizationRequest, compareEdges, completePage, shortDigest, humanReason, summarizeGaps, policyTemplates, parseCitations, classifySseToolEvent, buildImpactQuery, rankApplicableRecipes, classifyGapObligation, formatContextOption, selectDefaultContext, findPreferredSpringContext, shouldAutoExpandRunLog, jobProgress, formatHealthRange, confidenceBadge, v2DimensionTone, v2OverallTone, subMetricPosition, isPreliminaryTier, truthTierInfo, formatEtaDuration, formatThroughput, summarizeIncremental, buildCompareHash, parseToolHash, parseRepositoryInput, parseUnifiedDiffFiles, summarizePatch, formatScoreV2Delta, repairTrustMeta, behavioralVerdictMeta, springPreservationMeta, evaluateConfirmationGate, metricPlainHelp, explainMetric, gapRemediationActions, pipelineStageSummary, isSafeHttpUrl, buildGitHubPermalink, matchCodeownersForPath, formatQualityGateBadge, formatRateLimit, formatRelativeTime, formatPlainSpringCondition, sanitizeAvatarMonogram};
   if (typeof module !== 'undefined') module.exports = model;
   else root.EvoModel = model;
 })(globalThis);

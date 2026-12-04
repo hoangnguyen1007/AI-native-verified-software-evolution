@@ -193,7 +193,11 @@ public final class GitHubOAuthService {
             String host,
             Optional<String> linkUserId,
             Optional<String> linkSessionId,
+            String oauthNonceHash,
             long expiresAtMs) {
+    }
+
+    public record WebLoginStart(URI authorizeUri, String oauthNonce) {
     }
 
     private record PendingManifestState(
@@ -243,6 +247,7 @@ public final class GitHubOAuthService {
     private volatile boolean inAppDeviceFlowEnabled = true;
     private volatile boolean hasSavedWebhookSecret = false;
     private volatile String savedAppSlug = "";
+    private volatile boolean allowFirstUserAdmin = true;
 
     private final SecureRandom random = new SecureRandom();
     private final Map<String, PendingOAuthState> pendingStates = Collections.synchronizedMap(
@@ -657,8 +662,18 @@ public final class GitHubOAuthService {
         }
     }
 
+    /** Controls whether the first account auto-provisioned via GitHub becomes ADMIN (disabled in --online mode). */
+    public void setAllowFirstUserAdmin(boolean allowFirstUserAdmin) {
+        this.allowFirstUserAdmin = allowFirstUserAdmin;
+    }
+
     /** Starts OAuth 2.0 Web Application Flow with PKCE S256 and returns the GitHub authorize redirect URI. */
     public URI startWebLogin(String serverOrigin, Optional<String> returnTo) {
+        return startWebLoginWithNonce(serverOrigin, returnTo).authorizeUri();
+    }
+
+    /** Starts OAuth 2.0 Web Application Flow with PKCE S256 and a browser-bound OAuth nonce cookie value. */
+    public WebLoginStart startWebLoginWithNonce(String serverOrigin, Optional<String> returnTo) {
         String safeReturn = validateReturnTo(returnTo.orElse("/"));
         Config cfg = effectiveConfig;
         if (!cfg.oauthWebEnabled()) {
@@ -670,6 +685,8 @@ public final class GitHubOAuthService {
         String state = randomBase64Url(32);
         String codeVerifier = randomBase64Url(48);
         String codeChallenge = pkceS256(codeVerifier);
+        String oauthNonce = randomBase64Url(24);
+        String oauthNonceHash = pkceS256(oauthNonce);
 
         Optional<String> linkUserId = Optional.empty();
         Optional<String> linkSessionId = Optional.empty();
@@ -682,7 +699,7 @@ public final class GitHubOAuthService {
         }
         pendingStates.put(state, new PendingOAuthState(
                 codeVerifier, redirectUri, safeReturn, cfg.host(),
-                linkUserId, linkSessionId, System.currentTimeMillis() + STATE_TTL_MS));
+                linkUserId, linkSessionId, oauthNonceHash, System.currentTimeMillis() + STATE_TTL_MS));
 
         URI base = oauthBase(cfg.host());
         String query = "client_id=" + urlEncode(cfg.clientId())
@@ -691,17 +708,53 @@ public final class GitHubOAuthService {
                 + "&state=" + urlEncode(state)
                 + "&code_challenge=" + urlEncode(codeChallenge)
                 + "&code_challenge_method=S256";
-        return URI.create(stripTrailingSlash(base.toString()) + "/login/oauth/authorize?" + query);
+        return new WebLoginStart(
+                URI.create(stripTrailingSlash(base.toString()) + "/login/oauth/authorize?" + query),
+                oauthNonce);
     }
 
     /** Completes OAuth 2.0 Web Callback, verifies single-use state + PKCE verifier, and issues/updates a user session. */
     public CallbackOutcome completeWebCallback(String code, String state, BooleanSupplier cancelled) {
+        return completeWebCallback(code, state, Optional.empty(), false, cancelled);
+    }
+
+    /**
+     * Completes OAuth 2.0 Web Callback, verifying browser-bound {@code oauthNonceCookie} (always mandatory when
+     * linking an authenticated account or when {@code requireNonce} is true) and initiating-session ownership.
+     */
+    public CallbackOutcome completeWebCallback(
+            String code,
+            String state,
+            Optional<String> oauthNonceCookie,
+            boolean requireNonce,
+            BooleanSupplier cancelled) {
         if (code == null || code.isBlank() || state == null || state.isBlank()) {
             throw new OAuthException(400, "OAUTH_INVALID_CALLBACK", "Missing OAuth code or state.");
         }
         PendingOAuthState pending = pendingStates.remove(state);
         if (pending == null || System.currentTimeMillis() > pending.expiresAtMs()) {
             throw new OAuthException(400, "OAUTH_STATE_INVALID", "OAuth login state is invalid or expired.");
+        }
+        boolean isLinking = pending.linkUserId().isPresent() || pending.linkSessionId().isPresent();
+        if (isLinking) {
+            Optional<String> activeSid = RequestContext.current().flatMap(RequestContext.ActiveRequest::sessionId);
+            if (pending.linkSessionId().isEmpty() || activeSid.isEmpty()
+                    || !MessageDigest.isEqual(
+                            activeSid.orElseThrow().getBytes(StandardCharsets.UTF_8),
+                            pending.linkSessionId().orElseThrow().getBytes(StandardCharsets.UTF_8))) {
+                throw new OAuthException(403, "OAUTH_SESSION_MISMATCH",
+                        "OAuth account linking must complete in the initiating authenticated session.");
+            }
+        }
+        if (isLinking || requireNonce || (oauthNonceCookie != null && oauthNonceCookie.isPresent())) {
+            String supplied = oauthNonceCookie == null ? "" : oauthNonceCookie.orElse("").strip();
+            if (supplied.isEmpty() || pending.oauthNonceHash() == null || pending.oauthNonceHash().isEmpty()
+                    || !MessageDigest.isEqual(
+                            pkceS256(supplied).getBytes(StandardCharsets.US_ASCII),
+                            pending.oauthNonceHash().getBytes(StandardCharsets.US_ASCII))) {
+                throw new OAuthException(400, "OAUTH_STATE_INVALID",
+                        "OAuth browser verification cookie is missing or invalid.");
+            }
         }
         Config cfg = effectiveConfig;
         Map<String, String> form = new LinkedHashMap<>();
@@ -721,7 +774,7 @@ public final class GitHubOAuthService {
         }
         var session = createOrLinkSessionFromTokenPayload(
                 pending.host(), AuthenticatedUser.AuthMethod.OAUTH_WEB, tokenObj,
-                pending.linkUserId(), pending.linkSessionId(), cancelled);
+                pending.linkUserId(), pending.linkSessionId(), isLinking, cancelled);
         String target = appendQueryFlag(pending.returnTo(), "auth=signed_in");
         return new CallbackOutcome(session, target);
     }
@@ -823,7 +876,7 @@ public final class GitHubOAuthService {
         pendingDevices.remove(deviceFlowId);
         var session = createOrLinkSessionFromTokenPayload(
                 pending.host, AuthenticatedUser.AuthMethod.OAUTH_DEVICE, resp,
-                pending.linkUserId, pending.linkSessionId, cancelled);
+                pending.linkUserId, pending.linkSessionId, false, cancelled);
         return new DevicePollOutcome("AUTHORIZED", pending.intervalSeconds, Optional.empty(), Optional.of(session));
     }
 
@@ -893,6 +946,7 @@ public final class GitHubOAuthService {
             Map<String, Object> tokenObj,
             Optional<String> linkUserId,
             Optional<String> linkSessionId,
+            boolean rotateLinkedSession,
             BooleanSupplier cancelled) {
         String accessToken = str(tokenObj.get("access_token"), "");
         if (accessToken.isBlank()) {
@@ -914,7 +968,7 @@ public final class GitHubOAuthService {
                 host, method, withScopes,
                 accessToken.toCharArray(),
                 refreshToken.isBlank() ? null : refreshToken.toCharArray(),
-                tokenExpiresAt, refreshExpiresAt, linkUserId, linkSessionId);
+                tokenExpiresAt, refreshExpiresAt, linkUserId, linkSessionId, rotateLinkedSession);
     }
 
     private UserSessionStore.SessionView finalizeGitHubSession(
@@ -927,12 +981,27 @@ public final class GitHubOAuthService {
             long refreshExpiresAt,
             Optional<String> linkUserId,
             Optional<String> linkSessionId) {
+        return finalizeGitHubSession(host, method, profile, accessToken, refreshToken,
+                tokenExpiresAt, refreshExpiresAt, linkUserId, linkSessionId, false);
+    }
+
+    private UserSessionStore.SessionView finalizeGitHubSession(
+            String host,
+            AuthenticatedUser.AuthMethod method,
+            FetchedProfile profile,
+            char[] accessToken,
+            char[] refreshToken,
+            long tokenExpiresAt,
+            long refreshExpiresAt,
+            Optional<String> linkUserId,
+            Optional<String> linkSessionId,
+            boolean rotateLinkedSession) {
         long now = System.currentTimeMillis();
         if (accountStore != null) {
             UserAccountStore.Account account = linkUserId.isPresent()
                     ? accountStore.linkGitHub(linkUserId.orElseThrow(), profile.userId(), profile.login(), profile.avatarUrl())
                     : accountStore.upsertFromGitHubSignIn(profile.userId(), profile.login(), profile.name(),
-                            profile.email(), profile.avatarUrl());
+                            profile.email(), profile.avatarUrl(), allowFirstUserAdmin);
             var unifiedUser = new AuthenticatedUser(
                     account.userId(),
                     account.username(),
@@ -950,6 +1019,12 @@ public final class GitHubOAuthService {
                     true,
                     profile.login());
             if (linkSessionId.isPresent()) {
+                if (rotateLinkedSession) {
+                    var fresh = sessionStore.createSession(
+                            unifiedUser, accessToken, refreshToken, tokenExpiresAt, refreshExpiresAt);
+                    sessionStore.invalidate(linkSessionId.orElseThrow());
+                    return fresh;
+                }
                 var rebound = sessionStore.bindGitHubToken(
                         linkSessionId.orElseThrow(), unifiedUser, accessToken, refreshToken,
                         tokenExpiresAt, refreshExpiresAt);

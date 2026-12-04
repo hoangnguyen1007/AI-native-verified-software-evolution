@@ -58,6 +58,7 @@ benchmarks/results/raw_dumps/
 **/neo4j/import/
 **/sandbox/workspace/
 **/sandbox/temp/
+graphify-out/
 *.log
 docker-compose.override.yml
 
@@ -91,3 +92,15 @@ ehthumbs.db
 *.db-wal
 *.db-shm
 *.sqlite-journal
+
+# Local agent rules/skills, operator scripts, reports & full docs (kept local, excluded from git)
+/docs/
+/.agents/
+/.claude/
+/AGENTS.md
+/GEMINI.md
+/skills-lock.json
+/start-demo.ps1
+/scripts/
+/reports/
+*.docx

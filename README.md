@@ -8,7 +8,7 @@
 - **Conditional Spring Reasoning:** Models `MUST`/`MAY`/`NEVER`/`UNKNOWN` bean truth using Cone-of-Influence (COI) slicing, Pseudo-Boolean CDCL, and Projected `#SAT` (`d-DNNF`), plus Spring Data REST / MVC route recovery.
 - **Epistemic Separation & Replay:** Keeps `strict` source-evidenced graphs separate from `dfd-export` projections, preserves typed capability gaps (`PARTIAL`/`UNKNOWN`), and guarantees bit-identical SHA-256 replay.
 - **Web Workbench & MCP (`2025-11-25`):** Browser workbench (`backend/src/main/resources/web/`), Architecture Chat / Graph-RAG (`ADVISORY_UNVERIFIED` quarantine), OASIS SARIF 2.1.0 export, and Streamable HTTP MCP (`/mcp`, 28 tools, 8 resources, 3 prompts).
-- **Isolated Multi-JDK Repair Verification:** 30 deterministic OpenRewrite/AST recipes and 4-gate verification (`Compile & Test`, `JaCoCo`, `AST Purity`, `Negative Control`) in networkless containers (JDK 8/11/17/21).
+- **Isolated Multi-JDK Repair Verification:** 30 deterministic OpenRewrite/AST recipes and 4-gate verification (`Compile & Test (+ JaCoCo coverage)`, `Spring Preservation`, `AST Purity`, `QMOOD/SCC + Behavioral Diff`, with optional `Negative Control`) in networkless containers (JDK 8/11/17/21).
 
 ## Project Structure
 
@@ -31,18 +31,18 @@
 - **JDK 21** (`JAVA_HOME` pointing to JDK 21)
 - **Docker** (optional, for containerized deployment and isolated multi-JDK repair sandboxes)
 
-### Option 1: Docker Compose (Recommended)
+### Option 1: Docker Compose (Passive Online Web Workbench)
 
 ```bash
 docker compose up -d --build
 ```
 
-Open `http://127.0.0.1:8080`.
+Open `http://127.0.0.1:8080`. (Runs the passive web workbench in an isolated container; use Option 2 on a host with Docker if you need isolated multi-JDK container repair verification.)
 
 ### Option 2: Standalone Workbench JAR
 
 ```powershell
-.\mvnw.cmd -B -ntp -pl backend -am package -DskipTests
+.\mvnw.cmd -B -ntp -pl .,backend -am package -DskipTests
 java -Xms512m -Xmx4g -jar backend/target/evo-workbench.jar --online
 ```
 
@@ -51,7 +51,7 @@ On Linux/macOS, replace `.\mvnw.cmd` with `./mvnw`.
 ### Option 3: CLI
 
 ```powershell
-.\mvnw.cmd -B -ntp -pl cli -am package -DskipTests
+.\mvnw.cmd -B -ntp -pl .,cli -am package -DskipTests
 .\evo.cmd --lang vi
 ```
 
@@ -60,7 +60,7 @@ On Linux/macOS, replace `.\mvnw.cmd` with `./mvnw`.
 Run Java module tests:
 
 ```powershell
-.\mvnw.cmd -B -ntp -pl .,analyzer,backend -am test
+.\mvnw.cmd -B -ntp -Pfast-tests test
 ```
 
 Run Web UI checks (Node.js):

@@ -180,8 +180,8 @@ public final class LlmConfigRegistry {
         if (tokenParam == null) tokenParam = role.defaultTokenParam;
         String jsonModeRaw = first(props, env, role.propPrefix + ".jsonMode", role.envPrefix + "_JSON_MODE");
         boolean jsonMode = jsonModeRaw == null ? role.defaultJsonMode : Boolean.parseBoolean(jsonModeRaw);
-        var kind = providerRaw == null ? LlmProviderAdapter.ProviderKind.infer(uri) : LlmProviderAdapter.ProviderKind.parse(providerRaw);
         try {
+            var kind = providerRaw == null ? LlmProviderAdapter.ProviderKind.infer(uri) : LlmProviderAdapter.ProviderKind.parse(providerRaw);
             var adapter = createAdapter(kind, uri, model, apiKey, allowRemote, reqBytes, outTokens, tokenParam, jsonMode, Duration.ofSeconds(120));
             return new RoleState(role, true, Optional.of(adapter), Optional.empty());
         } catch (IllegalArgumentException invalid) {

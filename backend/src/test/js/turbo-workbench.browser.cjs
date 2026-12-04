@@ -26,11 +26,13 @@ async function main([browser, output]) {
   let releaseType;
   const typeResponse = new Promise(resolve => { releaseType = resolve; });
   const server = createServer(async (req, res) => {
-    const route = req.url === '/' ? '/index.html' : req.url;
+    const rawRoute = (req.url || '/').split('?')[0];
+    const route = rawRoute === '/' ? '/index.html' : rawRoute;
     calls.push(route);
     try {
       if (!route.startsWith('/api/')) {
         assert.ok(['/index.html', '/styles.css', '/score-editorial.css', '/sidebar-ux.css', '/sidebar-ux.js',
+          '/onboarding-tour.css', '/onboarding-tour.js',
           '/lucian-components.css', '/lucian-components.js',
           '/github-auth.css', '/github-auth.js', '/github-enterprise.css', '/github-enterprise.js',
           '/github-hub.css', '/repair-studio.css', '/github-hub.js', '/repair-studio.js',

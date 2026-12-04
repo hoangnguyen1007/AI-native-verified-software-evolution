@@ -5,7 +5,7 @@ const tools=require('../../../main/resources/polyglot/architecture/tools.cjs');
 const models=require('../../../main/resources/polyglot/architecture/bridge-models.cjs');
 const {sha}=require('../../../main/resources/polyglot/architecture/common.cjs');
 const {libraries}=require('./architecture-fixture.cjs');
-let sdk;before(async()=>{sdk=await tools.load('.evo/tools/m845-architecture',undefined,undefined,undefined,'D:/UIT/evo-tool-cache/m845-bridge-native-node-v1');});
+let sdk;before(async()=>{sdk=await tools.load('.evo/tools/m845-architecture',undefined,undefined,undefined,process.env.EVO_BRIDGE_NATIVE_ROOT||'.evo/tools/m845-bridge-native-node-v1');});
 async function analyze(files,binding,context={}){
   files={'bridge.json':JSON.stringify({schema:'architecture-bridge-bindings:m8.4-v1',...binding}),...files};
   return worker.analyze({schema:'architecture-request:m8.4-v1',scope:sha('registered native bridge controls'),repository:'urn:fixture:bridges',app:'app',profiles:[],context:{conditions:{},bridgeModels:'bridge.json',...context},files:[...Object.entries(files).map(([path,text])=>({path,text,sha256:sha(text),role:'main'})),...(context.nativeLibraries?libraries(['protobufjs','long']):context.workerRoots?libraries():[])]},{tools:sdk});

@@ -565,7 +565,9 @@
       agentic:Boolean(scope.agentEnabled),reviewerAgentic:false,
       includeSource:Boolean(scope.provider && !scope.provider.remote)
     });
-    const newId = () => crypto.randomUUID();
+    const newId = () => window.EvoModel?.safeRandomId ? window.EvoModel.safeRandomId()
+      : (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID()
+        : ('id-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)));
     let active;
     try { active = sessionStorage.getItem(activeKey); } catch (_) { /* Use the in-memory session. */ }
     active ||= sessions.get(activeKey) || newId();
@@ -1160,7 +1162,7 @@
       for (const turn of prior.reverse()) {
         const pair = [{role:'user',content:turn.question},{role:'assistant',content:shortHistory(turn.result.answer)}];
         const pairBytes = new TextEncoder().encode(JSON.stringify(pair)).length;
-        if (historyBytes + pairBytes > 96_000) break;
+        if (historyBytes + pairBytes > 48_000) break;
         messages.unshift(...pair);
         historyBytes += pairBytes;
       }

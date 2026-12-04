@@ -1995,6 +1995,13 @@ public final class JavaRepairRecipes {
             String q = imp.getQualifiedIdentifier().toString();
             return q.equals("java.time.Duration") || q.equals("java.time.*");
         });
+        boolean hasFutureImport = unit.getImports().stream().anyMatch(imp -> {
+            String q = imp.getQualifiedIdentifier().toString();
+            return q.equals("java.util.concurrent.Future")
+                    || q.equals("java.util.concurrent.CompletableFuture")
+                    || q.equals("java.util.concurrent.ScheduledFuture")
+                    || q.equals("java.util.concurrent.*");
+        });
         for (var member : owner.getMembers()) {
             if (!(member instanceof MethodTree method) || method.getReturnType() == null
                     || method.getBody() == null) continue;
@@ -2011,10 +2018,27 @@ public final class JavaRepairRecipes {
                         if (cr.isPresent()) {
                             String callText = text.substring(cr.orElseThrow().start(), cr.orElseThrow().end());
                             if ("get".equals(mName) && callText.endsWith("()")) {
-                                int openParen = cr.orElseThrow().end() - 2;
-                                foundPatch.add(new TextPatch(openParen, cr.orElseThrow().end(), "(3L, TimeUnit.SECONDS)"));
-                                neededImport[0] = "java.util.concurrent.TimeUnit";
-                                return null;
+                                String receiverLower = ms.getExpression().toString().toLowerCase(Locale.ROOT);
+                                boolean deniedReceiver = receiverLower.contains("optional") || receiverLower.contains("opt")
+                                        || receiverLower.contains("threadlocal") || receiverLower.contains("atomic")
+                                        || receiverLower.contains("supplier") || receiverLower.contains("ref")
+                                        || receiverLower.contains("context") || receiverLower.contains("holder")
+                                        || receiverLower.contains("map") || receiverLower.contains("list")
+                                        || receiverLower.contains("set") || receiverLower.contains("cache")
+                                        || receiverLower.contains("config") || receiverLower.contains("env")
+                                        || receiverLower.contains("props") || receiverLower.contains("bean");
+                                boolean futureReceiver = hasFutureImport
+                                        || receiverLower.contains("future") || receiverLower.contains("async")
+                                        || receiverLower.contains("submit") || receiverLower.contains("task")
+                                        || receiverLower.contains("promise") || receiverLower.contains("call")
+                                        || receiverLower.contains("exec") || receiverLower.contains("cf")
+                                        || receiverLower.contains("worker") || receiverLower.contains("result");
+                                if (!deniedReceiver && futureReceiver) {
+                                    int openParen = cr.orElseThrow().end() - 2;
+                                    foundPatch.add(new TextPatch(openParen, cr.orElseThrow().end(), "(3L, TimeUnit.SECONDS)"));
+                                    neededImport[0] = "java.util.concurrent.TimeUnit";
+                                    return null;
+                                }
                             }
                             if ("block".equals(mName) && !callText.contains(".timeout(")) {
                                 int dotBlock = callText.lastIndexOf(".block()");
@@ -2270,9 +2294,16 @@ public final class JavaRepairRecipes {
                         break;
                     }
                 } else if (!collabPath.isEmpty()) {
+                    var bodyRange = range(primaryParsed, m.getBody(), text.length()).orElse(mr.orElseThrow());
+                    int startLine = lineNumberAt(text, bodyRange.start());
+                    int endLine = lineNumberAt(text, bodyRange.end());
+                    if (startLine <= 0 || endLine < startLine) {
+                        startLine = lineNumberAt(text, mr.orElseThrow().start());
+                        endLine = lineNumberAt(text, mr.orElseThrow().end());
+                    }
                     var outcome = OpenRewriteCompoundRecipes.apply(
                             new OpenRewriteCompoundRecipes.CompoundRequest(
-                                    recipe, primarySource.path(), mName, 0, 0,
+                                    recipe, primarySource.path(), mName, startLine, endLine,
                                     collabPath, "", mName + "Extracted", collabField, Set.of(), Set.of()),
                             filesMap);
                     if (outcome.applied() && !outcome.changes().isEmpty()) {

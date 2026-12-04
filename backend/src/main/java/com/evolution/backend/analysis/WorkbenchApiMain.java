@@ -393,7 +393,8 @@ public final class WorkbenchApiMain {
                                 oauthConfigStore, accountStore)
                                 .withWebhookSecretListener(githubWebhooks::updateSecret);
                         var authApi = new com.evolution.backend.auth.AuthHttpApi(
-                                oauthService, githubRest, api.limits(), githubWebhooks::isConfigured);
+                                oauthService, githubRest, api.limits(), githubWebhooks::isConfigured)
+                                .withOnlineMode(launch.onlineMode());
                         var githubDiffs = new com.evolution.backend.github.GitHubPrDiffService(
                                 githubRest, jobs, connections, store, reports, directory.resolve("github-diffs"));
                         var webhookAutomation = new com.evolution.backend.github.GitHubWebhookAutomationService(

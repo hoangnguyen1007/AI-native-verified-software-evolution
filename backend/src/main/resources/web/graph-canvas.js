@@ -1019,10 +1019,10 @@
       expand.title = 'Expand map (F)';
       zoom.append(expand, popoutBtn);
 
+      const controlsStrip = append(el('div', 'graph-controls-strip'), filterChips, layerPills);
       const stage = append(
         el('div', 'graph-stage'),
-        filterChips,
-        layerPills,
+        controlsStrip,
         append(el('div', 'graph-stage-controls'), filter, engineBadge, zoom),
         canvas,
         hoverBar,
@@ -1200,7 +1200,7 @@
             selector: 'node', style: {
               label: 'data(label)', 'font-size': 12, 'font-weight': 600, color: color('--map-label'),
               shape: 'round-rectangle', 'background-color': color('--map-node'), 'border-color': color('--map-node-border'), 'border-width': 1.2,
-              width: 'data(nodeWidth)', height: 34, 'text-valign': 'center', 'text-halign': 'center', 'text-wrap': 'ellipsis', 'text-max-width': 115
+              width: 'data(nodeWidth)', height: 34, 'text-valign': 'center', 'text-halign': 'center', 'text-wrap': 'ellipsis', 'text-max-width': 'data(textMaxWidth)'
             }
           },
           {
@@ -1248,12 +1248,16 @@
           : [
               ...graph.nodes.filter(item => included.has(item.id)).map(item => {
                 const deg = degree.get(item.id) || 0;
+                const lbl = label(item);
+                const minW = isSuperNode(item) ? 160 : 96 + Math.min(24, deg * 2);
+                const nodeWidth = Math.min(240, Math.max(minW, Math.round(String(lbl || '').length * 7.6 + 26)));
                 return {
                   data: {
                     ...item,
-                    label: label(item),
+                    label: lbl,
                     fullLabel: fullLabel(item),
-                    nodeWidth: Math.min(180, isSuperNode(item) ? 148 : 88 + deg * 4),
+                    nodeWidth,
+                    textMaxWidth: Math.max(76, nodeWidth - 16),
                     parent: included.has(item.parent) ? item.parent : undefined,
                     activationStatus: item.properties?.activationStatus,
                     external: Boolean(item.origin && item.origin !== 'PROJECT'),

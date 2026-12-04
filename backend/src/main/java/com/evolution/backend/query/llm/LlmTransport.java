@@ -294,6 +294,7 @@ public final class LlmTransport {
                     }
                     return new StreamOutcome(200, contentType, all);
                 }
+                boolean streamStarted = false;
                 var rawCapture = new ByteArrayOutputStream();
                 try (var in = response.body();
                      var reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
@@ -302,12 +303,22 @@ public final class LlmTransport {
                         if (cancelled.getAsBoolean() || System.nanoTime() > deadline) {
                             throw new LlmProviderAdapter.LlmException(LlmProviderAdapter.ErrorCode.RESOURCE_LIMIT, 200, "Stream cancelled or timed out");
                         }
+                        streamStarted = true;
                         byte[] lineBytes = (line + "\n").getBytes(StandardCharsets.UTF_8);
                         if (rawCapture.size() + lineBytes.length <= MAX_RESPONSE_BYTES) {
                             rawCapture.writeBytes(lineBytes);
                         }
                         onSseLine.accept(line);
                     }
+                } catch (IOException io) {
+                    if (!streamStarted && attempt < MAX_RETRIES && !cancelled.getAsBoolean()) {
+                        attempt++;
+                        sleepCancellable(300L << attempt, cancelled);
+                        continue;
+                    }
+                    throw new LlmProviderAdapter.LlmException(
+                            cancelled.getAsBoolean() ? LlmProviderAdapter.ErrorCode.RESOURCE_LIMIT : LlmProviderAdapter.ErrorCode.PROVIDER_UNAVAILABLE,
+                            0, sanitizeText(io.getMessage()));
                 }
                 return new StreamOutcome(200, contentType, rawCapture.toByteArray());
             } catch (LlmProviderAdapter.LlmException ex) {

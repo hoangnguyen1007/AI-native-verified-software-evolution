@@ -1,3 +1,20 @@
+FROM eclipse-temurin:21-jdk AS builder
+
+WORKDIR /build
+
+COPY mvnw pom.xml ./
+COPY .mvn .mvn
+COPY analyzer analyzer
+COPY analyzer-maven analyzer-maven
+COPY analyzer-filesystem analyzer-filesystem
+COPY analyzer-execution analyzer-execution
+COPY analyzer-javaparser analyzer-javaparser
+COPY analyzer-treesitter analyzer-treesitter
+COPY backend backend
+COPY cli cli
+
+RUN chmod +x mvnw && ./mvnw -B -ntp -pl .,backend -am package -DskipTests
+
 FROM eclipse-temurin:21-jdk-alpine
 
 RUN apk add --no-cache git curl ca-certificates tzdata libc6-compat libstdc++ \
@@ -8,7 +25,7 @@ RUN apk add --no-cache git curl ca-certificates tzdata libc6-compat libstdc++ \
 
 WORKDIR /app
 
-COPY --chown=evo:evo backend/target/evo-workbench.jar /app/evo-workbench.jar
+COPY --from=builder --chown=evo:evo /build/backend/target/evo-workbench.jar /app/evo-workbench.jar
 
 ENV EVO_ONLINE_MODE=true \
     EVO_BIND_HOST=0.0.0.0 \

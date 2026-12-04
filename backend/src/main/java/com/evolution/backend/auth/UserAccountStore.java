@@ -7,7 +7,10 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.regex.Pattern;
 import javax.crypto.SecretKeyFactory;
@@ -164,11 +167,14 @@ public final class UserAccountStore implements AutoCloseable {
     /** Authenticated PAT lookup result pairing the owning account and token metadata. */
     public record ResolvedToken(Account account, PersonalAccessToken token) {}
 
+    private static final int MAX_READER_POOL_SIZE = 8;
+
     private final Path dbFile;
     private final Connection connection;
     private final ReentrantReadWriteLock rwLock = new ReentrantReadWriteLock();
     private final CopyOnWriteArrayList<Connection> readerConnections = new CopyOnWriteArrayList<>();
-    private final ThreadLocal<Connection> readerConn = ThreadLocal.withInitial(this::openReaderConnection);
+    private final ArrayBlockingQueue<Connection> readerPool = new ArrayBlockingQueue<>(MAX_READER_POOL_SIZE);
+    private final AtomicInteger createdReaders = new AtomicInteger(0);
     private volatile boolean closed = false;
     private final SecureRandom random = new SecureRandom();
     private final byte[] dummySalt;
@@ -189,20 +195,66 @@ public final class UserAccountStore implements AutoCloseable {
         }
     }
 
-    private Connection readConnection() {
+    private Connection borrowReaderConnection() {
         if (rwLock.isWriteLockedByCurrentThread() || closed) {
             return connection;
         }
         try {
-            Connection c = readerConn.get();
-            if (c == null || c.isClosed()) {
-                readerConn.remove();
-                c = readerConn.get();
+            Connection pooled = readerPool.poll();
+            if (pooled != null && !pooled.isClosed()) {
+                return pooled;
             }
-            return c;
+            if (pooled != null) {
+                readerConnections.remove(pooled);
+                createdReaders.decrementAndGet();
+            }
+            while (true) {
+                int current = createdReaders.get();
+                if (current >= MAX_READER_POOL_SIZE) {
+                    break;
+                }
+                if (createdReaders.compareAndSet(current, current + 1)) {
+                    try {
+                        return openReaderConnection();
+                    } catch (RuntimeException ex) {
+                        createdReaders.decrementAndGet();
+                        throw ex;
+                    }
+                }
+            }
+            Connection waited = readerPool.poll(5, TimeUnit.SECONDS);
+            if (waited != null && !waited.isClosed()) {
+                return waited;
+            }
+            return connection;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return connection;
         } catch (SQLException err) {
             return connection;
         }
+    }
+
+    private void releaseReaderConnection(Connection conn) {
+        if (conn == null || conn == connection) {
+            return;
+        }
+        try {
+            if (closed || conn.isClosed() || !readerPool.offer(conn)) {
+                readerConnections.remove(conn);
+                createdReaders.decrementAndGet();
+                try {
+                    conn.close();
+                } catch (SQLException ignored) {}
+            }
+        } catch (SQLException ignored) {
+            readerConnections.remove(conn);
+            createdReaders.decrementAndGet();
+        }
+    }
+
+    int openReaderConnectionCount() {
+        return readerConnections.size();
     }
 
     public UserAccountStore(Path dbFile) {
@@ -285,12 +337,14 @@ public final class UserAccountStore implements AutoCloseable {
 
     public boolean hasRegisteredUsers() {
         rwLock.readLock().lock();
-        try (PreparedStatement ps = readConnection().prepareStatement("SELECT 1 FROM user_accounts LIMIT 1");
+        Connection rc = borrowReaderConnection();
+        try (PreparedStatement ps = rc.prepareStatement("SELECT 1 FROM user_accounts LIMIT 1");
              ResultSet rs = ps.executeQuery()) {
             return rs.next();
         } catch (SQLException err) {
             throw new IllegalStateException("Account lookup failed", err);
         } finally {
+            releaseReaderConnection(rc);
             rwLock.readLock().unlock();
         }
     }
@@ -300,7 +354,8 @@ public final class UserAccountStore implements AutoCloseable {
             return Optional.empty();
         }
         rwLock.readLock().lock();
-        try (PreparedStatement ps = readConnection().prepareStatement(
+        Connection rc = borrowReaderConnection();
+        try (PreparedStatement ps = rc.prepareStatement(
                 "SELECT user_id, username, display_name, email, role, github_user_id, github_login, "
                         + "github_avatar_url, disabled, password_hash, created_at_ms, updated_at_ms "
                         + "FROM user_accounts WHERE user_id = ?")) {
@@ -311,6 +366,7 @@ public final class UserAccountStore implements AutoCloseable {
         } catch (SQLException err) {
             throw new IllegalStateException("Account lookup failed", err);
         } finally {
+            releaseReaderConnection(rc);
             rwLock.readLock().unlock();
         }
     }
@@ -318,7 +374,8 @@ public final class UserAccountStore implements AutoCloseable {
     public List<Account> listUsers() {
         var out = new ArrayList<Account>();
         rwLock.readLock().lock();
-        try (PreparedStatement ps = readConnection().prepareStatement(
+        Connection rc = borrowReaderConnection();
+        try (PreparedStatement ps = rc.prepareStatement(
                 "SELECT user_id, username, display_name, email, role, github_user_id, github_login, "
                         + "github_avatar_url, disabled, password_hash, created_at_ms, updated_at_ms "
                         + "FROM user_accounts ORDER BY created_at_ms ASC, user_id ASC");
@@ -329,6 +386,7 @@ public final class UserAccountStore implements AutoCloseable {
         } catch (SQLException err) {
             throw new IllegalStateException("Failed to list user accounts", err);
         } finally {
+            releaseReaderConnection(rc);
             rwLock.readLock().unlock();
         }
         return List.copyOf(out);
@@ -359,6 +417,11 @@ public final class UserAccountStore implements AutoCloseable {
      */
     public Account register(String rawEmail, Optional<String> rawUsernameOpt,
             Optional<String> rawDisplayName, char[] password) {
+        return register(rawEmail, rawUsernameOpt, rawDisplayName, password, true);
+    }
+
+    public Account register(String rawEmail, Optional<String> rawUsernameOpt,
+            Optional<String> rawDisplayName, char[] password, boolean allowFirstUserAdmin) {
         Objects.requireNonNull(password, "password");
         String hashB64;
         String saltB64;
@@ -419,7 +482,7 @@ public final class UserAccountStore implements AutoCloseable {
                 username = allocateSequentialUsername(deriveUsernameBaseFromEmail(email));
             }
             String displayName = explicitDisplayName.orElse(username);
-            String role = countTotalUsers() == 0 ? ROLE_ADMIN : ROLE_MEMBER;
+            String role = (allowFirstUserAdmin && countTotalUsers() == 0) ? ROLE_ADMIN : ROLE_MEMBER;
             try (PreparedStatement ps = connection.prepareStatement(
                     "INSERT INTO user_accounts (user_id, username, username_lower, email, email_lower, "
                             + "display_name, password_hash, password_salt, password_iterations, role, "
@@ -474,7 +537,8 @@ public final class UserAccountStore implements AutoCloseable {
             String saltB64 = "";
             int iterations = PBKDF2_ITERATIONS;
             rwLock.readLock().lock();
-            try (PreparedStatement ps = readConnection().prepareStatement(
+            Connection rc = borrowReaderConnection();
+            try (PreparedStatement ps = rc.prepareStatement(
                     "SELECT user_id, username, display_name, email, role, github_user_id, github_login, "
                             + "github_avatar_url, disabled, password_hash, password_salt, password_iterations, "
                             + "created_at_ms, updated_at_ms "
@@ -492,6 +556,7 @@ public final class UserAccountStore implements AutoCloseable {
             } catch (SQLException err) {
                 throw new IllegalStateException("Authentication lookup failed", err);
             } finally {
+                releaseReaderConnection(rc);
                 rwLock.readLock().unlock();
             }
 
@@ -534,7 +599,8 @@ public final class UserAccountStore implements AutoCloseable {
             String oldSaltB64 = "";
             int oldIterations = PBKDF2_ITERATIONS;
             rwLock.readLock().lock();
-            try (PreparedStatement ps = readConnection().prepareStatement(
+            Connection rc = borrowReaderConnection();
+            try (PreparedStatement ps = rc.prepareStatement(
                     "SELECT user_id, username, display_name, email, role, github_user_id, github_login, "
                             + "github_avatar_url, disabled, password_hash, password_salt, password_iterations, "
                             + "created_at_ms, updated_at_ms FROM user_accounts WHERE user_id = ? LIMIT 1")) {
@@ -551,6 +617,7 @@ public final class UserAccountStore implements AutoCloseable {
             } catch (SQLException err) {
                 throw new IllegalStateException("Failed to load user profile", err);
             } finally {
+                releaseReaderConnection(rc);
                 rwLock.readLock().unlock();
             }
 
@@ -761,6 +828,16 @@ public final class UserAccountStore implements AutoCloseable {
             String displayName,
             String email,
             String avatarUrl) {
+        return upsertFromGitHubSignIn(githubUserId, githubLogin, displayName, email, avatarUrl, true);
+    }
+
+    public Account upsertFromGitHubSignIn(
+            String githubUserId,
+            String githubLogin,
+            String displayName,
+            String email,
+            String avatarUrl,
+            boolean allowFirstUserAdmin) {
         String cleanGhId = Objects.requireNonNull(githubUserId, "githubUserId").strip();
         String cleanLogin = Objects.requireNonNull(githubLogin, "githubLogin").strip();
         String safeAvatar = AuthenticatedUser.safeAvatarUrl(avatarUrl);
@@ -793,7 +870,7 @@ public final class UserAccountStore implements AutoCloseable {
                 return findById(acc.userId()).orElseThrow();
             }
 
-            String role = countTotalUsers() == 0 ? ROLE_ADMIN : ROLE_MEMBER;
+            String role = (allowFirstUserAdmin && countTotalUsers() == 0) ? ROLE_ADMIN : ROLE_MEMBER;
             String userId = "usr_" + randomHex(16);
             String baseUsername = sanitizeGitHubUsername(cleanLogin);
             String uniqueUsername = allocateUniqueUsername(baseUsername);
@@ -844,8 +921,9 @@ public final class UserAccountStore implements AutoCloseable {
                 } catch (SQLException ignored) {
                 }
             }
+            readerPool.clear();
             readerConnections.clear();
-            readerConn.remove();
+            createdReaders.set(0);
             try {
                 connection.close();
             } catch (SQLException ignored) {
@@ -1197,7 +1275,8 @@ public final class UserAccountStore implements AutoCloseable {
         String cleanProject = validateProjectId(projectId);
         var out = new ArrayList<ProjectMembership>();
         rwLock.readLock().lock();
-        try (PreparedStatement ps = readConnection().prepareStatement(
+        Connection rcList = borrowReaderConnection();
+        try (PreparedStatement ps = rcList.prepareStatement(
                 "SELECT project_id, user_id, team_name, project_role, created_at_ms "
                         + "FROM project_memberships WHERE project_id = ? ORDER BY created_at_ms ASC, user_id ASC")) {
             ps.setString(1, cleanProject);
@@ -1214,6 +1293,7 @@ public final class UserAccountStore implements AutoCloseable {
         } catch (SQLException err) {
             throw new IllegalStateException("Failed to list project memberships", err);
         } finally {
+            releaseReaderConnection(rcList);
             rwLock.readLock().unlock();
         }
         return List.copyOf(out);
@@ -1224,7 +1304,8 @@ public final class UserAccountStore implements AutoCloseable {
             return Optional.empty();
         }
         rwLock.readLock().lock();
-        try (PreparedStatement ps = readConnection().prepareStatement(
+        Connection rcRole = borrowReaderConnection();
+        try (PreparedStatement ps = rcRole.prepareStatement(
                 "SELECT project_role FROM project_memberships WHERE project_id = ? AND user_id = ? LIMIT 1")) {
             ps.setString(1, projectId.strip());
             ps.setString(2, userId.strip());
@@ -1234,6 +1315,7 @@ public final class UserAccountStore implements AutoCloseable {
         } catch (SQLException err) {
             throw new IllegalStateException("Project role lookup failed", err);
         } finally {
+            releaseReaderConnection(rcRole);
             rwLock.readLock().unlock();
         }
     }
@@ -1322,7 +1404,8 @@ public final class UserAccountStore implements AutoCloseable {
         if (userId == null || userId.isBlank()) return List.of();
         var out = new ArrayList<PersonalAccessToken>();
         rwLock.readLock().lock();
-        try (PreparedStatement ps = readConnection().prepareStatement(
+        Connection rcPatList = borrowReaderConnection();
+        try (PreparedStatement ps = rcPatList.prepareStatement(
                 "SELECT token_id, user_id, label, token_prefix, scopes, created_at_ms, expires_at_ms, last_used_at_ms, revoked_at_ms "
                         + "FROM personal_access_tokens WHERE user_id = ? ORDER BY created_at_ms DESC, token_id ASC")) {
             ps.setString(1, userId.strip());
@@ -1334,6 +1417,7 @@ public final class UserAccountStore implements AutoCloseable {
         } catch (SQLException err) {
             throw new IllegalStateException("Failed to list personal access tokens", err);
         } finally {
+            releaseReaderConnection(rcPatList);
             rwLock.readLock().unlock();
         }
         return List.copyOf(out);
@@ -1392,7 +1476,8 @@ public final class UserAccountStore implements AutoCloseable {
 
         rwLock.readLock().lock();
         try {
-            try (PreparedStatement ps = readConnection().prepareStatement(
+            Connection rcAuthPat = borrowReaderConnection();
+            try (PreparedStatement ps = rcAuthPat.prepareStatement(
                     "SELECT token_id, user_id, label, token_prefix, token_hash, scopes, created_at_ms, expires_at_ms, last_used_at_ms, revoked_at_ms "
                             + "FROM personal_access_tokens WHERE token_hash = ? LIMIT 1")) {
                 ps.setString(1, candidateHash);
@@ -1404,6 +1489,8 @@ public final class UserAccountStore implements AutoCloseable {
                 }
             } catch (SQLException err) {
                 throw new IllegalStateException("PAT lookup failed", err);
+            } finally {
+                releaseReaderConnection(rcAuthPat);
             }
             if (pat == null || storedHash == null) {
                 return Optional.empty();

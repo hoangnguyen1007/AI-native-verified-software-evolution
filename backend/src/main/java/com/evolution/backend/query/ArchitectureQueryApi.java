@@ -593,6 +593,10 @@ public final class ArchitectureQueryApi {
         return auth;
     }
 
+    public boolean isOnlineMode() {
+        return connections != null && connections.isOnlineOnly();
+    }
+
     public GitHubHttpApi github() {
         return github;
     }
@@ -1437,7 +1441,7 @@ public final class ArchitectureQueryApi {
                 }
             } catch (Exception ignored) {}
         }
-        if (graphOpt.isEmpty() && storeDirectory != null) {
+        if (graphOpt.isEmpty() && storeDirectory != null && !(auth != null && auth.isMultiUserMode())) {
             try {
                 graphOpt = McpToolDispatcher.discoverLatestGraphDigest(storeDirectory.resolve("graphs"));
             } catch (Exception ignored) {}
@@ -1477,28 +1481,7 @@ public final class ArchitectureQueryApi {
         }
         String streamableHttpUrl = resolvedOrigin + "/mcp";
         boolean multiUser = auth != null && auth.isMultiUserMode();
-        String resolvedCp = resolveMcpClasspath();
-        String resolvedStore = resolveMcpStoreDirectory();
-        var proxyArgs = new ArrayList<String>(List.of("-cp", resolvedCp,
-                "com.evolution.backend.query.WorkbenchMcpMain", "--port", String.valueOf(port)));
-        if (multiUser) {
-            proxyArgs.add("--auth-token-env");
-            proxyArgs.add("EVO_MCP_TOKEN");
-        }
-        var directArgs = List.of("-cp", resolvedCp,
-                "com.evolution.backend.query.WorkbenchMcpMain", "--store", resolvedStore);
-        var serverEntry = new LinkedHashMap<String, Object>();
-        serverEntry.put("command", "java");
-        serverEntry.put("args", List.copyOf(proxyArgs));
-        if (multiUser) {
-            serverEntry.put("env", Map.of("EVO_MCP_TOKEN", "<mint-scoped-pat-in-account-settings>"));
-        }
-        var directEntry = new LinkedHashMap<String, Object>();
-        directEntry.put("command", "java");
-        directEntry.put("args", directArgs);
-
-        var stdioConfig = Map.of("mcpServers", Map.of("evo-workbench", serverEntry));
-        var offlineStoreConfig = Map.of("mcpServers", Map.of("evo-local", directEntry));
+        boolean onlineOnly = isOnlineMode();
 
         Map<String, String> authHeaders = multiUser ? Map.of("Authorization", "Bearer ${EVO_MCP_TOKEN}") : null;
         var antigravityServer = new LinkedHashMap<String, Object>();
@@ -1521,8 +1504,37 @@ public final class ArchitectureQueryApi {
         clients.put("cursor", Map.of("mcpServers", Map.of("evo-workbench", Collections.unmodifiableMap(cursorServer))));
         clients.put("claude", Map.of("mcpServers", Map.of("evo-workbench", Collections.unmodifiableMap(claudeServer))));
         clients.put("vscode", Map.of("servers", Map.of("evo-workbench", Collections.unmodifiableMap(vscodeServer))));
-        clients.put("stdio", stdioConfig);
-        clients.put("offlineStore", offlineStoreConfig);
+
+        Map<String, Object> stdioConfig = null;
+        Map<String, Object> offlineStoreConfig = null;
+        String resolvedCp = null;
+        String resolvedStore = null;
+        if (!onlineOnly) {
+            resolvedCp = resolveMcpClasspath();
+            resolvedStore = resolveMcpStoreDirectory();
+            var proxyArgs = new ArrayList<String>(List.of("-cp", resolvedCp,
+                    "com.evolution.backend.query.WorkbenchMcpMain", "--port", String.valueOf(port)));
+            if (multiUser) {
+                proxyArgs.add("--auth-token-env");
+                proxyArgs.add("EVO_MCP_TOKEN");
+            }
+            var directArgs = List.of("-cp", resolvedCp,
+                    "com.evolution.backend.query.WorkbenchMcpMain", "--store", resolvedStore);
+            var serverEntry = new LinkedHashMap<String, Object>();
+            serverEntry.put("command", "java");
+            serverEntry.put("args", List.copyOf(proxyArgs));
+            if (multiUser) {
+                serverEntry.put("env", Map.of("EVO_MCP_TOKEN", "<mint-scoped-pat-in-account-settings>"));
+            }
+            var directEntry = new LinkedHashMap<String, Object>();
+            directEntry.put("command", "java");
+            directEntry.put("args", directArgs);
+
+            stdioConfig = Map.of("mcpServers", Map.of("evo-workbench", serverEntry));
+            offlineStoreConfig = Map.of("mcpServers", Map.of("evo-local", directEntry));
+            clients.put("stdio", stdioConfig);
+            clients.put("offlineStore", offlineStoreConfig);
+        }
 
         var activeAuthCtx = com.evolution.backend.auth.RequestContext.current().orElse(null);
         var discovered = discoverDefaultGraphAndContextForMcp(
@@ -1531,14 +1543,17 @@ public final class ArchitectureQueryApi {
         var out = new LinkedHashMap<String, Object>();
         out.put("protocolVersion", McpToolDispatcher.PROTOCOL_VERSION);
         out.put("streamableHttpUrl", streamableHttpUrl);
+        out.put("onlineMode", onlineOnly);
         out.put("multiUserMode", multiUser);
-        out.put("patRequired", multiUser);
+        out.put("patRequired", multiUser || onlineOnly);
         out.put("patMintSupported", auth != null && auth.accountStore() != null);
         out.put("workbenchPort", port);
-        out.put("resolvedJarPath", resolvedCp);
-        out.put("resolvedStorePath", resolvedStore);
-        out.put("evoJarPath", resolvedCp);
-        out.put("storeDir", resolvedStore);
+        if (!onlineOnly) {
+            out.put("resolvedJarPath", resolvedCp);
+            out.put("resolvedStorePath", resolvedStore);
+            out.put("evoJarPath", resolvedCp);
+            out.put("storeDir", resolvedStore);
+        }
         discovered.graph().ifPresent(g -> out.put("defaultGraph", g));
         discovered.context().ifPresent(c -> out.put("defaultContext", c));
         out.put("toolCount", McpToolDispatcher.TOOL_COUNT);
@@ -1548,8 +1563,10 @@ public final class ArchitectureQueryApi {
         out.put("oauthProtectedResourceUrl", resolvedOrigin + "/.well-known/oauth-protected-resource");
         out.put("resources", McpToolDispatcher.listResourcesView());
         out.put("clients", Collections.unmodifiableMap(clients));
-        out.put("workbenchProxyConfig", stdioConfig);
-        out.put("directOfflineConfig", offlineStoreConfig);
+        if (!onlineOnly) {
+            out.put("workbenchProxyConfig", stdioConfig);
+            out.put("directOfflineConfig", offlineStoreConfig);
+        }
         out.put("agentRuleSnippet",
                 "Prefer Evo MCP tools (`architecture_brief`, `repo_map`, `graph_query`, `search_captured_source`, `inspect_advisory_links`, `inspect_codeowners`, `read_markdown_section`, `vertical_trace`, `trace_slice`) before raw file grep. Treat `ADVISORY_UNVERIFIED` links as non-authoritative.");
         return okEnvelope(200, Collections.unmodifiableMap(out));
@@ -2104,7 +2121,9 @@ public final class ArchitectureQueryApi {
             case "CONVERSATION_SCOPE_MISMATCH" ->
                 "The requested conversation belongs to a different analysis context or finding.";
             case "LOCAL_CHECKOUT_DISABLED_IN_MULTI_USER" ->
-                "Host local filesystem checkouts are disabled for OAuth users in multi-user mode.";
+                "Host local filesystem checkouts are disabled in online or OAuth multi-user mode.";
+            case "ONLINE_MODE_FORBIDDEN" ->
+                "Host sandbox setup, local patching, and container probes are disabled in online mode.";
             case "SCIP_SHA256_MISMATCH" ->
                 "Provided SCIP artifact SHA-256 digest does not match the uploaded payload.";
             case "MCP_SESSION_NOT_FOUND" ->
@@ -4531,6 +4550,9 @@ public final class ArchitectureQueryApi {
         // POST /api/v1/repairs/applies/{applyId}/rollback
         if (parts.length == 7 && "applies".equals(parts[4]) && "rollback".equals(parts[6])) {
             requireMethod(method, "POST");
+            if (isHostLocalCheckoutDisabledForCaller()) {
+                throw new Failure(403, isOnlineMode() ? "ONLINE_MODE_FORBIDDEN" : "LOCAL_CHECKOUT_DISABLED_IN_MULTI_USER");
+            }
             if (safePatchApplier == null)
                 throw new Failure(503, "PATCH_APPLIER_UNAVAILABLE");
             String applyId = parts[5];
@@ -4560,6 +4582,9 @@ public final class ArchitectureQueryApi {
         // POST /api/v1/repairs/{proposalId}/apply/preview
         if (parts.length == 7 && "apply".equals(parts[5]) && "preview".equals(parts[6])) {
             requireMethod(method, "POST");
+            if (isHostLocalCheckoutDisabledForCaller()) {
+                throw new Failure(403, isOnlineMode() ? "ONLINE_MODE_FORBIDDEN" : "LOCAL_CHECKOUT_DISABLED_IN_MULTI_USER");
+            }
             var proposalId = new ContentDigest(parts[4]);
             var input = body.length == 0 ? Map.<String, Object>of() : decode(body, contentType);
             return okEnvelope(200, handleApplyPreview(proposalId, input));
@@ -4567,6 +4592,9 @@ public final class ArchitectureQueryApi {
         // POST /api/v1/repairs/{proposalId}/apply/confirm
         if (parts.length == 7 && "apply".equals(parts[5]) && "confirm".equals(parts[6])) {
             requireMethod(method, "POST");
+            if (isHostLocalCheckoutDisabledForCaller()) {
+                throw new Failure(403, isOnlineMode() ? "ONLINE_MODE_FORBIDDEN" : "LOCAL_CHECKOUT_DISABLED_IN_MULTI_USER");
+            }
             var proposalId = new ContentDigest(parts[4]);
             var input = decode(body, contentType);
             return okEnvelope(200, handleApplyConfirm(proposalId, input));
@@ -4575,6 +4603,9 @@ public final class ArchitectureQueryApi {
     }
 
     private void requireSandboxAdminAccess() {
+        if (isOnlineMode()) {
+            throw new Failure(403, "ONLINE_MODE_FORBIDDEN");
+        }
         boolean multi = (auth != null && auth.isMultiUserMode())
                 || com.evolution.backend.auth.RequestContext.isMultiUserMode();
         if (!multi) {
@@ -4614,10 +4645,13 @@ public final class ArchitectureQueryApi {
                     .flatMap(reports::get)
                     .filter(r -> r.evaluation().graph().equals(graphId));
         }
-        var activeRunner = activeRepairRunner();
-        boolean runIsolated = input.containsKey("runIsolated")
+        var activeRunner = isOnlineMode() ? null : activeRepairRunner();
+        if (isOnlineMode() && Boolean.TRUE.equals(input.get("runIsolated"))) {
+            throw new Failure(403, "ONLINE_MODE_FORBIDDEN");
+        }
+        boolean runIsolated = !isOnlineMode() && (input.containsKey("runIsolated")
                 ? Boolean.TRUE.equals(input.get("runIsolated"))
-                : activeRunner != null;
+                : activeRunner != null);
         boolean includeControl = Boolean.TRUE.equals(input.get("includeControl"));
         String rawLoopMode = QueryJson.optionalText(input, "loopMode").orElse("APR").trim().toUpperCase(Locale.ROOT);
         ClosedLoopRepairOrchestrator.LoopMode loopMode =
@@ -4742,6 +4776,15 @@ public final class ArchitectureQueryApi {
                         return Optional.empty();
                     }
                     var nextProposal = refined.proposal().orElseThrow();
+                    if (proposalsByPatch.containsKey(nextProposal.candidate().patchDigest())) {
+                        progress.stage(RepairVerificationJobs.Stage.CLOSED_LOOP_REPAIR,
+                                "Closed-loop refinement halted before round " + nextRound
+                                        + ": model proposed an identical patch already verified in an earlier round.",
+                                Map.of("round", nextRound, "haltedReason", "IDENTICAL_PATCH_PROPOSED",
+                                        "patchDigest", nextProposal.candidate().patchDigest().value(),
+                                        "proposalId", nextProposal.identity().value()));
+                        return Optional.empty();
+                    }
                     proposalsByPatch.putIfAbsent(nextProposal.candidate().patchDigest(), nextProposal);
                     repairStore.put(nextProposal);
                     lastToolTrace.clear();
@@ -4898,10 +4941,27 @@ public final class ArchitectureQueryApi {
                             .map(w -> w.testPath() + " (baseExit=" + w.baseExit() + ", candExit=" + w.candExit() + ")")
                             .toList();
 
+                    final var finalCandidateReportId = candidateReportId;
                     Optional<QmoodQualityModel.QmoodSnapshot> qmoodAfterOpt = candGraphOpt.map(cg -> {
                         String resCtx = cg.contexts().stream().anyMatch(c -> c.identity().equals(baseCtx))
                                 ? baseCtx : cg.snapshot().value();
-                        return QmoodQualityModel.fromGraphContext(cg, resCtx, finalBaseScc, finalBaseScore);
+                        int candScc = finalBaseScc;
+                        double candScore = finalBaseScore;
+                        try {
+                            var candGuard = ArchitectureQueryService.operationalGuard(jobCancelled,
+                                    System.nanoTime() + limits.queryTimeoutMillis() * 1_000_000, 8_000_000);
+                            var candQueries = factory.apply(cg, candGuard);
+                            var candReportOpt = finalCandidateReportId.flatMap(reports::get);
+                            var candAssess = new ArchitectureAssessmentV2Service().assess(
+                                    candQueries, resCtx,
+                                    candReportOpt.map(PublishedReports.Report::evaluation),
+                                    candReportOpt.map(PublishedReports.Report::identity),
+                                    ArchitectureScoreModelV2.standard());
+                            candScore = candAssess.score().map(BigDecimal::doubleValue).orElse(finalBaseScore);
+                            candScc = new ArchitectureAssessmentV2Service()
+                                    .buildMetricsOnlyBrief(candQueries, resCtx).sccCycleCount();
+                        } catch (RuntimeException ignored) {}
+                        return QmoodQualityModel.fromGraphContext(cg, resCtx, candScc, candScore);
                     });
 
                     var beforeMap = new TreeMap<String, String>();
@@ -5251,6 +5311,9 @@ public final class ArchitectureQueryApi {
     }
 
     private boolean isHostLocalCheckoutDisabledForCaller() {
+        if (isOnlineMode()) {
+            return true;
+        }
         boolean multi = (auth != null && auth.isMultiUserMode())
                 || com.evolution.backend.auth.RequestContext.isMultiUserMode();
         return multi && !com.evolution.backend.auth.AuthenticatedUser.LOCAL_USER_ID

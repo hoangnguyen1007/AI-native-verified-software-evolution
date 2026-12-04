@@ -34,6 +34,7 @@
     repoHubController: null,
     repoBrowserController: null,
     activeComparison: null,
+    rateLimitedUntilMs: 0,
     browser: {
       mode: 'manual', // 'manual' | 'github'
       org: '',
@@ -86,6 +87,7 @@
     const api = getApi();
     if (!api || !isGitHubEnabled()) {
       hubState.authStatus = null;
+    hubState.rateLimitedUntilMs = 0;
       renderAuthPills();
       return null;
     }
@@ -357,8 +359,11 @@
         hubState.connectSelectedRef = '';
         return;
       }
+      const isOnline = typeof document !== 'undefined' && document.body?.dataset?.onlineMode === 'true';
       const kindMap = {
-        LOCAL_PATH: { label: 'Local folder', cls: 'is-local', tip: 'Captured read-only; source is never executed on the host.' },
+        LOCAL_PATH: isOnline
+          ? { label: 'Local path (disabled online)', cls: 'is-local', tip: 'Local folders are disabled in online mode. Enter a GitHub owner/repo or HTTPS Git URL.' }
+          : { label: 'Local folder', cls: 'is-local', tip: 'Captured read-only; source is never executed on the host.' },
         GITHUB_REPO: { label: 'GitHub repo', cls: 'is-github', tip: parsed.ref ? `Branch/ref: ${parsed.ref}` : 'Public or session-authenticated HTTPS clone.' },
         GITHUB_PR: { label: `GitHub PR #${parsed.pullNumber}`, cls: 'is-pr', tip: 'Pull request detected — analyze head or compare base vs head.' },
         GIT_HTTPS: { label: 'HTTPS Git', cls: 'is-git', tip: 'Cloned read-only into an isolated capture snapshot.' }
@@ -445,6 +450,22 @@
       return;
     }
 
+    const renderRateLimitedBar = () => {
+      const left = el('div', 'gh-bar-left');
+      left.append(
+        el('span', 'gh-repo-pill', conn?.label || setupId),
+        el('span', 'small muted', 'GitHub live metadata paused (60/hr unauthenticated limit)')
+      );
+      const controls = el('div', 'gh-bar-controls');
+      controls.append(btn('Sign in with GitHub', () => window.EvoGitHubAuth?.openSignInModal?.(), 'button subtle'));
+      bar.replaceChildren(left, controls);
+    };
+
+    if (Date.now() < hubState.rateLimitedUntilMs) {
+      renderRateLimitedBar();
+      return;
+    }
+
     const controller = new AbortController();
     hubState.repoHubController = controller;
     bar.hidden = false;
@@ -452,8 +473,10 @@
 
     const api = getApi();
     try {
-      const [meta, branchesRes, tagsRes, pullsRes] = await Promise.all([
-        api(`/github/connections/${encodeURIComponent(setupId)}/metadata`, undefined, controller.signal, 'GET', 12000).catch(() => null),
+      const meta = await api(`/github/connections/${encodeURIComponent(setupId)}/metadata`, undefined, controller.signal, 'GET', 12000);
+      if (controller.signal.aborted || getAppState()?.setup !== setupId) return;
+
+      const [branchesRes, tagsRes, pullsRes] = await Promise.all([
         api(`/github/connections/${encodeURIComponent(setupId)}/branches`, undefined, controller.signal, 'GET', 12000).catch(() => ({ items: [] })),
         api(`/github/connections/${encodeURIComponent(setupId)}/tags`, undefined, controller.signal, 'GET', 12000).catch(() => ({ items: [] })),
         api(`/github/connections/${encodeURIComponent(setupId)}/pulls`, undefined, controller.signal, 'GET', 12000).catch(() => ({ items: [] }))
@@ -483,7 +506,7 @@
       const metaSub = el('span', 'small muted', [
         `Default: ${defaultBranch}`,
         pulls.length ? `${pulls.length} open PR${pulls.length === 1 ? '' : 's'}` : '0 open PRs',
-        meta?.primaryLanguage || null
+        meta?.primaryLanguage || meta?.language || null
       ].filter(Boolean).join(' · '));
       leftGroup.append(repoBadge, metaSub);
 
@@ -579,6 +602,12 @@
       bar.replaceChildren(leftGroup, controls);
     } catch (e) {
       if (controller.signal.aborted) return;
+      if (e?.status === 429 || e?.code === 'GITHUB_RATE_LIMITED' || /rate limit/i.test(String(e?.message || ''))) {
+        const retrySec = Number(e?.retryAfterSeconds || 300);
+        hubState.rateLimitedUntilMs = Date.now() + Math.max(60_000, Math.min(3_600_000, retrySec * 1000));
+        renderRateLimitedBar();
+        return;
+      }
       bar.replaceChildren(el('span', 'small muted', e.message || 'GitHub metadata unavailable.'));
     }
   }
@@ -966,6 +995,7 @@
     hubState.repoHubController?.abort();
     hubState.repoBrowserController?.abort();
     hubState.authStatus = null;
+    hubState.rateLimitedUntilMs = 0;
     hubState.repoMetaBySetup.clear();
     hubState.selectedRefBySetup.clear();
     hubState.selectedPrBySetup.clear();

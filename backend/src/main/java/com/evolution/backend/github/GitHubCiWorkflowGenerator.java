@@ -74,11 +74,9 @@ public final class GitHubCiWorkflowGenerator {
                           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
                         run: |
                           mkdir -p .evo-out
-                          java -jar "${{ vars.EVO_JAR_PATH || 'evo.jar' }}" analyze \\
-                            --source . \\
-                            --out .evo-out \\
-                            --score-v2 \\
-                            --sarif-out .evo-out/evo-architecture.sarif
+                          java -jar "${{ vars.EVO_JAR_PATH || 'evo.jar' }}" -w .evo-out scan .
+                          java -jar "${{ vars.EVO_JAR_PATH || 'evo.jar' }}" -w .evo-out arch-score --json > .evo-out/score.json
+                          java -jar "${{ vars.EVO_JAR_PATH || 'evo.jar' }}" -w .evo-out export sarif --out .evo-out/evo-architecture.sarif
 
                       - name: Upload SARIF to GitHub Code Scanning
                         if: always() && hashFiles('.evo-out/evo-architecture.sarif') != ''

@@ -671,7 +671,7 @@ public final class McpToolDispatcher {
                                         "type", "text",
                                         "text", "Audit cross-service resilience risk for `" + svc + "` on graph " + graphHint + ":\n"
                                                 + "1) Call `fail_close_cascade` to inspect transitive Fail-Close vs Fail-Open paths and cumulative retry-storm multipliers.\n"
-                                                + "2) Call `architecture_score` and `policy_findings` (includeFlamegraph=true) to verify Score v2 and MUST violations.\n"
+                                                + "2) Call `get_architecture_score` and `policy_findings` (includeFlamegraph=true) to verify Score v2 and MUST violations.\n"
                                                 + "3) Read `evo://cycles` and `evo://gaps` for closed-denominator completeness (`I3`)."))));
             }
             default -> throw new IllegalArgumentException("Unknown prompt: " + name);

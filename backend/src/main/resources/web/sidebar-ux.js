@@ -223,8 +223,9 @@
         brandEl.dataset.railSub = 'Architecture intelligence';
       }
       if (connectBtn) {
+        const isOnline = typeof document !== 'undefined' && document.body?.dataset?.onlineMode === 'true';
         connectBtn.dataset.railTip = 'Connect repository';
-        connectBtn.dataset.railSub = connectBtn.disabled ? 'Read-only server' : 'Local folder or HTTPS Git';
+        connectBtn.dataset.railSub = connectBtn.disabled ? 'Read-only server' : (isOnline ? 'GitHub or HTTPS Git' : 'Local folder or HTTPS Git');
       }
       if (refreshBtn) {
         refreshBtn.dataset.railTip = 'Refresh history';

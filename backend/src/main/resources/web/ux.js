@@ -314,13 +314,14 @@
       const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) ||
                       document.activeElement?.isContentEditable;
 
-      if (qs('dialog[open]')) return;
+      if (qs('dialog[open]') || window.EvoTour?.isActive?.() || document.body.classList.contains('auth-gate-active')) return;
       if (inInput || e.ctrlKey || e.metaKey || e.altKey) return;
       const ws = $('analysis-workspace');
 
       if (e.key === '?') {
         e.preventDefault();
-        toggleShortcutOverlay();
+        if ($('shortcut-overlay')) toggleShortcutOverlay();
+        else window.EvoTour?.start?.({ force: true });
         return;
       }
 
@@ -456,6 +457,7 @@
           { category: 'Navigate', label: 'AI Architecture Chat', hint: 'A', requiresGraph: true, run: () => go('architecture-chat') }
         ] : []),
         { category: 'Action', label: 'Connect Repository', hint: 'Repo', requiresGraph: false, run: () => qs('[data-action=connect]')?.click() },
+        { category: 'Action', label: 'Start Quick Guide Tour', hint: 'Tour', requiresGraph: false, run: () => window.EvoTour?.start?.({ force: true }) },
         { category: 'Action', label: 'Toggle Light / Dark Theme', hint: 'Theme', requiresGraph: false, run: () => $('theme-toggle')?.click() }
       ];
       if (!app?.state?.graph) return cmds.filter(c => !c.requiresGraph);
@@ -573,7 +575,8 @@
     });
     document.addEventListener('keydown', e => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-        const otherModalOpen = ['connect-dialog', 'inspector', 'disconnect-dialog', 'github-session-dialog']
+        if (window.EvoTour?.isActive?.() || document.body.classList.contains('auth-gate-active')) return;
+        const otherModalOpen = ['connect-dialog', 'inspector', 'disconnect-dialog', 'github-auth-dialog', 'workspace-account-dialog']
           .some(id => $(id)?.open);
         if (otherModalOpen) return;
         e.preventDefault();

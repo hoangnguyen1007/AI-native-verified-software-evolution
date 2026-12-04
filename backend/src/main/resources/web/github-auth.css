@@ -233,6 +233,7 @@ body.auth-gate-active .workbench-title,
 body.auth-gate-active #command-k-wrap,
 body.auth-gate-active #workspace-tools,
 body.auth-gate-active #shortcuts-trigger,
+body.auth-gate-active #tour-trigger,
 body.auth-gate-active #topbar-auth-slot,
 body.auth-gate-active .page-heading,
 body.auth-gate-active #back-to-top {
