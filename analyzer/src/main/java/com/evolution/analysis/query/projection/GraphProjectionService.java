@@ -1,6 +1,7 @@
 package com.evolution.analysis.query.projection;
 
 import com.evolution.analysis.assessment.v2.LeidenCommunityDetector;
+import com.evolution.analysis.assessment.v2.LeidenLexicalExtractor;
 import com.evolution.analysis.contract.common.*;
 import com.evolution.analysis.contract.semantic.TrustTier;
 import com.evolution.analysis.contract.serialization.CanonicalJson;
@@ -243,7 +244,10 @@ public final class GraphProjectionService {
                     leidenEdges.add(new LeidenCommunityDetector.EdgeInput(
                             edge.source(), edge.target(), Math.max(1.0, edge.supportCount()), edgeKind));
                 }
-                leidenResult = LeidenCommunityDetector.detect(leidenNodes, leidenEdges, () -> {
+                Map<String, String> extraLexical = LeidenLexicalExtractor.extract(
+                        queries.graph(), request.context(), projectIds);
+                leidenResult = LeidenCommunityDetector.detect(
+                        leidenNodes, leidenEdges, LeidenCommunityDetector.Config.defaults(), extraLexical, () -> {
                     var stop = queries.assessmentStopReason();
                     if (stop != StopReason.NONE) {
                         throw new ProjectionInterrupted(stop);
@@ -719,7 +723,7 @@ public final class GraphProjectionService {
             String layoutSeed,
             ContextGraphExtractor.ExtractedContext extracted,
             Runnable checkpoint) {
-        var sweep = runMultiGammaLeidenForContext(request.context(), extracted.projectEntities(), extracted.projectEdges(), checkpoint);
+        var sweep = runMultiGammaLeidenForContext(graph, request.context(), extracted.projectEntities(), extracted.projectEdges(), checkpoint);
         var leiden = sweep.macro();
         var communities = leiden.communities();
         var externalEntities = extracted.externalEntities();
@@ -951,7 +955,7 @@ public final class GraphProjectionService {
             String layoutSeed,
             ContextGraphExtractor.ExtractedContext extracted,
             Runnable checkpoint) {
-        var sweep = runMultiGammaLeidenForContext(request.context(), extracted.projectEntities(), extracted.projectEdges(), checkpoint);
+        var sweep = runMultiGammaLeidenForContext(graph, request.context(), extracted.projectEntities(), extracted.projectEdges(), checkpoint);
         var expandSet = new LinkedHashSet<String>();
         for (String raw : request.expandCommunities()) {
             String stripped = raw.startsWith(COMMUNITY_ID_PREFIX) ? raw.substring(COMMUNITY_ID_PREFIX.length()) : raw;
@@ -1336,7 +1340,7 @@ public final class GraphProjectionService {
             String layoutSeed,
             ContextGraphExtractor.ExtractedContext extracted,
             Runnable checkpoint) {
-        var sweep = runMultiGammaLeidenForContext(request.context(), extracted.projectEntities(), extracted.projectEdges(), checkpoint);
+        var sweep = runMultiGammaLeidenForContext(graph, request.context(), extracted.projectEntities(), extracted.projectEdges(), checkpoint);
         var microLeiden = sweep.micro();
         var allEntities = extracted.allEntities();
         var allEdges = extracted.allEdges();
@@ -1635,12 +1639,22 @@ public final class GraphProjectionService {
             List<ContextGraphExtractor.ExtractedEntity> projectEntities,
             List<ContextGraphExtractor.ExtractedEdge> projectEdges,
             Runnable checkpoint) {
+        return runMultiGammaLeidenForContext(null, context, projectEntities, projectEdges, checkpoint);
+    }
+
+    static LeidenCommunityDetector.MultiGammaResult runMultiGammaLeidenForContext(
+            KnowledgeGraph graph,
+            String context,
+            List<ContextGraphExtractor.ExtractedEntity> projectEntities,
+            List<ContextGraphExtractor.ExtractedEdge> projectEdges,
+            Runnable checkpoint) {
         var views = new ArrayList<EntityView>(projectEntities.size());
         for (var e : projectEntities) {
             views.add(e.toEntityView(context));
         }
         String commonPkgPrefix = computeCommonPackagePrefix(views, Scope.TYPE);
         var leidenNodes = new ArrayList<LeidenCommunityDetector.NodeInput>(projectEntities.size());
+        var graphLexical = graph == null ? Map.<String, String>of() : LeidenLexicalExtractor.extract(graph, context);
         var extraLexical = new HashMap<String, String>(projectEntities.size() * 2);
         for (int i = 0; i < projectEntities.size(); i++) {
             var ent = projectEntities.get(i);
@@ -1653,7 +1667,9 @@ public final class GraphProjectionService {
             var lexBuf = new StringBuilder();
             if (!ent.qualifiedName().isEmpty()) lexBuf.append(ent.qualifiedName()).append(' ');
             if (!ent.packageName().isEmpty()) lexBuf.append(ent.packageName()).append(' ');
-            if (!ent.moduleName().isEmpty() && !"(default)".equals(ent.moduleName())) lexBuf.append(ent.moduleName());
+            if (!ent.moduleName().isEmpty() && !"(default)".equals(ent.moduleName())) lexBuf.append(ent.moduleName()).append(' ');
+            String gLex = graphLexical.get(ev.identity());
+            if (gLex != null && !gLex.isEmpty()) lexBuf.append(gLex);
             String lex = lexBuf.toString().strip();
             if (!lex.isEmpty()) extraLexical.put(ev.identity(), lex);
         }

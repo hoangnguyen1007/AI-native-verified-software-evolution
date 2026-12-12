@@ -29,10 +29,20 @@ public final class LeidenCommunityDetector {
     private static final double BM25_K1 = 1.2;
     private static final double BM25_B = 0.75;
     /** Fixed oracle-free multi-resolution gamma grid (I5: strictly zero GT cluster-count leakage). */
-    public static final double[] MULTI_GAMMA_GRID = {0.5, 1.0, 1.5, 2.0};
+    public static final double[] MULTI_GAMMA_GRID = {0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0};
     private static final double MESO_MODULARITY_ELBOW_DELTA = 0.02;
     private static final double MESO_STABILITY_TIE_DELTA = 0.15;
     private static final double MIN_EDGE_WEIGHT = 1e-9;
+    private static final double BOLTZMANN_THETA = 0.01;
+    private static final int SEMANTIC_KNN_K = 5;
+    private static final double SEMANTIC_KNN_MIN_SIM = 0.35;
+    private static final Set<String> LEXICAL_STOPWORDS = Set.of(
+            "get", "set", "is", "has", "impl", "service", "controller", "repository",
+            "util", "utils", "helper", "dto", "entity", "model", "base", "abstract",
+            "default", "internal", "api", "com", "org", "io", "net", "java", "javax",
+            "jakarta", "spring", "springframework", "void", "string", "int", "boolean",
+            "list", "map", "optional", "type", "class", "interface"
+    );
 
     public enum WeightingMode {
         /** Legacy raw undirected edge weight summation (v1). */
@@ -328,11 +338,10 @@ public final class LeidenCommunityDetector {
         }
         tick.run();
 
-        // 4. Build compact graph representation (legacy raw vs enhanced 0.55 struct + 0.30 BM25 lex + 0.15 dir)
-        List<TreeMap<Integer, Double>> effectiveAdj = cfg.weightingMode() == WeightingMode.ENHANCED_COMPOSITE
-                ? buildEnhancedAdjacency(nodes, directedEdges, extraLex, tick)
-                : rawUndirected;
-        WeightedGraph graph = WeightedGraph.fromAdjacency(n, effectiveAdj, selfLoops);
+        // 4. Build compact graph representation (legacy raw vs enhanced 0.55 struct + 0.30 BM25 lex + 0.15 dir + semantic kNN)
+        WeightedGraph graph = cfg.weightingMode() == WeightingMode.ENHANCED_COMPOSITE
+                ? buildEnhancedWeightedGraph(nodes, directedEdges, selfLoops, extraLex, tick)
+                : WeightedGraph.fromAdjacency(n, rawUndirected, selfLoops);
         int[] rawPartition = runLeiden(graph, cfg.resolution(), cfg.seed(), tick);
         int[] connectedPartition = enforceConnectedCommunities(graph, rawPartition, tick);
         int[] finalPartition = applySmartRecursiveSplits(graph, connectedPartition, cfg, 0, tick);
@@ -411,10 +420,9 @@ public final class LeidenCommunityDetector {
             }
         }
 
-        List<TreeMap<Integer, Double>> effectiveAdj = (n > 0 && cfg.weightingMode() == WeightingMode.ENHANCED_COMPOSITE)
-                ? buildEnhancedAdjacency(nodes, directedEdges, extraLex, tick)
-                : rawUndirected;
-        WeightedGraph sharedGraph = WeightedGraph.fromAdjacency(n, effectiveAdj, selfLoops);
+        WeightedGraph sharedGraph = (n > 0 && cfg.weightingMode() == WeightingMode.ENHANCED_COMPOSITE)
+                ? buildEnhancedWeightedGraph(nodes, directedEdges, selfLoops, extraLex, tick)
+                : WeightedGraph.fromAdjacency(n, rawUndirected, selfLoops);
 
         Result[] results = new Result[MULTI_GAMMA_GRID.length];
         int[][] partitions = new int[MULTI_GAMMA_GRID.length][];
@@ -457,46 +465,48 @@ public final class LeidenCommunityDetector {
                     results[gi]));
         }
 
-        // Oracle-free modularity elbow selection for MESO between gamma=1.0 (idx 1) and gamma=1.5 (idx 2)
-        double q10 = q1Scores[1];
-        double q15 = q1Scores[2];
-        int k10 = results[1].communities().size();
-        int k15 = results[2].communities().size();
-        double stab10To15 = normalizedMutualInformation(partitions[1], partitions[2]);
-        double stab15To20 = normalizedMutualInformation(partitions[2], partitions[3]);
-
-        int mesoIdx;
-        String rationale;
-        if (q15 > q10 + MESO_MODULARITY_ELBOW_DELTA) {
-            mesoIdx = 2;
-            rationale = String.format(Locale.ROOT,
-                    "Selected gamma=1.50 (Q1=%.4f vs gamma=1.00 Q1=%.4f; clear modularity elbow gain).", q15, q10);
-        } else if (k10 <= 1 && k15 > 1 && q15 > 0.0) {
-            mesoIdx = 2;
-            rationale = String.format(Locale.ROOT,
-                    "Selected gamma=1.50 (resolved trivial single-cluster plateau at gamma=1.00 into %d communities, Q1=%.4f).",
-                    k15, q15);
-        } else if (StrictMath.abs(q15 - q10) <= 0.01 && q15 > q10
-                && stab15To20 > stab10To15 + MESO_STABILITY_TIE_DELTA && k15 > k10) {
-            mesoIdx = 2;
-            rationale = String.format(Locale.ROOT,
-                    "Selected gamma=1.50 (equal Q1=%.4f with higher upper-resolution stability NMI=%.4f vs %.4f).",
-                    q15, stab15To20, stab10To15);
-        } else {
-            mesoIdx = 1;
-            rationale = String.format(Locale.ROOT,
-                    "Selected gamma=1.00 (modularity elbow Q1=%.4f vs gamma=1.50 Q1=%.4f, stability NMI=%.4f).",
-                    q10, q15, adjNmi[1]);
+        // Oracle-free modularity elbow selection for MESO across interior gammas {0.5..2.0}, anchored at gamma=1.0 (idx 3)
+        int defaultMesoIdx = 3;
+        int mesoIdx = defaultMesoIdx;
+        double bestQ1 = q1Scores[defaultMesoIdx];
+        int bestK = results[defaultMesoIdx].communities().size();
+        double bestStab = adjNmi[defaultMesoIdx];
+        for (int gi = 1; gi <= MULTI_GAMMA_GRID.length - 2; gi++) {
+            if (gi == defaultMesoIdx) continue;
+            double qCand = q1Scores[gi];
+            int kCand = results[gi].communities().size();
+            double stabCand = adjNmi[gi];
+            if (qCand > bestQ1 + MESO_MODULARITY_ELBOW_DELTA) {
+                mesoIdx = gi;
+                bestQ1 = qCand;
+                bestK = kCand;
+                bestStab = stabCand;
+            } else if (bestK <= 1 && kCand > 1 && qCand > 0.0) {
+                mesoIdx = gi;
+                bestQ1 = qCand;
+                bestK = kCand;
+                bestStab = stabCand;
+            } else if (StrictMath.abs(qCand - bestQ1) <= 0.01 && qCand >= bestQ1
+                    && stabCand > bestStab + MESO_STABILITY_TIE_DELTA && kCand >= bestK) {
+                mesoIdx = gi;
+                bestQ1 = qCand;
+                bestK = kCand;
+                bestStab = stabCand;
+            }
         }
+        String rationale = String.format(Locale.ROOT,
+                "Selected gamma=%.2f (Q1=%.4f vs gamma=1.00 Q1=%.4f, communities=%d, stability NMI=%.4f across %d-level sweep).",
+                MULTI_GAMMA_GRID[mesoIdx], bestQ1, q1Scores[defaultMesoIdx], bestK, bestStab, MULTI_GAMMA_GRID.length);
 
+        int microIdx = MULTI_GAMMA_GRID.length - 1;
         return new MultiGammaResult(
                 levels,
                 MULTI_GAMMA_GRID[0],
                 MULTI_GAMMA_GRID[mesoIdx],
-                MULTI_GAMMA_GRID[3],
+                MULTI_GAMMA_GRID[microIdx],
                 results[0],
                 results[mesoIdx],
-                results[3],
+                results[microIdx],
                 rationale);
     }
 
@@ -601,41 +611,156 @@ public final class LeidenCommunityDetector {
         }
     }
 
-    private static List<TreeMap<Integer, Double>> buildEnhancedAdjacency(
+    private static WeightedGraph buildEnhancedWeightedGraph(
             List<NodeInput> nodes,
             List<ResolvedDirectedEdge> directedEdges,
+            double[] rawSelfLoops,
             Map<String, String> extraLexical,
             Runnable tick) {
         int n = nodes.size();
         var adj = new ArrayList<TreeMap<Integer, Double>>(n);
         for (int i = 0; i < n; i++) adj.add(new TreeMap<>());
-        if (directedEdges.isEmpty()) return adj;
+        double[] scaledSelf = new double[n];
 
-        var idToIdx = new HashMap<String, Integer>(n * 2);
-        for (int i = 0; i < n; i++) idToIdx.put(nodes.get(i).identity(), i);
+        Bm25Vector[] bm25 = buildBm25Vectors(nodes, extraLexical, tick);
+        double scaleRef = 1.0;
 
-        var weights = computeEnhancedWeightsInternal(nodes, directedEdges, extraLexical, tick);
-        for (var ew : weights) {
-            int u = idToIdx.get(ew.source());
-            int v = idToIdx.get(ew.target());
-            double w = Math.max(MIN_EDGE_WEIGHT, ew.compositeWeight());
-            adj.get(u).put(v, w);
-            adj.get(v).put(u, w);
+        if (!directedEdges.isEmpty()) {
+            var idToIdx = new HashMap<String, Integer>(n * 2);
+            for (int i = 0; i < n; i++) idToIdx.put(nodes.get(i).identity(), i);
+            var stats = computeEnhancedWeightsWithScale(nodes, directedEdges, bm25, tick);
+            scaleRef = stats.scaleRef();
+            for (var ew : stats.weights()) {
+                int u = idToIdx.get(ew.source());
+                int v = idToIdx.get(ew.target());
+                double w = Math.max(MIN_EDGE_WEIGHT, ew.compositeWeight());
+                adj.get(u).put(v, w);
+                adj.get(v).put(u, w);
+            }
         }
-        return adj;
+
+        // Normalize self-loops consistently into [0, WEIGHT_STRUCTURAL] using the same log/p95 scale
+        if (rawSelfLoops != null) {
+            double denom = StrictMath.log1p(Math.max(1.0, scaleRef));
+            for (int i = 0; i < n; i++) {
+                double sl = rawSelfLoops[i];
+                if (sl > 0.0 && Double.isFinite(sl)) {
+                    scaledSelf[i] = WEIGHT_STRUCTURAL * Math.min(1.0, StrictMath.log1p(sl) / denom);
+                }
+            }
+        }
+
+        // Add deterministic inverted-index semantic kNN edges for weakly-linked or isolated intra-domain pairs
+        if (n >= 2) {
+            addSemanticKnnEdges(adj, bm25, tick);
+        }
+        return WeightedGraph.fromAdjacency(n, adj, scaledSelf);
+    }
+
+    private static void addSemanticKnnEdges(
+            List<TreeMap<Integer, Double>> adj,
+            Bm25Vector[] bm25,
+            Runnable tick) {
+        int n = bm25.length;
+        // Build connected-component IDs on the structural graph so kNN never merges completely disconnected components
+        int[] comp = new int[n];
+        Arrays.fill(comp, -1);
+        int compId = 0;
+        int[] q = new int[n];
+        for (int start = 0; start < n; start++) {
+            if (comp[start] >= 0) continue;
+            int head = 0, tail = 0;
+            q[tail++] = start;
+            comp[start] = compId;
+            while (head < tail) {
+                int u = q[head++];
+                for (int v : adj.get(u).keySet()) {
+                    if (comp[v] < 0) {
+                        comp[v] = compId;
+                        q[tail++] = v;
+                    }
+                }
+            }
+            compId++;
+        }
+
+        // Inverted index: termId -> list of node indices (skip ultra-high DF terms for O(E_sem) speed)
+        var postings = new HashMap<Integer, List<Integer>>();
+        for (int u = 0; u < n; u++) {
+            for (int tid : bm25[u].termIds()) {
+                postings.computeIfAbsent(tid, ignored -> new ArrayList<>()).add(u);
+            }
+        }
+        int maxDf = Math.max(2, (n * 4) / 10);
+
+        double[] dotAcc = new double[n];
+        int[] touched = new int[n];
+        for (int u = 0; u < n; u++) {
+            if ((u & 255) == 0) tick.run();
+            Bm25Vector vecU = bm25[u];
+            if (vecU.norm() <= 0.0) continue;
+            int touchedCount = 0;
+            for (int ti = 0; ti < vecU.termIds().length; ti++) {
+                int tid = vecU.termIds()[ti];
+                List<Integer> list = postings.get(tid);
+                if (list == null || list.size() > maxDf) continue;
+                double wU = vecU.weights()[ti];
+                for (int v : list) {
+                    if (v == u) continue;
+                    // Connect intra-component pairs (strengthening 2+-hop domain bridges) or truly isolated nodes
+                    if (!adj.get(u).isEmpty() && !adj.get(v).isEmpty() && comp[u] != comp[v]) continue;
+                    if (dotAcc[v] == 0.0) touched[touchedCount++] = v;
+                    // Exact dot requires v's weight for tid; accumulate via cosine if needed or use cosineSimilarity
+                    dotAcc[v] += wU;
+                }
+            }
+            if (touchedCount == 0) continue;
+            record KnnCand(int v, double sim) {}
+            var cands = new ArrayList<KnnCand>();
+            for (int i = 0; i < touchedCount; i++) {
+                int v = touched[i];
+                dotAcc[v] = 0.0;
+                if (adj.get(u).containsKey(v)) continue;
+                double sim = cosineSimilarity(vecU, bm25[v]);
+                if (sim >= SEMANTIC_KNN_MIN_SIM) {
+                    cands.add(new KnnCand(v, sim));
+                }
+            }
+            cands.sort(Comparator.comparingDouble(KnnCand::sim).reversed().thenComparingInt(KnnCand::v));
+            int limit = Math.min(SEMANTIC_KNN_K, cands.size());
+            for (int i = 0; i < limit; i++) {
+                KnnCand cand = cands.get(i);
+                double w = WEIGHT_LEXICAL * cand.sim();
+                if (w > MIN_EDGE_WEIGHT) {
+                    adj.get(u).merge(cand.v(), w, Math::max);
+                    adj.get(cand.v()).merge(u, w, Math::max);
+                }
+            }
+        }
     }
 
     private record Bm25Vector(int[] termIds, double[] weights, double norm) {}
+
+    private record EnhancedWeightStats(List<EnhancedEdgeWeight> weights, double scaleRef) {}
 
     private static List<EnhancedEdgeWeight> computeEnhancedWeightsInternal(
             List<NodeInput> nodes,
             List<ResolvedDirectedEdge> directedEdges,
             Map<String, String> extraLexical,
             Runnable tick) {
-        int n = nodes.size();
-        if (directedEdges.isEmpty()) return List.of();
+        Bm25Vector[] bm25 = buildBm25Vectors(nodes, extraLexical, tick);
+        return computeEnhancedWeightsWithScale(nodes, directedEdges, bm25, tick).weights();
+    }
 
-        // 1. Aggregate directed weights delta(u, v) and distinct incoming structural degree inDeg(v)
+    private static EnhancedWeightStats computeEnhancedWeightsWithScale(
+            List<NodeInput> nodes,
+            List<ResolvedDirectedEdge> directedEdges,
+            Bm25Vector[] bm25,
+            Runnable tick) {
+        int n = nodes.size();
+        if (directedEdges.isEmpty()) return new EnhancedWeightStats(List.of(), 1.0);
+
+        // 1. Aggregate directed weights delta(u, v) and weighted incoming degree inDeg(v) = sum w(u->v)
         var dirWeight = new ArrayList<TreeMap<Integer, Double>>(n);
         for (int i = 0; i < n; i++) dirWeight.add(new TreeMap<>());
         var pairSet = new TreeMap<Long, int[]>();
@@ -646,20 +771,19 @@ public final class LeidenCommunityDetector {
             long pairKey = (((long) a) << 32) | (b & 0xFFFF_FFFFL);
             pairSet.putIfAbsent(pairKey, new int[]{a, b});
         }
-        int[] inDeg = new int[n];
+        double[] inDeg = new double[n];
         for (int u = 0; u < n; u++) {
-            for (int v : dirWeight.get(u).keySet()) {
-                inDeg[v]++;
+            for (var e : dirWeight.get(u).entrySet()) {
+                inDeg[e.getKey()] += e.getValue();
             }
         }
 
-        // 2. Compute raw structural weight (SemRef Eq. 1 1/inDeg + SSAR Eq. 6 2x mutual cycle) & max for [0,1] norm
+        // 2. Compute raw structural weight (SemRef Eq. 1 1/inDeg + SSAR Eq. 6 2x mutual cycle) & p95 log scale
         int pairCount = pairSet.size();
         int[] pairU = new int[pairCount];
         int[] pairV = new int[pairCount];
         double[] rawStruct = new double[pairCount];
         boolean[] mutualCycle = new boolean[pairCount];
-        double maxStruct = 0.0;
 
         int idx = 0;
         for (var uv : pairSet.values()) {
@@ -670,28 +794,35 @@ public final class LeidenCommunityDetector {
             double dvu = dirWeight.get(v).getOrDefault(u, 0.0);
             boolean cyc = duv > 0.0 && dvu > 0.0;
             double cf = cyc ? CYCLIC_BOOST_FACTOR : 1.0;
-            double ws = cf * ((duv / Math.max(1, inDeg[v])) + (dvu / Math.max(1, inDeg[u])));
+            double ws = cf * ((duv / Math.max(1.0, inDeg[v])) + (dvu / Math.max(1.0, inDeg[u])));
             pairU[idx] = u;
             pairV[idx] = v;
             rawStruct[idx] = ws;
             mutualCycle[idx] = cyc;
-            if (ws > maxStruct) maxStruct = ws;
             idx++;
         }
 
-        // 3. Build deterministic BM25 / TF-IDF sparse vectors for every node (zero GPU, zero RNG)
-        Bm25Vector[] bm25 = buildBm25Vectors(nodes, extraLexical, tick);
+        double[] sortedRaw = Arrays.copyOf(rawStruct, pairCount);
+        Arrays.sort(sortedRaw);
+        int p95Idx = pairCount == 0 ? 0 : (int) Math.floor(0.95 * (pairCount - 1));
+        double scaleRef = pairCount > 0 ? sortedRaw[p95Idx] : 0.0;
+        if (scaleRef <= 0.0 && pairCount > 0) {
+            scaleRef = sortedRaw[pairCount - 1];
+        }
+        double logDenom = scaleRef > 0.0 ? StrictMath.log1p(scaleRef) : 0.0;
 
-        // 4. Extract canonical directory/package segments (stripping universal common prefix across the repo)
+        // 3. Extract canonical directory/package segments (stripping universal common prefix across the repo)
         String[][] dirSegments = extractNormalizedPathSegments(nodes);
 
-        // 5. Combine fixed global weights: 0.55 * w_struct_norm + 0.30 * w_lex + 0.15 * w_dir
+        // 4. Combine fixed global weights: 0.55 * w_struct_norm + 0.30 * w_lex + 0.15 * w_dir
         var out = new ArrayList<EnhancedEdgeWeight>(pairCount);
         for (int i = 0; i < pairCount; i++) {
             if ((i & 2047) == 0) tick.run();
             int u = pairU[i];
             int v = pairV[i];
-            double wsNorm = maxStruct > 0.0 ? Math.min(1.0, Math.max(0.0, rawStruct[i] / maxStruct)) : 0.0;
+            double wsNorm = logDenom > 0.0
+                    ? Math.min(1.0, Math.max(0.0, StrictMath.log1p(rawStruct[i]) / logDenom))
+                    : 0.0;
             double wLex = cosineSimilarity(bm25[u], bm25[v]);
             double wDir = directoryProximity(dirSegments[u], dirSegments[v],
                     nodes.get(u).declaredPackage(), nodes.get(v).declaredPackage());
@@ -707,7 +838,7 @@ public final class LeidenCommunityDetector {
                     comp,
                     mutualCycle[i]));
         }
-        return out;
+        return new EnhancedWeightStats(out, scaleRef);
     }
 
     private static Bm25Vector[] buildBm25Vectors(
@@ -724,17 +855,29 @@ public final class LeidenCommunityDetector {
             if ((u & 1023) == 0) tick.run();
             var node = nodes.get(u);
             var tf = new TreeMap<String, Integer>();
-            for (String t : tokenizeIdentifiers(node.label())) {
-                tf.merge(t, 1, Integer::sum);
-            }
-            for (String t : tokenizeIdentifiers(node.declaredPackage())) {
-                tf.merge(t, 1, Integer::sum);
+            // Deduplicate label + declaredPackage tokens so repeated package segments do not inflate TF
+            var structUnique = new LinkedHashSet<String>();
+            structUnique.addAll(tokenizeIdentifiers(node.label()));
+            structUnique.addAll(tokenizeIdentifiers(node.declaredPackage()));
+            for (String t : structUnique) {
+                tf.put(t, 1);
             }
             String extra = extraLexical.get(node.identity());
             if (extra != null && !extra.isBlank()) {
                 for (String t : tokenizeIdentifiers(extra)) {
-                    tf.merge(t, 1, Integer::sum);
+                    tf.merge(t, 1, (oldV, inc) -> Math.min(3, oldV + inc));
                 }
+            }
+            // Drop generic OOP stopwords whenever at least 1 domain token remains
+            boolean hasDomain = false;
+            for (String t : tf.keySet()) {
+                if (!LEXICAL_STOPWORDS.contains(t)) {
+                    hasDomain = true;
+                    break;
+                }
+            }
+            if (hasDomain) {
+                tf.keySet().removeIf(LEXICAL_STOPWORDS::contains);
             }
             int dl = 0;
             for (var e : tf.entrySet()) {
@@ -1055,7 +1198,7 @@ public final class LeidenCommunityDetector {
         for (int level = 0; level < MAX_LEVELS; level++) {
             tick.run();
             boolean moved = moveNodesFast(current, partition, gamma, seed ^ (level * 0x9E3779B97F4A7C15L), tick);
-            int[] refined = refinePartition(current, partition, gamma, tick);
+            int[] refined = refinePartition(current, partition, gamma, seed ^ (level * 0x517CC1B727220A95L), tick);
             int numRefined = renumberCanonical(refined);
 
             // Map root nodes into refined partition for output if we stop or aggregate
@@ -1246,9 +1389,10 @@ public final class LeidenCommunityDetector {
         return anyMoved;
     }
 
-    /** Phase 2: Traag et al. (2019) connectivity-preserving refinement within each coarse community. */
-    private static int[] refinePartition(WeightedGraph g, int[] coarse, double gamma, Runnable tick) {
+    /** Phase 2: Traag et al. (2019) connectivity-preserving seeded Boltzmann refinement within each coarse community. */
+    private static int[] refinePartition(WeightedGraph g, int[] coarse, double gamma, long seed, Runnable tick) {
         int n = g.n;
+        var rng = new SplittableRandom(seed ^ 0x9E3779B97F4A7C15L);
         int numCoarse = renumberCanonical(coarse);
         var membersByCoarse = new ArrayList<List<Integer>>(numCoarse);
         for (int c = 0; c < numCoarse; c++) membersByCoarse.add(new ArrayList<>());
@@ -1308,16 +1452,45 @@ public final class LeidenCommunityDetector {
 
                 int bestR = -1;
                 double bestGain = GAIN_EPSILON;
+                var posCandR = new ArrayList<Integer>();
+                var posCandGain = new ArrayList<Double>();
                 for (int i = 0; i < touchedCount; i++) {
                     int candR = touched[i];
                     double candDeg = refDeg[candR];
                     double candWellThresh = gamma * candDeg * (totalCoarseDeg - candDeg) * invTwoM;
                     if (refInternalToCoarse[candR] + GAIN_EPSILON < candWellThresh) continue;
                     double gain = wToRef[candR] - gamma * kv * candDeg * invTwoM;
+                    if (gain > GAIN_EPSILON) {
+                        posCandR.add(candR);
+                        posCandGain.add(gain);
+                    }
                     if (gain > bestGain + GAIN_EPSILON
                             || (bestR >= 0 && StrictMath.abs(gain - bestGain) <= GAIN_EPSILON && candR < bestR)) {
                         bestGain = gain;
                         bestR = candR;
+                    }
+                }
+
+                // Seeded Boltzmann theta=0.01 selection over positive well-connected candidates
+                if (posCandR.size() > 1 && bestR >= 0) {
+                    double[] probs = new double[posCandR.size()];
+                    double sumP = 0.0;
+                    for (int i = 0; i < posCandR.size(); i++) {
+                        double exponent = Math.max(-50.0, Math.min(0.0, (posCandGain.get(i) - bestGain) / BOLTZMANN_THETA));
+                        double p = StrictMath.exp(exponent);
+                        probs[i] = p;
+                        sumP += p;
+                    }
+                    if (sumP > 0.0 && Double.isFinite(sumP)) {
+                        double draw = rng.nextDouble() * sumP;
+                        double acc = 0.0;
+                        for (int i = 0; i < posCandR.size(); i++) {
+                            acc += probs[i];
+                            if (draw <= acc) {
+                                bestR = posCandR.get(i);
+                                break;
+                            }
+                        }
                     }
                 }
 
@@ -1412,8 +1585,11 @@ public final class LeidenCommunityDetector {
             tick.run();
             var members = groups.get(c);
             int size = members.size();
-            boolean oversized = size >= cfg.minSplitSize() && ((double) size / root.n) > cfg.maxClusterShare();
-            boolean lowCohesion = size >= cfg.minLargeSize() && computeSubgraphDensity(root, members) < cfg.minCohesionForLarge();
+            double subDensity = computeSubgraphDensity(root, members);
+            boolean oversized = size >= cfg.minSplitSize()
+                    && ((double) size / root.n) > cfg.maxClusterShare()
+                    && subDensity < Math.max(0.55, cfg.minCohesionForLarge() * 6.0);
+            boolean lowCohesion = size >= cfg.minLargeSize() && subDensity < cfg.minCohesionForLarge();
 
             if (!oversized && !lowCohesion) {
                 int cid = nextCid++;

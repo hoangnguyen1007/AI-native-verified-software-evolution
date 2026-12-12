@@ -1,6 +1,7 @@
 package com.evolution.backend.query;
 
 import com.evolution.analysis.assessment.v2.LeidenCommunityDetector;
+import com.evolution.analysis.assessment.v2.LeidenLexicalExtractor;
 import com.evolution.analysis.contract.assessment.AssessmentStatus;
 import com.evolution.analysis.contract.common.ContentDigest;
 import com.evolution.analysis.contract.common.VersionedIdentifier;
@@ -554,7 +555,10 @@ public final class ArchitectureInsightsAdvisor {
             leidenEdges.add(new LeidenCommunityDetector.EdgeInput(
                     edge.source(), edge.target(), Math.max(1.0, edge.supportCount()), kind));
         }
-        var leiden = LeidenCommunityDetector.detect(leidenNodes, leidenEdges, checkpoint);
+        Map<String, String> extraLexical = LeidenLexicalExtractor.extract(
+                service.graph(), baseRequest.context(), nodeIds);
+        var leiden = LeidenCommunityDetector.detect(
+                leidenNodes, leidenEdges, LeidenCommunityDetector.Config.defaults(), extraLexical, checkpoint);
 
         String markdown = renderMarkdown(
                 baseRequest, projected.status(), projected.gaps(), summary, tangles, topHotspots, dsm,
@@ -627,7 +631,10 @@ public final class ArchitectureInsightsAdvisor {
                         edge.source(), edge.target(), Math.max(1.0, edge.supportCount()), kind));
             }
         }
-        return LeidenCommunityDetector.detect(leidenNodes, leidenEdges, checkpoint);
+        Map<String, String> extraLexical = LeidenLexicalExtractor.extract(
+                service.graph(), baseRequest.context(), projectEntities.keySet());
+        return LeidenCommunityDetector.detect(
+                leidenNodes, leidenEdges, LeidenCommunityDetector.Config.defaults(), extraLexical, checkpoint);
     }
 
     private static Set<String> collectAbstractEntityIds(ArchitectureQueryService service) {

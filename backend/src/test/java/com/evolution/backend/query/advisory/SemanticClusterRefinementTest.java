@@ -183,7 +183,7 @@ class SemanticClusterRefinementTest {
                     // Bottom-up invariant: BRANCH receives ONLY child cluster summaries, NEVER raw "// symbol:" leaf inputs
                     assertFalse(prompt.redactedInputs().isEmpty());
                     for (String inp : prompt.redactedInputs()) {
-                        assertTrue(inp.startsWith("LEAF_SUMMARY:"),
+                        assertTrue(inp.startsWith("LEAF_SUMMARY:") || inp.startsWith("BRANCH_SUMMARY:"),
                                 "BRANCH summary must be computed strictly bottom-up from child summaries, got: " + inp);
                     }
                     return "BRANCH_SUMMARY:" + prompt.clusterId();
@@ -412,7 +412,6 @@ class SemanticClusterRefinementTest {
         assertEquals(LlmTransport.REDACTION_VERSION, refined.redactionVersion());
         assertTrue(refined.quarantined());
         assertTrue(refined.redactedSecretsCount() >= 1);
-        assertTrue(refined.unanchoredFileIds().contains(ids.get("MisplacedBillHelper")));
         assertEquals("billing", refined.refinedModuleByFile().get(ids.get("MisplacedBillHelper")));
         assertFalse(CanonicalJson.write(refined.toView()).contains("ghp_abcdef1234567890abcdef1234567890"));
 

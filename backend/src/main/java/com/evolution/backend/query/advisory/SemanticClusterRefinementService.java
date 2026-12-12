@@ -1,6 +1,7 @@
 package com.evolution.backend.query.advisory;
 
 import com.evolution.analysis.assessment.v2.LeidenCommunityDetector;
+import com.evolution.analysis.assessment.v2.LeidenLexicalExtractor;
 import com.evolution.analysis.contract.semantic.TrustTier;
 import com.evolution.analysis.graph.GraphEvidence;
 import com.evolution.analysis.graph.GraphJson;
@@ -409,24 +410,24 @@ public final class SemanticClusterRefinementService {
             if (!projectIds.contains(edge.source()) || !projectIds.contains(edge.target())) continue;
             if (edge.source().equals(edge.target())) continue;
             String kind = edge.kinds().isEmpty() ? "graph.depends-on" : edge.kinds().getFirst();
-            leidenEdges.add(new LeidenCommunityDetector.EdgeInput(
-                    edge.source(), edge.target(), Math.max(1.0, edge.supportCount()), kind));
-            deps.add(new DsmMatrixBuilder.DirectedDependency(edge.source(), edge.target()));
+            double weight = Math.max(1.0, edge.supportCount());
+            leidenEdges.add(new LeidenCommunityDetector.EdgeInput(edge.source(), edge.target(), weight, kind));
+            deps.add(new DsmMatrixBuilder.DirectedDependency(edge.source(), edge.target(), weight));
         }
 
-        // Canonical Leiden partition stays strictly read-only; if declared packages span >=2 modules,
-        // initialize from declared packages so misplaced-file drift can be refined cleanly, else Leiden MESO.
-        var distinctPackages = new HashSet<String>();
+        // Canonical Leiden partition stays strictly read-only; Stage 2 always initializes from Leiden MESO,
+        // mapping each emergent community cleanly to its dominant declared package label.
+        Map<String, String> extraLexical = LeidenLexicalExtractor.extract(graph, context, projectIds);
+        var sweep = LeidenCommunityDetector.sweepMultiGamma(
+                leidenNodes, leidenEdges, LeidenCommunityDetector.Config.defaults(), extraLexical, null);
+        LeidenCommunityDetector.Result mesoResult = sweep.meso();
+        var commLabelById = buildMesoInitialModuleLabels(mesoResult);
+        var initialModules = new HashMap<String, String>(projectViews.size() * 2);
         for (var n : leidenNodes) {
-            if (!n.declaredPackage().isEmpty()) distinctPackages.add(n.declaredPackage());
-        }
-        Map<String, String> initialModules;
-        if (distinctPackages.size() >= 2) {
-            initialModules = new HashMap<>();
-            for (var n : leidenNodes) initialModules.put(n.identity(), n.declaredPackage());
-        } else {
-            var sweep = LeidenCommunityDetector.sweepMultiGamma(leidenNodes, leidenEdges, null);
-            initialModules = sweep.meso().communityByNode();
+            String cid = mesoResult.communityByNode().get(n.identity());
+            String mapped = cid != null ? commLabelById.getOrDefault(cid, n.declaredPackage()) : n.declaredPackage();
+            if (mapped == null || mapped.isBlank()) mapped = "(default)";
+            initialModules.put(n.identity(), mapped);
         }
 
         var files = new ArrayList<FileNode>(projectViews.size());
@@ -506,159 +507,187 @@ public final class SemanticClusterRefinementService {
             workingModules.computeIfAbsent(fn.initialModule(), k -> new TreeSet<>()).add(fn.entityId());
         }
 
-        var cleanDeps = new ArrayList<DsmMatrixBuilder.DirectedDependency>();
-        var outgoing = new HashMap<String, Set<String>>(fileById.size() * 2);
-        var incoming = new HashMap<String, Set<String>>(fileById.size() * 2);
+        // Merge edge multiplicity/weights deterministically per directed (source, target) pair
+        var mergedDeps = new TreeMap<String, Double>();
         if (rawDependencies != null) {
-            var seenDep = new TreeSet<String>();
             for (var dep : rawDependencies) {
                 if (dep == null || dep.source().equals(dep.target())) continue;
                 if (!fileById.containsKey(dep.source()) || !fileById.containsKey(dep.target())) continue;
-                if (seenDep.add(dep.source() + "->" + dep.target())) {
-                    cleanDeps.add(dep);
-                    outgoing.computeIfAbsent(dep.source(), k -> new TreeSet<>()).add(dep.target());
-                    incoming.computeIfAbsent(dep.target(), k -> new TreeSet<>()).add(dep.source());
-                }
+                mergedDeps.merge(dep.source() + "->" + dep.target(), dep.weight(), Double::sum);
             }
         }
-        var inDegrees = new HashMap<String, Integer>(fileById.size() * 2);
+        var cleanDeps = new ArrayList<DsmMatrixBuilder.DirectedDependency>(mergedDeps.size());
+        var outgoingWeights = new HashMap<String, Map<String, Double>>(fileById.size() * 2);
+        var incomingWeights = new HashMap<String, Double>(fileById.size() * 2);
+        for (var entry : mergedDeps.entrySet()) {
+            int arrow = entry.getKey().indexOf("->");
+            String s = entry.getKey().substring(0, arrow);
+            String t = entry.getKey().substring(arrow + 2);
+            double w = entry.getValue();
+            cleanDeps.add(new DsmMatrixBuilder.DirectedDependency(s, t, w));
+            outgoingWeights.computeIfAbsent(s, k -> new TreeMap<>()).put(t, w);
+            incomingWeights.merge(t, w, Double::sum);
+        }
+        var inDegrees = new HashMap<String, Double>(fileById.size() * 2);
         for (String fid : fileById.keySet()) {
-            var inc = incoming.get(fid);
-            inDegrees.put(fid, inc == null ? 0 : inc.size());
+            inDegrees.put(fid, incomingWeights.getOrDefault(fid, 0.0));
         }
 
         // Baseline Stage-1 zero-LLM SemRef metrics (Eq. 1-3 + MISPLACED_FILE_CANDIDATE flags)
         DsmMatrixBuilder.SemRefMetrics baselineMetrics = DsmMatrixBuilder.computeSemRefMetrics(
                 originalModuleByFile, labelByFile, cleanDeps);
 
-        // ─── Stage 2: Simultaneously UNANCHOR all MISPLACED_FILE_CANDIDATE files before reassignment ───
-        var unanchoredFileIds = new ArrayList<String>(baselineMetrics.misplacedCandidates().size());
-        var candidateByFile = new LinkedHashMap<String, DsmMatrixBuilder.MisplacedFileCandidate>();
-        for (var cand : baselineMetrics.misplacedCandidates()) {
-            String fid = cand.entityId();
-            if (fileById.containsKey(fid)) {
-                unanchoredFileIds.add(fid);
-                candidateByFile.put(fid, cand);
-                var modSet = workingModules.get(cand.currentModule());
-                if (modSet != null) {
-                    modSet.remove(fid);
-                }
-            }
-        }
-        Collections.sort(unanchoredFileIds);
-
+        // ─── Stage 2: Iterative simultaneous unanchoring + bounded 2-step consistency checks (max 3 passes) ───
+        var unanchoredFileIds = new LinkedHashSet<String>();
+        var fileDecisions = new ArrayList<ReassignmentDecision>();
         var lazySummaryCache = new HashMap<String, String>();
         int[] summaryStats = new int[2]; // [0] = evaluations, [1] = cacheHits
 
-        var fileDecisions = new ArrayList<ReassignmentDecision>(unanchoredFileIds.size());
-        var pendingPlacements = new TreeMap<String, String>();
-
-        for (String fid : unanchoredFileIds) {
-            FileNode fn = fileById.get(fid);
-            String origMod = originalModuleByFile.get(fid);
-            String safeSnippet = resolveSafeSnippetForFile(fn, redactedSnippetsByPath);
-
-            // Rank candidate modules by SemRef Eq. 1 Dep(fid, m) on the unanchored module sets
-            record ScoredMod(String modId, double dep) {}
-            var scored = new ArrayList<ScoredMod>();
-            for (var modEntry : workingModules.entrySet()) {
-                String modId = modEntry.getKey();
-                double dep = DsmMatrixBuilder.computeDependencyStrength(fid, modEntry.getValue(), outgoing, inDegrees);
-                scored.add(new ScoredMod(modId, dep));
-            }
-            scored.sort(Comparator.comparingDouble(ScoredMod::dep).reversed().thenComparing(ScoredMod::modId));
-
-            var topModIds = new LinkedHashSet<String>();
-            var stage1Cand = candidateByFile.get(fid);
-            if (stage1Cand != null && workingModules.containsKey(stage1Cand.suggestedModule())) {
-                topModIds.add(stage1Cand.suggestedModule());
-            }
-            for (var sm : scored) {
-                if (topModIds.size() >= cfg.topKCandidates()) break;
-                if (sm.dep() > 0.0 || !workingModules.getOrDefault(sm.modId(), new TreeSet<>()).isEmpty()) {
-                    topModIds.add(sm.modId());
+        var currentModuleByFile = new TreeMap<String, String>(originalModuleByFile);
+        DsmMatrixBuilder.SemRefMetrics passMetrics = baselineMetrics;
+        final int maxStage2Iterations = 3;
+        for (int s2Iter = 1; s2Iter <= maxStage2Iterations; s2Iter++) {
+            var passUnanchored = new ArrayList<String>(passMetrics.misplacedCandidates().size());
+            var candidateByFile = new LinkedHashMap<String, DsmMatrixBuilder.MisplacedFileCandidate>();
+            for (var cand : passMetrics.misplacedCandidates()) {
+                String fid = cand.entityId();
+                if (fileById.containsKey(fid)) {
+                    passUnanchored.add(fid);
+                    unanchoredFileIds.add(fid);
+                    candidateByFile.put(fid, cand);
+                    var modSet = workingModules.get(cand.currentModule());
+                    if (modSet != null) {
+                        modSet.remove(fid);
+                    }
                 }
             }
-            topModIds.add(origMod);
-
-            var depByMod = new HashMap<String, Double>();
-            for (var sm : scored) depByMod.put(sm.modId(), sm.dep());
-
-            var candidateOptions = new ArrayList<CandidateModuleOption>(topModIds.size());
-            for (String mid : topModIds) {
-                String summary = getOrComputeLeafSummary(
-                        mid, workingModules.getOrDefault(mid, new TreeSet<>()),
-                        fileById, redactedSnippetsByPath, effectiveAdvisor, lazySummaryCache, summaryStats);
-                candidateOptions.add(new CandidateModuleOption(
-                        mid,
-                        BigDecimal.valueOf(depByMod.getOrDefault(mid, 0.0)).setScale(4, RoundingMode.HALF_UP),
-                        summary));
+            if (passUnanchored.isEmpty()) {
+                break;
             }
-            candidateOptions.sort(Comparator.comparing(CandidateModuleOption::dependencyStrength).reversed()
-                    .thenComparing(CandidateModuleOption::moduleId));
+            Collections.sort(passUnanchored);
 
-            // Bounded 2-step self-consistency loop (maxRetries = 3)
-            var rejected = new ArrayList<String>();
-            String acceptedMod = null;
-            int attemptsUsed = 0;
-            for (int attempt = 1; attempt <= cfg.maxRetries(); attempt++) {
-                attemptsUsed = attempt;
-                var step1Prompt = new FileReassignmentPrompt(
-                        fid, fn.label(), fn.sourcePath(), safeSnippet, true,
-                        candidateOptions, rejected, attempt);
-                Optional<String> proposedOpt = effectiveAdvisor.proposeFileReassignment(step1Prompt);
-                if (proposedOpt == null || proposedOpt.isEmpty()) {
-                    continue;
+            var pendingPlacements = new TreeMap<String, String>();
+            int movedInPass = 0;
+
+            for (String fid : passUnanchored) {
+                FileNode fn = fileById.get(fid);
+                String origMod = currentModuleByFile.get(fid);
+                String safeSnippet = resolveSafeSnippetForFile(fn, redactedSnippetsByPath);
+
+                // Rank candidate modules by weighted SemRef Eq. 1 Dep(fid, m) on unanchored module sets
+                record ScoredMod(String modId, double dep) {}
+                var scored = new ArrayList<ScoredMod>();
+                for (var modEntry : workingModules.entrySet()) {
+                    String modId = modEntry.getKey();
+                    double dep = DsmMatrixBuilder.computeWeightedDependencyStrength(
+                            fid, modEntry.getValue(), outgoingWeights, inDegrees);
+                    scored.add(new ScoredMod(modId, dep));
                 }
-                String proposed = proposedOpt.get().strip();
-                if (!topModIds.contains(proposed)) {
+                scored.sort(Comparator.comparingDouble(ScoredMod::dep).reversed().thenComparing(ScoredMod::modId));
+
+                var topModIds = new LinkedHashSet<String>();
+                var stage1Cand = candidateByFile.get(fid);
+                if (stage1Cand != null && workingModules.containsKey(stage1Cand.suggestedModule())) {
+                    topModIds.add(stage1Cand.suggestedModule());
+                }
+                for (var sm : scored) {
+                    if (topModIds.size() >= cfg.topKCandidates()) break;
+                    if (sm.dep() > 0.0 || !workingModules.getOrDefault(sm.modId(), new TreeSet<>()).isEmpty()) {
+                        topModIds.add(sm.modId());
+                    }
+                }
+                topModIds.add(origMod);
+
+                var depByMod = new HashMap<String, Double>();
+                for (var sm : scored) depByMod.put(sm.modId(), sm.dep());
+
+                var candidateOptions = new ArrayList<CandidateModuleOption>(topModIds.size());
+                for (String mid : topModIds) {
+                    String summary = getOrComputeLeafSummary(
+                            mid, workingModules.getOrDefault(mid, new TreeSet<>()),
+                            fileById, redactedSnippetsByPath, effectiveAdvisor, lazySummaryCache, summaryStats);
+                    candidateOptions.add(new CandidateModuleOption(
+                            mid,
+                            BigDecimal.valueOf(depByMod.getOrDefault(mid, 0.0)).setScale(4, RoundingMode.HALF_UP),
+                            summary));
+                }
+                candidateOptions.sort(Comparator.comparing(CandidateModuleOption::dependencyStrength).reversed()
+                        .thenComparing(CandidateModuleOption::moduleId));
+
+                // Bounded 2-step self-consistency loop (maxRetries = 3)
+                var rejected = new ArrayList<String>();
+                String acceptedMod = null;
+                int attemptsUsed = 0;
+                for (int attempt = 1; attempt <= cfg.maxRetries(); attempt++) {
+                    attemptsUsed = attempt;
+                    var step1Prompt = new FileReassignmentPrompt(
+                            fid, fn.label(), fn.sourcePath(), safeSnippet, true,
+                            candidateOptions, rejected, attempt);
+                    Optional<String> proposedOpt = effectiveAdvisor.proposeFileReassignment(step1Prompt);
+                    if (proposedOpt == null || proposedOpt.isEmpty()) {
+                        continue;
+                    }
+                    String proposed = proposedOpt.get().strip();
+                    if (!topModIds.contains(proposed)) {
+                        rejected.add(proposed);
+                        continue;
+                    }
+                    String proposedSummary = getOrComputeLeafSummary(
+                            proposed, workingModules.getOrDefault(proposed, new TreeSet<>()),
+                            fileById, redactedSnippetsByPath, effectiveAdvisor, lazySummaryCache, summaryStats);
+                    BigDecimal proposedDep = BigDecimal.valueOf(depByMod.getOrDefault(proposed, 0.0))
+                            .setScale(4, RoundingMode.HALF_UP);
+                    var alts = candidateOptions.stream().filter(o -> !o.moduleId().equals(proposed)).toList();
+                    var step2Prompt = new ConsistencyCheckPrompt(
+                            fid, fn.label(), fn.sourcePath(), safeSnippet,
+                            proposed, proposedDep, proposedSummary, alts, attempt);
+                    boolean confirmed = effectiveAdvisor.confirmFileReassignment(step2Prompt);
+                    if (confirmed) {
+                        acceptedMod = proposed;
+                        break;
+                    }
                     rejected.add(proposed);
-                    continue;
                 }
-                String proposedSummary = getOrComputeLeafSummary(
-                        proposed, workingModules.getOrDefault(proposed, new TreeSet<>()),
-                        fileById, redactedSnippetsByPath, effectiveAdvisor, lazySummaryCache, summaryStats);
-                BigDecimal proposedDep = BigDecimal.valueOf(depByMod.getOrDefault(proposed, 0.0))
-                        .setScale(4, RoundingMode.HALF_UP);
-                var alts = candidateOptions.stream().filter(o -> !o.moduleId().equals(proposed)).toList();
-                var step2Prompt = new ConsistencyCheckPrompt(
-                        fid, fn.label(), fn.sourcePath(), safeSnippet,
-                        proposed, proposedDep, proposedSummary, alts, attempt);
-                boolean confirmed = effectiveAdvisor.confirmFileReassignment(step2Prompt);
-                if (confirmed) {
-                    acceptedMod = proposed;
-                    break;
+
+                if (acceptedMod != null) {
+                    pendingPlacements.put(fid, acceptedMod);
+                    if (!acceptedMod.equals(origMod)) movedInPass++;
+                    fileDecisions.add(new ReassignmentDecision(
+                            fid, fn.label(), origMod, acceptedMod, true, true, attemptsUsed,
+                            acceptedMod.equals(origMod) ? "CONFIRMED_RETAIN_ORIGINAL" : "CONFIRMED_REASSIGNED",
+                            TRUST_TIER));
+                } else {
+                    pendingPlacements.put(fid, origMod);
+                    fileDecisions.add(new ReassignmentDecision(
+                            fid, fn.label(), origMod, origMod, true, false, attemptsUsed,
+                            "FALLBACK_ORIGINAL_AFTER_MAX_RETRIES",
+                            TRUST_TIER));
                 }
-                rejected.add(proposed);
             }
 
-            if (acceptedMod != null) {
-                pendingPlacements.put(fid, acceptedMod);
-                fileDecisions.add(new ReassignmentDecision(
-                        fid, fn.label(), origMod, acceptedMod, true, true, attemptsUsed,
-                        acceptedMod.equals(origMod) ? "CONFIRMED_RETAIN_ORIGINAL" : "CONFIRMED_REASSIGNED",
-                        TRUST_TIER));
-            } else {
-                pendingPlacements.put(fid, origMod);
-                fileDecisions.add(new ReassignmentDecision(
-                        fid, fn.label(), origMod, origMod, true, false, attemptsUsed,
-                        "FALLBACK_ORIGINAL_AFTER_MAX_RETRIES",
-                        TRUST_TIER));
+            // Apply Stage-2 placements and invalidate lazy cache ONLY for mutated leaf modules
+            var mutatedLeafModules = new HashSet<String>();
+            for (var entry : pendingPlacements.entrySet()) {
+                String fid = entry.getKey();
+                String targetMod = entry.getValue();
+                workingModules.computeIfAbsent(targetMod, k -> new TreeSet<>()).add(fid);
+                mutatedLeafModules.add(targetMod);
+                mutatedLeafModules.add(currentModuleByFile.get(fid));
+                currentModuleByFile.put(fid, targetMod);
             }
-        }
+            workingModules.entrySet().removeIf(e -> e.getValue().isEmpty());
+            for (String mutated : mutatedLeafModules) {
+                lazySummaryCache.remove("leaf:" + mutated);
+            }
 
-        // Apply Stage-2 placements and invalidate lazy cache ONLY for mutated leaf modules
-        var mutatedLeafModules = new HashSet<String>();
-        for (var entry : pendingPlacements.entrySet()) {
-            String fid = entry.getKey();
-            String targetMod = entry.getValue();
-            workingModules.computeIfAbsent(targetMod, k -> new TreeSet<>()).add(fid);
-            mutatedLeafModules.add(targetMod);
-            mutatedLeafModules.add(originalModuleByFile.get(fid));
-        }
-        workingModules.entrySet().removeIf(e -> e.getValue().isEmpty());
-        for (String mutated : mutatedLeafModules) {
-            lazySummaryCache.remove("leaf:" + mutated);
+            DsmMatrixBuilder.SemRefMetrics nextMetrics = DsmMatrixBuilder.computeSemRefMetrics(
+                    currentModuleByFile, labelByFile, cleanDeps);
+            double prevCoh = passMetrics.meanCohesion().doubleValue();
+            double nextCoh = nextMetrics.meanCohesion().doubleValue();
+            passMetrics = nextMetrics;
+            if (movedInPass == 0 || (s2Iter > 1 && nextCoh - prevCoh <= 1e-6)) {
+                break;
+            }
         }
 
         var refinedModuleByFile = new TreeMap<String, String>();
@@ -687,6 +716,8 @@ public final class SemanticClusterRefinementService {
                 baselineMetrics.meanCohesion().doubleValue(),
                 stage2Metrics.meanCohesion().doubleValue());
 
+        var sortedUnanchored = new ArrayList<>(unanchoredFileIds);
+        Collections.sort(sortedUnanchored);
         return new RefinementResult(
                 SCHEMA,
                 DERIVATION,
@@ -694,7 +725,7 @@ public final class SemanticClusterRefinementService {
                 REDACTION_VERSION,
                 true,
                 graphIdentity,
-                unanchoredFileIds,
+                sortedUnanchored,
                 fileDecisions,
                 branchMoves,
                 finalTree,
@@ -877,7 +908,8 @@ public final class SemanticClusterRefinementService {
             }
         }
 
-        // Materialize intermediate BRANCH nodes under ROOT
+        // Materialize level-1 subsystem BRANCH nodes and recursively agglomerate multi-level macro branches (up to depth 4)
+        var currentLevelBranchIds = new ArrayList<String>(branchMembers.size());
         for (var entry : branchMembers.entrySet()) {
             String bid = entry.getKey();
             var members = entry.getValue();
@@ -890,10 +922,96 @@ public final class SemanticClusterRefinementService {
                 clusters.get(leafId).parentId = bid;
             }
             clusters.put(bid, branch);
-            root.childClusterIds.add(bid);
+            currentLevelBranchIds.add(bid);
+        }
+
+        var childModulesByBranch = new HashMap<String, List<String>>();
+        for (var e : branchMembers.entrySet()) {
+            childModulesByBranch.put(e.getKey(), new ArrayList<>(e.getValue()));
+        }
+
+        for (int depth = 2; depth <= 4 && currentLevelBranchIds.size() > MAX_LEAF_GROUP_SIZE; depth++) {
+            var nextLevelIds = new ArrayList<String>();
+            var nextModulesByBranch = new HashMap<String, List<String>>();
+            var used = new HashSet<String>();
+
+            record BranchPair(String b1, String b2, double weight) {}
+            var bPairs = new ArrayList<BranchPair>();
+            for (int i = 0; i < currentLevelBranchIds.size(); i++) {
+                String b1 = currentLevelBranchIds.get(i);
+                for (int j = i + 1; j < currentLevelBranchIds.size(); j++) {
+                    String b2 = currentLevelBranchIds.get(j);
+                    double w = 0.0;
+                    for (String m1 : childModulesByBranch.getOrDefault(b1, List.of())) {
+                        for (String m2 : childModulesByBranch.getOrDefault(b2, List.of())) {
+                            String a = m1.compareTo(m2) <= 0 ? m1 : m2;
+                            String b = m1.compareTo(m2) <= 0 ? m2 : m1;
+                            w += pairCoupling.getOrDefault(a + "|" + b, 0.0);
+                        }
+                    }
+                    if (w > 0.0) bPairs.add(new BranchPair(b1, b2, w));
+                }
+            }
+            bPairs.sort(Comparator.comparingDouble(BranchPair::weight).reversed()
+                    .thenComparing(BranchPair::b1)
+                    .thenComparing(BranchPair::b2));
+
+            int macroSeq = 1;
+            for (var bp : bPairs) {
+                if (used.contains(bp.b1()) || used.contains(bp.b2())) continue;
+                String pid = "branch:level" + depth + "-" + (macroSeq++);
+                var parent = new MutableCluster(pid, NodeKind.BRANCH,
+                        "Layer L" + depth + " (" + bp.b1() + ", " + bp.b2() + ")", rootId);
+                parent.childClusterIds.add(bp.b1());
+                parent.childClusterIds.add(bp.b2());
+                clusters.get(bp.b1()).parentId = pid;
+                clusters.get(bp.b2()).parentId = pid;
+                clusters.put(pid, parent);
+                nextLevelIds.add(pid);
+                var combined = new ArrayList<String>();
+                combined.addAll(childModulesByBranch.getOrDefault(bp.b1(), List.of()));
+                combined.addAll(childModulesByBranch.getOrDefault(bp.b2(), List.of()));
+                nextModulesByBranch.put(pid, combined);
+                used.add(bp.b1());
+                used.add(bp.b2());
+            }
+            for (String leftover : currentLevelBranchIds) {
+                if (!used.contains(leftover)) {
+                    nextLevelIds.add(leftover);
+                    nextModulesByBranch.put(leftover, childModulesByBranch.getOrDefault(leftover, List.of()));
+                }
+            }
+            if (nextLevelIds.size() >= currentLevelBranchIds.size()) {
+                break;
+            }
+            currentLevelBranchIds = nextLevelIds;
+            childModulesByBranch = nextModulesByBranch;
+        }
+
+        for (String topBid : currentLevelBranchIds) {
+            clusters.get(topBid).parentId = rootId;
+            root.childClusterIds.add(topBid);
         }
 
         return new MutableHierarchy(rootId, clusters);
+    }
+
+    private static Map<String, String> buildMesoInitialModuleLabels(LeidenCommunityDetector.Result mesoResult) {
+        var out = new LinkedHashMap<String, String>();
+        var usedCounts = new HashMap<String, Integer>();
+        var sorted = new ArrayList<>(mesoResult.communities());
+        sorted.sort(Comparator.comparing(LeidenCommunityDetector.EmergentCommunity::dominantPackage)
+                .thenComparing(LeidenCommunityDetector.EmergentCommunity::id));
+        for (var comm : sorted) {
+            String base = comm.dominantPackage();
+            if (base == null || base.isBlank()) {
+                base = comm.id();
+            }
+            int seq = usedCounts.merge(base, 1, Integer::sum);
+            String label = seq == 1 ? base : (base + "#" + seq);
+            out.put(comm.id(), label);
+        }
+        return out;
     }
 
     private static List<BranchMoveDecision> runTopDownBranchRefinement(
@@ -908,9 +1026,12 @@ public final class SemanticClusterRefinementService {
             Config cfg) {
         if (cfg.maxTopDownIterations() <= 0) return List.of();
         var root = tree.clusters().get(tree.rootId());
-        var intermediateBranches = root.childClusterIds.stream()
-                .map(tree.clusters()::get)
-                .filter(c -> c != null && c.kind == NodeKind.BRANCH)
+        var intermediateBranches = tree.clusters().values().stream()
+                .filter(c -> c != null && c.kind == NodeKind.BRANCH && !c.id.equals(tree.rootId())
+                        && c.childClusterIds.stream().anyMatch(cid -> {
+                            var child = tree.clusters().get(cid);
+                            return child != null && child.kind == NodeKind.LEAF;
+                        }))
                 .toList();
         if (intermediateBranches.size() < 2) return List.of();
 
@@ -924,12 +1045,16 @@ public final class SemanticClusterRefinementService {
         for (int iter = 1; iter <= cfg.maxTopDownIterations(); iter++) {
             boolean anyMoved = false;
             var activeBranches = new ArrayList<String>();
-            for (String cid : root.childClusterIds) {
-                var c = tree.clusters().get(cid);
-                if (c != null && c.kind == NodeKind.BRANCH && !c.childClusterIds.isEmpty()) {
-                    activeBranches.add(cid);
+            for (var c : tree.clusters().values()) {
+                if (c != null && c.kind == NodeKind.BRANCH && !c.id.equals(tree.rootId())
+                        && c.childClusterIds.stream().anyMatch(cid -> {
+                            var ch = tree.clusters().get(cid);
+                            return ch != null && ch.kind == NodeKind.LEAF;
+                        })) {
+                    activeBranches.add(c.id);
                 }
             }
+            Collections.sort(activeBranches);
             if (activeBranches.size() < 2) break;
 
             for (String branchId : List.copyOf(activeBranches)) {
@@ -1006,7 +1131,11 @@ public final class SemanticClusterRefinementService {
                     lazySummaryCache.remove(tree.rootId());
 
                     if (currentBranch.childClusterIds.isEmpty()) {
-                        root.childClusterIds.remove(branchId);
+                        String pId = currentBranch.parentId;
+                        var parent = pId != null ? tree.clusters().get(pId) : null;
+                        if (parent != null) {
+                            parent.childClusterIds.remove(branchId);
+                        }
                         tree.clusters().remove(branchId);
                     }
                     moves.add(new BranchMoveDecision(leafId, branchId, targetBranchId, iter, TRUST_TIER));

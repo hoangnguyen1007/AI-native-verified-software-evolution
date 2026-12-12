@@ -684,11 +684,11 @@ class LeidenCommunityDetectorTest {
         edges.add(new LeidenCommunityDetector.EdgeInput("ledger:1", "shipping:1", 0.25, "java.calls"));
 
         var sweep1 = LeidenCommunityDetector.sweepMultiGamma(nodes, edges, null);
-        assertEquals(4, sweep1.levels().size());
-        assertEquals(0.5, sweep1.macroGamma(), 1e-9);
-        assertTrue(sweep1.mesoGamma() == 1.0 || sweep1.mesoGamma() == 1.5,
-                "MESO gamma must come from oracle-free elbow {1.0, 1.5}, got " + sweep1.mesoGamma());
-        assertEquals(2.0, sweep1.microGamma(), 1e-9);
+        assertEquals(8, sweep1.levels().size());
+        assertEquals(0.25, sweep1.macroGamma(), 1e-9);
+        assertTrue(sweep1.mesoGamma() >= 0.5 && sweep1.mesoGamma() <= 2.0,
+                "MESO gamma must come from oracle-free interior elbow {0.5..2.0}, got " + sweep1.mesoGamma());
+        assertEquals(3.0, sweep1.microGamma(), 1e-9);
         assertFalse(sweep1.mesoSelectionRationale().isBlank());
         assertTrue(sweep1.micro().communities().size() >= sweep1.macro().communities().size());
 
@@ -706,6 +706,24 @@ class LeidenCommunityDetectorTest {
         assertEquals(sweep1.macro().communities(), sweep2.macro().communities());
         assertEquals(sweep1.meso().communities(), sweep2.meso().communities());
         assertEquals(sweep1.micro().communities(), sweep2.micro().communities());
+    }
+
+    @Test
+    void leidendWeightedDependenciesAndLexicalExtractorPreserveSupportCounts() {
+        var unweighted = new com.evolution.analysis.query.projection.DsmMatrixBuilder.DirectedDependency("a", "b");
+        assertEquals(1.0, unweighted.weight(), 1e-9);
+        var weighted = new com.evolution.analysis.query.projection.DsmMatrixBuilder.DirectedDependency("a", "b", 4.0);
+        assertEquals(4.0, weighted.weight(), 1e-9);
+
+        var metrics = com.evolution.analysis.query.projection.DsmMatrixBuilder.computeSemRefMetrics(
+                Map.of("f1", "m1", "f2", "m1", "f3", "m2", "f4", "m2"),
+                List.of(weighted,
+                        new com.evolution.analysis.query.projection.DsmMatrixBuilder.DirectedDependency("f1", "f2", 5.0),
+                        new com.evolution.analysis.query.projection.DsmMatrixBuilder.DirectedDependency("f4", "f2", 1.0),
+                        new com.evolution.analysis.query.projection.DsmMatrixBuilder.DirectedDependency("f1", "f3", 1.0),
+                        new com.evolution.analysis.query.projection.DsmMatrixBuilder.DirectedDependency("f4", "f3", 5.0)));
+        assertTrue(metrics.moduleCohesion().get("m1").doubleValue() > 0.7,
+                "Weighted edge f1->f2 (5.0/6.0) must outweigh f1->f3 (1.0/6.0), got " + metrics.moduleCohesion());
     }
 
     private static LeidenCommunityDetector.EmergentCommunity comm(String id, String label, List<String> members) {

@@ -162,10 +162,17 @@ public final class DsmMatrixBuilder {
     }
 
     /** Directed dependency between two files/entities for SemRef Eq. 1-3 computation. */
-    public record DirectedDependency(String source, String target) {
+    public record DirectedDependency(String source, String target, double weight) {
         public DirectedDependency {
             source = Objects.requireNonNull(source, "source");
             target = Objects.requireNonNull(target, "target");
+            if (!Double.isFinite(weight) || weight <= 0.0) {
+                weight = 1.0;
+            }
+        }
+
+        public DirectedDependency(String source, String target) {
+            this(source, target, 1.0);
         }
     }
 
@@ -352,7 +359,7 @@ public final class DsmMatrixBuilder {
         Optional<String> normalizedCommunityFilter = request.communityId()
                 .map(DsmMatrixBuilder::normalizeCommunityId);
         Map<String, String> communityByEntity = computeCommunityAssignments(
-                request.context(), projectEntities, projectEdges, normalizedCommunityFilter, tick);
+                graph, request.context(), projectEntities, projectEdges, normalizedCommunityFilter, tick);
 
         List<ContextGraphExtractor.ExtractedEntity> scopedEntities;
         if (normalizedCommunityFilter.isPresent()) {
@@ -668,9 +675,9 @@ public final class DsmMatrixBuilder {
             Collections.sort(members);
         }
 
-        // Build canonical directed adjacency and in-degrees inDeg(f) = |{x != f : x -> f}|
-        var outgoing = new HashMap<String, Set<String>>(sortedFileToModule.size() * 2);
-        var incoming = new HashMap<String, Set<String>>(sortedFileToModule.size() * 2);
+        // Build canonical weighted directed adjacency and weighted in-degrees sum_{x != f} w(x -> f)
+        var outgoing = new HashMap<String, Map<String, Double>>(sortedFileToModule.size() * 2);
+        var incoming = new HashMap<String, Double>(sortedFileToModule.size() * 2);
         if (dependencies != null) {
             for (var dep : dependencies) {
                 if (dep == null) continue;
@@ -678,24 +685,24 @@ public final class DsmMatrixBuilder {
                 String t = dep.target();
                 if (s.equals(t)) continue;
                 if (!sortedFileToModule.containsKey(s) || !sortedFileToModule.containsKey(t)) continue;
-                outgoing.computeIfAbsent(s, k -> new TreeSet<>()).add(t);
-                incoming.computeIfAbsent(t, k -> new TreeSet<>()).add(s);
+                double w = dep.weight();
+                outgoing.computeIfAbsent(s, k -> new TreeMap<>()).merge(t, w, Double::sum);
+                incoming.merge(t, w, Double::sum);
             }
         }
-        var inDegrees = new HashMap<String, Integer>(sortedFileToModule.size() * 2);
+        var inDegrees = new HashMap<String, Double>(sortedFileToModule.size() * 2);
         for (String f : sortedFileToModule.keySet()) {
-            var inc = incoming.get(f);
-            inDegrees.put(f, inc == null ? 0 : inc.size());
+            inDegrees.put(f, incoming.getOrDefault(f, 0.0));
         }
 
         List<String> moduleIds = List.copyOf(filesByModule.keySet());
-        // Precompute Dep(f, m) for every file f and module m where f has at least one edge into m
+        // Precompute weighted Dep(f, m) for every file f and module m where f has at least one edge into m
         var depByFileModule = new HashMap<String, Map<String, Double>>(sortedFileToModule.size() * 2);
         for (var entry : sortedFileToModule.entrySet()) {
             String f = entry.getKey();
             var perMod = new TreeMap<String, Double>();
             for (String m : moduleIds) {
-                double d = computeDependencyStrength(f, filesByModule.get(m), outgoing, inDegrees);
+                double d = computeWeightedDependencyStrength(f, filesByModule.get(m), outgoing, inDegrees);
                 if (d > 0.0) {
                     perMod.put(m, d);
                 }
@@ -825,20 +832,46 @@ public final class DsmMatrixBuilder {
         for (var edge : projectEdges) {
             if (scopedEntityIds.contains(edge.source()) && scopedEntityIds.contains(edge.target())
                     && !edge.source().equals(edge.target())) {
-                deps.add(new DirectedDependency(edge.source(), edge.target()));
+                deps.add(new DirectedDependency(edge.source(), edge.target(), Math.max(1.0, edge.supportCount())));
             }
         }
         return computeSemRefMetrics(moduleByEntity, labelByEntity, deps);
     }
 
+    /** SemRef Eq. 1 weighted utility downweighting over support-count weighted edges. */
+    public static double computeWeightedDependencyStrength(
+            String sourceFile,
+            Collection<String> moduleFiles,
+            Map<String, Map<String, Double>> outgoingWeights,
+            Map<String, Double> inDegrees) {
+        if (sourceFile == null || moduleFiles == null || moduleFiles.isEmpty()) {
+            return 0.0;
+        }
+        Map<String, Double> outs = outgoingWeights.get(sourceFile);
+        if (outs == null || outs.isEmpty()) {
+            return 0.0;
+        }
+        double sum = 0.0;
+        for (String target : moduleFiles) {
+            if (target.equals(sourceFile)) continue;
+            Double w = outs.get(target);
+            if (w != null && w > 0.0) {
+                double inDeg = Math.max(1.0, inDegrees.getOrDefault(target, 1.0));
+                sum += w / inDeg;
+            }
+        }
+        return sum;
+    }
+
     private static Map<String, String> computeCommunityAssignments(
+            KnowledgeGraph graph,
             String context,
             List<ContextGraphExtractor.ExtractedEntity> projectEntities,
             List<ContextGraphExtractor.ExtractedEdge> projectEdges,
             Optional<String> requestedCommunityFilter,
             Runnable checkpoint) {
         var sweep = GraphProjectionService.runMultiGammaLeidenForContext(
-                context, projectEntities, projectEdges, checkpoint);
+                graph, context, projectEntities, projectEdges, checkpoint);
         if (requestedCommunityFilter != null && requestedCommunityFilter.isPresent()) {
             String target = requestedCommunityFilter.get();
             if (sweep.meso().communityByNode().containsValue(target)) {
