@@ -397,7 +397,8 @@ public final class CanonicalGraphBuilder {
                         String context = request.manifest().identity().value();
                         var payload = p.artifact("spring.endpoint-declaration",
                                 Map.of("schema", "spring.endpoint-declaration:m8.4-v1",
-                                        "route", route, "module", handler.stableScope().value(), "sourceSet",
+                                        "route", route, "generatedKind", route.generatedKind(),
+                                        "module", handler.stableScope().value(), "sourceSet",
                                         request.sourceSet(),
                                         "scope", "DECLARATION_ONLY", "activation", "UNKNOWN", "runtimeObserved",
                                         false));

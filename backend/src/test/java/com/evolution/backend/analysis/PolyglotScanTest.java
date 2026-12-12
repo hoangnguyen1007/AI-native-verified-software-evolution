@@ -72,7 +72,7 @@ class PolyglotScanTest {
                     graph.evidence().stream()
                             .filter(e -> e.family().equals("polyglot.source-syntax")
                                     && e.canonicalJson().contains("\"rowType\":\"FACT\""))
-                            .allMatch(e -> e.canonicalJson().contains("source.tree-sitter:m8.4-semantic-wrapper-v6")
+                            .allMatch(e -> e.canonicalJson().contains("source.tree-sitter:m8.4-semantic-wrapper-v7")
                                     || e.canonicalJson().contains("source.javaparser-grpc:m8.4-v1")),
                     "Capture uses the actual frontend version, including incremental SDK changes");
             assertTrue(new PartitionedGraphStore(directory.resolve("rpc-pages"))

@@ -183,7 +183,21 @@ public final class SpringSourceEvidence {
             Map.entry("RepositoryRestResource", "org.springframework.data.rest.core.annotation.RepositoryRestResource"),
             Map.entry("RestResource", "org.springframework.data.rest.core.annotation.RestResource"),
             Map.entry("RepositoryRestController", "org.springframework.data.rest.webmvc.RepositoryRestController"),
-            Map.entry("BasePathAwareController", "org.springframework.data.rest.webmvc.BasePathAwareController"));
+            Map.entry("BasePathAwareController", "org.springframework.data.rest.webmvc.BasePathAwareController"),
+            Map.entry("Query", "org.springframework.data.jpa.repository.Query"));
+
+    private static final Set<String> WEB_WILDCARD_PACKAGES = Set.of(
+            "org.springframework.web.bind.annotation.",
+            "org.springframework.data.rest.core.annotation.",
+            "org.springframework.data.rest.webmvc.",
+            "org.springframework.cloud.openfeign.",
+            "org.springframework.cloud.netflix.feign.",
+            "org.springframework.data.jpa.repository.",
+            "org.springframework.data.mongodb.repository.",
+            "org.springframework.data.r2dbc.repository.",
+            "org.springframework.data.jdbc.repository.query.",
+            "org.springframework.data.neo4j.repository.",
+            "org.springframework.data.elasticsearch.annotations.");
 
     /** JSpecify 1.0 null-safety annotations ({@code org.jspecify.annotations.*}, Spring Framework 7 / Boot 4). */
     public static final Map<String, String> JSPECIFY_ANNOTATIONS = Map.of(
@@ -212,6 +226,11 @@ public final class SpringSourceEvidence {
         set.add("javax.transaction.Transactional");
         set.add("jakarta.transaction.Transactional");
         set.add("org.springframework.cloud.netflix.feign.FeignClient");
+        set.add("org.springframework.data.mongodb.repository.Query");
+        set.add("org.springframework.data.r2dbc.repository.Query");
+        set.add("org.springframework.data.jdbc.repository.query.Query");
+        set.add("org.springframework.data.neo4j.repository.query.Query");
+        set.add("org.springframework.data.elasticsearch.annotations.Query");
         return Set.copyOf(set);
     }
 
@@ -706,7 +725,7 @@ public final class SpringSourceEvidence {
         return Optional.empty();
     }
 
-    /** Declaration-only fallback for a captured explicit import in a partial classpath. */
+    /** Declaration-only fallback for a captured explicit or unique wildcard import in a partial classpath. */
     Annotation webDeclarationAnnotation(Annotation annotation) {
         if (annotation.name().isPresent() || framework.completeClasspath()
                 || validationMode != SpringFrameworkEvidence.ValidationMode.COMPATIBLE_FAMILY_OR_SOURCE_SCOPED) {
@@ -715,8 +734,38 @@ public final class SpringSourceEvidence {
         var use = annotation.use();
         String written = writtenAnnotationName(use);
         var imports = documentImports.get(use.span().document());
-        String qualified = written.contains(".") ? written
-                : imports == null ? "" : imports.explicitBySimpleName().getOrDefault(written, "");
+        String qualified;
+        if (written.contains(".")) {
+            qualified = written;
+        } else if (imports == null) {
+            qualified = "";
+        } else {
+            String explicit = imports.explicitBySimpleName().get(written);
+            if (explicit != null) {
+                qualified = explicit;
+            } else {
+                var matches = new ArrayList<String>();
+                for (String prefix : imports.wildcards()) {
+                    if (WEB_WILDCARD_PACKAGES.contains(prefix)) {
+                        String candidate = prefix + written;
+                        if (QUALIFIED_SPRING_ANNOTATIONS.contains(candidate)) {
+                            matches.add(candidate);
+                        }
+                    }
+                }
+                if (matches.size() != 1) {
+                    return annotation;
+                }
+                boolean shadowedByProjectType = declarations.values().stream()
+                        .anyMatch(d -> d.entity().origin() == EntityOrigin.PROJECT
+                                && d.entity().kind() == EntityKind.TYPE
+                                && simpleName(typeName(d.entity().identity())).equals(written));
+                if (shadowedByProjectType) {
+                    return annotation;
+                }
+                qualified = matches.getFirst();
+            }
+        }
         if (!QUALIFIED_SPRING_ANNOTATIONS.contains(qualified)) {
             return annotation;
         }
@@ -727,6 +776,14 @@ public final class SpringSourceEvidence {
             return annotation;
         }
         return new Annotation(use, Optional.of(qualified), annotation.evidence());
+    }
+
+    private static String simpleName(String fqn) {
+        if (fqn == null) return "";
+        int dot = fqn.lastIndexOf('.');
+        int dollar = fqn.lastIndexOf('$');
+        int cut = Math.max(dot, dollar);
+        return cut >= 0 ? fqn.substring(cut + 1) : fqn;
     }
 
     /**

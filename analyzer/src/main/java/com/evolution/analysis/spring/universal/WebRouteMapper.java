@@ -25,6 +25,13 @@ public final class WebRouteMapper {
             "org.springframework.cloud.netflix.feign.FeignClient");
     private static final String REPO_REST_RESOURCE="org.springframework.data.rest.core.annotation.RepositoryRestResource";
     private static final String REST_RESOURCE="org.springframework.data.rest.core.annotation.RestResource";
+    private static final Set<String> SPRING_DATA_QUERY_ANNOTATIONS = Set.of(
+            "org.springframework.data.jpa.repository.Query",
+            "org.springframework.data.mongodb.repository.Query",
+            "org.springframework.data.r2dbc.repository.Query",
+            "org.springframework.data.jdbc.repository.query.Query",
+            "org.springframework.data.neo4j.repository.query.Query",
+            "org.springframework.data.elasticsearch.annotations.Query");
     private static final Pattern DERIVED_REPOSITORY_QUERY =
             Pattern.compile("(?:find|read|get|query|search|stream|count|exists)[a-zA-Z0-9_]*By[A-Z][a-zA-Z0-9_]*");
     private static final Pattern RESOURCE_SEGMENT = Pattern.compile("[a-zA-Z0-9_-]+");
@@ -59,10 +66,22 @@ public final class WebRouteMapper {
             Map.entry("TEXT_PLAIN_VALUE","text/plain"),
             Map.entry("TEXT_XML_VALUE","text/xml"));
     public enum Status { MAPPED, NOT_CONTROLLER, UNKNOWN, LIMITED }
+    public static final String KIND_CONTROLLER = "CONTROLLER";
+    public static final String KIND_SPRING_DATA_REST_COLLECTION = "SPRING_DATA_REST_COLLECTION";
+    public static final String KIND_SPRING_DATA_REST_ITEM = "SPRING_DATA_REST_ITEM";
+    public static final String KIND_SPRING_DATA_REST_QUERY = "SPRING_DATA_REST_QUERY";
     public record Route(EntityIdentity controller,EntityIdentity handler,String path,List<String> methods,
                         List<String> params,List<String> headers,List<String> consumes,List<String> produces,
-                        boolean implicitHead,ConditionEvidence evidence) {
-        public Route {methods=sorted(methods);params=sorted(params);headers=sorted(headers);consumes=sorted(consumes);produces=sorted(produces);}
+                        boolean implicitHead,ConditionEvidence evidence,String generatedKind) {
+        public Route {
+            methods=sorted(methods);params=sorted(params);headers=sorted(headers);consumes=sorted(consumes);produces=sorted(produces);
+            generatedKind=(generatedKind==null||generatedKind.isBlank())?KIND_CONTROLLER:generatedKind;
+        }
+        public Route(EntityIdentity controller,EntityIdentity handler,String path,List<String> methods,
+                     List<String> params,List<String> headers,List<String> consumes,List<String> produces,
+                     boolean implicitHead,ConditionEvidence evidence) {
+            this(controller,handler,path,methods,params,headers,consumes,produces,implicitHead,evidence,KIND_CONTROLLER);
+        }
         public ContentDigest identity(){return IngestionEvidence.digest(this);}
     }
     public record Row(EntityIdentity handler,Status status,List<ContentDigest> routes,List<ConditionEvidence> evidence) {
@@ -75,7 +94,8 @@ public final class WebRouteMapper {
     private record Mapping(List<String> paths,List<String> methods,List<String> params,List<String> headers,List<String> consumes,List<String> produces,ConditionEvidence evidence) {}
     public static Result map(SpringSourceEvidence source,Map<String,String> properties,int maxRoutes) {
         if(maxRoutes<1)throw new IllegalArgumentException("Positive route limit required");
-        var input=IngestionEvidence.digest(List.of("spring.web-routes:m4u.2-v2",source.identity(),new TreeMap<>(properties),maxRoutes));
+        var input=IngestionEvidence.digest(List.of("spring.web-routes:m4u.2-v3",source.identity(),new TreeMap<>(properties),maxRoutes));
+        String contextPrefix=resolveContextPrefix(properties);
         var routes=new ArrayList<Route>();var rows=new ArrayList<Row>();var issues=new ArrayList<UniversalSpringEvidence.Issue>();
         var typeDeclById=new HashMap<EntityIdentity,com.evolution.analysis.frontend.TypeDeclarationRecord>();
         for(var t:source.frontend().typeDeclarations())typeDeclById.put(t.type(),t);
@@ -118,13 +138,13 @@ public final class WebRouteMapper {
                     } else {
                         status=Status.MAPPED;
                         for(EntityIdentity targetCtrl:inheritingControllers){
-                            status=mapMethodOntoController(source,targetCtrl,controller,method,mappings.getFirst(),evidence,properties,maxRoutes,routes,ids,issues,input);
+                            status=mapMethodOntoController(source,targetCtrl,controller,method,mappings.getFirst(),evidence,properties,contextPrefix,maxRoutes,routes,ids,issues,input);
                             if(status!=Status.MAPPED)break;
                         }
                     }
                 }
                 else {
-                    status=mapMethodOntoController(source,controller,controller,method,mappings.getFirst(),evidence,properties,maxRoutes,routes,ids,issues,input);
+                    status=mapMethodOntoController(source,controller,controller,method,mappings.getFirst(),evidence,properties,contextPrefix,maxRoutes,routes,ids,issues,input);
                 }
             }
             rows.add(new Row(method,status,ids,List.of(evidence)));
@@ -145,7 +165,7 @@ public final class WebRouteMapper {
                         LiteralConditionAnnotation.strings(attrs,"path",List.of()),
                         LiteralConditionAnnotation.strings(attrs,"collectionResourceRel",List.of()));
                 if(seg.isEmpty())seg=defaultRestResourcePath(declaration.entity().canonicalName());
-                String collectionPath=combine(basePath,seg);
+                String collectionPath=applyContextPrefix(contextPrefix,combine(basePath,seg));
                 String itemPath=combine(collectionPath,"{id}");
                 if(2>maxRoutes-routes.size()){
                     issue(issues,UniversalSpringEvidence.Reason.RESOURCE_LIMIT,repoType,ann.evidence());
@@ -153,8 +173,8 @@ public final class WebRouteMapper {
                 }
                 var colProof=new ConditionEvidence.Derived(List.of(input,ann.evidence().identity()),UniversalSpringEvidence.PROVIDER,"http-route:"+repoType.value()+":"+collectionPath);
                 var itemProof=new ConditionEvidence.Derived(List.of(input,ann.evidence().identity()),UniversalSpringEvidence.PROVIDER,"http-route:"+repoType.value()+":"+itemPath);
-                routes.add(new Route(repoType,repoType,collectionPath,List.of("GET","POST"),List.of(),List.of(),List.of(),List.of(),true,colProof));
-                routes.add(new Route(repoType,repoType,itemPath,List.of("GET","PUT","PATCH","DELETE"),List.of(),List.of(),List.of(),List.of(),true,itemProof));
+                routes.add(new Route(repoType,repoType,collectionPath,List.of("GET","POST"),List.of(),List.of(),List.of(),List.of(),true,colProof,KIND_SPRING_DATA_REST_COLLECTION));
+                routes.add(new Route(repoType,repoType,itemPath,List.of("GET","PUT","PATCH","DELETE"),List.of(),List.of(),List.of(),List.of(),true,itemProof,KIND_SPRING_DATA_REST_ITEM));
                 var typeDeclaration = typeDeclById.get(repoType);
                 if (typeDeclaration != null && typeDeclaration.kind() == TypeDeclarationRecord.Kind.INTERFACE) {
                     mapRepositoryQueries(source, repoType, collectionPath, ann.evidence(), input,
@@ -191,14 +211,18 @@ public final class WebRouteMapper {
             var tuple = GraphJson.array(GraphJson.read(canonical.substring("java:v1:".length()),
                     GraphJson.Limits.defaults()));
             String methodName = GraphJson.string(tuple.get(2));
-            // A CRUD override is still the item resource. Default and static bodies are not store queries.
-            if (!DERIVED_REPOSITORY_QUERY.matcher(methodName).matches()
-                    || Set.of("findById", "existsById").contains(methodName)) {
+            var memberAnns = webAnnotations(source, member).toList();
+            boolean hasQueryAnnotation = memberAnns.stream()
+                    .anyMatch(a -> a.name().filter(SPRING_DATA_QUERY_ANNOTATIONS::contains).isPresent());
+            var annotations = memberAnns.stream()
+                    .filter(a -> a.name().filter(REST_RESOURCE::equals).isPresent()).toList();
+            // A CRUD override is still the item resource unless annotated with @Query or explicit @RestResource.
+            boolean derivedQuery = DERIVED_REPOSITORY_QUERY.matcher(methodName).matches()
+                    && !Set.of("findById", "existsById").contains(methodName);
+            if (!derivedQuery && !hasQueryAnnotation) {
                 continue;
             }
             var methodEvidence = source.evidence(member);
-            var annotations = webAnnotations(source, member)
-                    .filter(a -> a.name().filter(REST_RESOURCE::equals).isPresent()).toList();
             try {
                 if (annotations.size() > 1) {
                     throw new IllegalArgumentException("Multiple REST resource annotations");
@@ -229,7 +253,7 @@ public final class WebRouteMapper {
                 var proof = new ConditionEvidence.Derived(evidence, UniversalSpringEvidence.PROVIDER,
                         "http-route:" + repository.value() + ":" + member.value() + ":" + path);
                 var route = new Route(repository, member, path, List.of("GET"), List.of(), List.of(),
-                        List.of(), List.of(), true, proof);
+                        List.of(), List.of(), true, proof, KIND_SPRING_DATA_REST_QUERY);
                 routes.add(route);
                 rows.add(new Row(member, Status.MAPPED, List.of(route.identity()), List.of(methodEvidence)));
             } catch (IllegalArgumentException invalid) {
@@ -326,7 +350,7 @@ public final class WebRouteMapper {
     }
     private static Status mapMethodOntoController(SpringSourceEvidence source,EntityIdentity controller,EntityIdentity declaringOwner,
             EntityIdentity method,SpringSourceEvidence.Annotation localAnn,ConditionEvidence methodEvidence,Map<String,String> properties,
-            int maxRoutes,List<Route> routes,List<ContentDigest> ids,List<UniversalSpringEvidence.Issue> issues,ContentDigest input){
+            String contextPrefix,int maxRoutes,List<Route> routes,List<ContentDigest> ids,List<UniversalSpringEvidence.Issue> issues,ContentDigest input){
         try {
             var bases=webAnnotations(source, controller).filter(WebRouteMapper::mapping).toList();
             if(bases.isEmpty()&&!controller.equals(declaringOwner)){
@@ -347,9 +371,9 @@ public final class WebRouteMapper {
             var methods=union(base.methods(),local.methods());var params=union(base.params(),local.params());var headers=union(base.headers(),local.headers());
             var consumes=local.consumes().isEmpty()?base.consumes():local.consumes();var produces=local.produces().isEmpty()?base.produces():local.produces();
             for(String parent:base.paths())for(String child:local.paths()) {
-                String path=combine(parent,child);
+                String path=applyContextPrefix(contextPrefix,combine(parent,child));
                 var proof=new ConditionEvidence.Derived(List.of(input,base.evidence().identity(),local.evidence().identity()),UniversalSpringEvidence.PROVIDER,"http-route:"+controller.value()+":"+method.value()+":"+path);
-                var route=new Route(controller,method,path,methods,params,headers,consumes,produces,methods.contains("GET"),proof);
+                var route=new Route(controller,method,path,methods,params,headers,consumes,produces,methods.contains("GET"),proof,KIND_CONTROLLER);
                 routes.add(route);ids.add(route.identity());
             }
             return Status.MAPPED;
@@ -357,6 +381,40 @@ public final class WebRouteMapper {
             issue(issues,UniversalSpringEvidence.Reason.ROUTE_UNSUPPORTED,method,methodEvidence);
             return Status.UNKNOWN;
         }
+    }
+    private static String resolveContextPrefix(Map<String,String> properties) {
+        if (properties == null || properties.isEmpty()) return "";
+        String base = firstResolvedConfigPath(properties,
+                "server.servlet.context-path", "server.servlet.contextPath",
+                "server.context-path", "server.contextPath",
+                "spring.webflux.base-path", "spring.webflux.basePath");
+        String servletPath = firstResolvedConfigPath(properties,
+                "spring.mvc.servlet.path", "spring.mvc.servletPath");
+        return combine(base, servletPath);
+    }
+    private static String firstResolvedConfigPath(Map<String,String> properties, String... keys) {
+        for (String key : keys) {
+            String raw = properties.get(key);
+            if (raw == null || raw.isBlank()) continue;
+            try {
+                String resolved = resolve(raw.trim(), properties).trim();
+                if (resolved.isEmpty() || "/".equals(resolved)) continue;
+                while (resolved.endsWith("/") && resolved.length() > 1) {
+                    resolved = resolved.substring(0, resolved.length() - 1);
+                }
+                if (resolved.isEmpty() || "/".equals(resolved)) continue;
+                return resolved.startsWith("/") ? resolved : "/" + resolved;
+            } catch (IllegalArgumentException ignored) {
+                // Unresolved placeholder must not invent a speculative route prefix (I2/I4).
+            }
+        }
+        return "";
+    }
+    private static String applyContextPrefix(String contextPrefix, String path) {
+        if (contextPrefix == null || contextPrefix.isEmpty()) return path;
+        if (path == null || path.isEmpty() || "/".equals(path)) return contextPrefix;
+        if (path.equals(contextPrefix) || path.startsWith(contextPrefix + "/")) return path;
+        return combine(contextPrefix, path);
     }
     private static String methodSignatureKey(String canonical){
         if(canonical==null)return "";

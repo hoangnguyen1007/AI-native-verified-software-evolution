@@ -40,7 +40,7 @@ class TreeSitterSourceFrontendTest {
 
     @Test
     void localPythonServicerInheritanceAndGoNewRegistrationsKeepRealHandlerSpans() throws Exception {
-        assertEquals("source.tree-sitter:m8.4-semantic-wrapper-v6", TreeSitterSourceFrontend.PROVIDER);
+        assertEquals("source.tree-sitter:m8.4-semantic-wrapper-v7", TreeSitterSourceFrontend.PROVIDER);
         var sources = Map.of("python",
                 "import demo_pb2_grpc\nclass Base(demo_pb2_grpc.EmailServiceServicer):\n    pass\nclass Middle(Base):\n    pass\nclass Real(Middle):\n    def SendOrderConfirmation(self, req, ctx):\n        pass\nclass Dummy(Base):\n    def SendOrderConfirmation(self, req, ctx):\n        pass\n",
                 "go",

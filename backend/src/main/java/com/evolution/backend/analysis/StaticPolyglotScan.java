@@ -955,6 +955,10 @@ public final class StaticPolyglotScan {
                 failures.merge(task.hinted() + ":" + out.failureReason(), 1L, Long::sum);
             } else {
                 for (var fact : out.facts()) {
+                    if ("ROUTE_CANDIDATE".equals(fact.category())
+                            && isStaticFrontendAssetPath(task.path(), task.hinted())) {
+                        continue;
+                    }
                     var fields = new TreeMap<String, Object>();
                     fields.put("rowType", "FACT");
                     fields.put("document", task.document());
@@ -1743,6 +1747,8 @@ public final class StaticPolyglotScan {
         boolean hasPorts;
         boolean hasCommand;
         boolean hasServiceProps;
+        final List<String> commandTokens = new ArrayList<>();
+        final List<int[]> commandSpans = new ArrayList<>();
 
         ComposeServiceBuffer(String name, String written, SourceCoordinates.Range span) {
             this.name = name;
@@ -1767,6 +1773,20 @@ public final class StaticPolyglotScan {
             if (!buildDir.isEmpty()) attrs.put("buildDir", buildDir);
             if (!containerName.isEmpty()) attrs.put("containerName", containerName);
             if (dockerSocket) attrs.put("dockerSocket", "true");
+            var commandRefs = DeclarativeTopologyParsers.extractCommandArgTargets(commandTokens, commandSpans);
+            for (var cmdRef : commandRefs) {
+                var refSpan = span;
+                var refAttrs = new TreeMap<String, String>();
+                refAttrs.put("target", cmdRef.target());
+                refAttrs.put("envKey", cmdRef.flagKey());
+                refAttrs.put("mechanism", "COMPOSE_CONTAINER_ARGS");
+                refAttrs.put("spec", "docker-compose");
+                if (!cmdRef.port().isEmpty()) {
+                    refAttrs.put("port", cmdRef.port());
+                }
+                children.add(new TreeSitterSourceFrontend.Fact("INFRA_ENV_REF", "compose_command_arg",
+                        cmdRef.target(), cmdRef.written(), refSpan, slot, false, refAttrs));
+            }
             out.add(new TreeSitterSourceFrontend.Fact("DECLARATION", "compose_service", name,
                     written, span, "", false, attrs));
             out.addAll(children);
@@ -1904,7 +1924,15 @@ public final class StaticPolyglotScan {
                                         String cn = DeclarativeTopologyParsers.resolvePlaceholderOrValue(val);
                                         if (!cn.isEmpty()) current.containerName = cn;
                                     }
-                                    case "command", "entrypoint" -> current.hasCommand = true;
+                                    case "command", "entrypoint" -> {
+                                        current.hasCommand = true;
+                                        if (!rawVal.isEmpty()) {
+                                            for (String tok : DeclarativeTopologyParsers.splitYamlInlineOrCommandTokens(rawVal)) {
+                                                current.commandTokens.add(tok);
+                                                current.commandSpans.add(new int[]{start, contentEnd});
+                                            }
+                                        }
+                                    }
                                     case "ports" -> {
                                         current.hasPorts = true;
                                         if (rawVal.startsWith("[") && rawVal.endsWith("]")) {
@@ -1991,6 +2019,13 @@ public final class StaticPolyglotScan {
                                 current.children.add(new TreeSitterSourceFrontend.Fact("INFRA_DEPENDENCY", "compose_depends_on", dep,
                                         truncate(trimmed, 1024), span, current.slot, false,
                                         Map.of("target", dep, "spec", "docker-compose")));
+                            }
+                        } else if ((currentSection.equals("command") || currentSection.equals("entrypoint"))
+                                && trimmed.startsWith("-")) {
+                            String argItem = unquoteYaml(trimmed.substring(1).trim());
+                            if (!argItem.isEmpty()) {
+                                current.commandTokens.add(argItem);
+                                current.commandSpans.add(new int[]{start, contentEnd});
                             }
                         } else if (currentSection.equals("environment") || currentSection.equals("links")
                                 || currentSection.equals("external_links")) {
@@ -2386,6 +2421,11 @@ public final class StaticPolyglotScan {
                 var span = GraphJson.object(fact.get("span"));
                 String category = GraphJson.string(fact.get("category"));
                 String language = GraphJson.string(fields.get("language"));
+                String rawField = fields.get("path") == null ? "" : GraphJson.string(fields.get("path"));
+                String rawPath = decodePath(rawField).replace('\\', '/');
+                if ("ROUTE_CANDIDATE".equals(category) && isStaticFrontendAssetPath(rawPath, language)) {
+                    continue;
+                }
                 String slot = span.get("start") + ":" + span.get("end");
                 String id = category.equals("DECLARATION") ? declaration(document, slot)
                         : KnowledgeGraph.derivedIdentity("syntax-site",
@@ -2417,8 +2457,6 @@ public final class StaticPolyglotScan {
                         protoMethods.put(id, Map.of("document", document, "attributes", attrs, "proof",
                                 artifact.identity().value()));
                 } else if (!language.equals("protobuf") && !Boolean.TRUE.equals(fact.get("recovered"))) {
-                    String rawField = fields.get("path") == null ? "" : GraphJson.string(fields.get("path"));
-                    String rawPath = decodePath(rawField).replace('\\', '/');
                     int slash = rawPath.lastIndexOf('/');
                     String dir = slash < 0 ? "" : rawPath.substring(0, slash);
                     String base = slash < 0 ? rawPath : rawPath.substring(slash + 1);
@@ -3129,6 +3167,26 @@ public final class StaticPolyglotScan {
 
     private static String langGroup(String language) {
         return Set.of("javascript", "typescript", "tsx", "vue", "svelte").contains(language) ? "js-ts" : language;
+    }
+
+    private static boolean isStaticFrontendAssetPath(String path, String language) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        String norm = path.replace('\\', '/').toLowerCase(Locale.ROOT);
+        while (norm.startsWith("./")) {
+            norm = norm.substring(2);
+        }
+        boolean isClientJsTs = "javascript".equals(language) || "typescript".equals(language) || "tsx".equals(language);
+        if (!isClientJsTs) {
+            return false;
+        }
+        return norm.contains("/src/main/resources/static/") || norm.startsWith("src/main/resources/static/")
+                || norm.contains("/src/main/resources/public/") || norm.startsWith("src/main/resources/public/")
+                || norm.contains("/src/main/webapp/static/") || norm.startsWith("src/main/webapp/static/")
+                || norm.contains("/src/main/webapp/assets/") || norm.startsWith("src/main/webapp/assets/")
+                || norm.contains("/wwwroot/") || norm.startsWith("wwwroot/")
+                || norm.startsWith("static/") || norm.startsWith("public/");
     }
 
     private static String declSymbol(String name, String written) {

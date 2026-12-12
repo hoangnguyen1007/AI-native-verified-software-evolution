@@ -19,7 +19,7 @@ import org.treesitter.*;
  * target.
  */
 public final class TreeSitterSourceFrontend {
-    public static final String PROVIDER = "source.tree-sitter:m8.4-semantic-wrapper-v6";
+    public static final String PROVIDER = "source.tree-sitter:m8.4-semantic-wrapper-v7";
     public static final String SYNTAX_FAST_MODE = "syntax-fast";
     public static final String SYNTAX_FAST_PROVIDER = "source.tree-sitter:syntax-fast-2pass-v1";
 
@@ -65,8 +65,12 @@ public final class TreeSitterSourceFrontend {
             "route", "all", "HandleFunc", "Handle", "GET", "POST", "PUT", "PATCH", "DELETE", "Get", "Post", "Put",
             "Patch", "Delete", "Head", "Options", "All", "MapGet", "MapPost", "MapPut", "MapDelete", "MapMethods",
             "HttpGet", "HttpPost", "HttpPut", "HttpDelete", "Route", "RequestMapping", "GetMapping", "PostMapping",
-            "PutMapping", "PatchMapping", "DeleteMapping", "api_route", "add_api_route", "websocket", "MethodFunc",
-            "path", "re_path");
+            "PutMapping", "PatchMapping", "DeleteMapping", "api_route", "add_api_route", "websocket", "MethodFunc");
+    private static final Set<String> PYTHON_ONLY_ROUTES = Set.of("path", "re_path");
+    private static final Set<String> JS_NON_ROUTER_RECEIVERS = Set.of(
+            "$location", "$window", "$scope", "$rootScope", "$state", "$route", "$routeProvider",
+            "window", "document", "location", "history", "localStorage", "sessionStorage",
+            "map", "headers", "cache", "store", "storage", "params", "searchParams", "cookies", "console");
 
     private record Frame(TSNode node, String owner) {
     }
@@ -196,7 +200,7 @@ public final class TreeSitterSourceFrontend {
     private static final java.util.regex.Pattern PYTHON_HTTP_CLIENT = java.util.regex.Pattern.compile("(?:[A-Za-z_][A-Za-z0-9_]*\\.)*(?:requests|httpx|session|client|aiohttp|urllib\\.request)\\.(?:get|post|put|patch|delete|head|options|urlopen|request)");
     private static final java.util.regex.Pattern GO_HTTP_CLIENT = java.util.regex.Pattern.compile("(?:[A-Za-z_][A-Za-z0-9_]*(?:http|Http|client|Client|resty)[A-Za-z0-9_]*)\\.(?:Get|Post|Put|Patch|Delete|Head|R\\(\\)\\.Get|R\\(\\)\\.Post)");
     private static final java.util.regex.Pattern CSHARP_HTTP_CLIENT = java.util.regex.Pattern.compile("[A-Za-z_][A-Za-z0-9_.]*\\.(?:GetAsync|PostAsync|PutAsync|PatchAsync|DeleteAsync|GetStringAsync|GetByteArrayAsync)");
-    private static final java.util.regex.Pattern JS_HTTP_CLIENT = java.util.regex.Pattern.compile("(?:axios|http|this\\.http|httpClient|this\\.httpClient|api|apiClient|client|ky|got|ofetch|\\$fetch|superagent)\\.(?:get|post|put|patch|delete|head|options|request)");
+    private static final java.util.regex.Pattern JS_HTTP_CLIENT = java.util.regex.Pattern.compile("(?:axios|http|this\\.http|httpClient|this\\.httpClient|api|apiClient|client|ky|got|ofetch|\\$fetch|\\$http|\\$resource|superagent)\\.(?:get|post|put|patch|delete|head|options|request)");
     private static final java.util.regex.Pattern RUST_HTTP_CLIENT = java.util.regex.Pattern.compile("(?:reqwest|client|http_client|httpClient)\\.(?:get|post|put|patch|delete|head|request)");
     private static final java.util.regex.Pattern DART_HTTP_CLIENT = java.util.regex.Pattern.compile("(?:dio|http|client)\\.(?:get|post|put|patch|delete|head)");
     private static final java.util.regex.Pattern KOTLIN_HTTP_CLIENT = java.util.regex.Pattern.compile("(?:[A-Za-z_][A-Za-z0-9_.]*)?(?:httpClient|ktor|client|okhttp|webClient|restClient|restTemplate)\\.(?:get|post|put|patch|delete|head|getForObject|postForObject|getForEntity|postForEntity)");
@@ -1436,8 +1440,18 @@ public final class TreeSitterSourceFrontend {
         }
         boolean laravelAny = language.equals("php") && tail.equals("any")
                 && (written.equals("Route::any") || written.endsWith("\\Route::any"));
-        if (!ROUTES.contains(tail) && !laravelAny)
+        boolean pythonRoute = language.equals("python") && PYTHON_ONLY_ROUTES.contains(tail);
+        if (!ROUTES.contains(tail) && !laravelAny && !pythonRoute)
             return 0;
+        if ((language.equals("javascript") || language.equals("typescript") || language.equals("tsx"))
+                && !recv.isEmpty()) {
+            int dot = recv.lastIndexOf('.');
+            String recvTail = dot >= 0 ? recv.substring(dot + 1) : recv;
+            if (JS_NON_ROUTER_RECEIVERS.contains(recv) || JS_NON_ROUTER_RECEIVERS.contains(recvTail)
+                    || recvTail.startsWith("$")) {
+                return 0;
+            }
+        }
         String prefix = "";
         if (!recv.isEmpty() && scope.routePrefixes.containsKey(recv)) {
             prefix = scope.routePrefixes.get(recv);

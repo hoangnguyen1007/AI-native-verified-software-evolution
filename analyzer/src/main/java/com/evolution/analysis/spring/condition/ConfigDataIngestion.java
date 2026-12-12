@@ -149,8 +149,9 @@ public final class ConfigDataIngestion {
             for (var file : inputs.snapshot().files()) {
                 String path = file.path();
                 if (parsedPaths.contains(path)) continue;
-                int sharedIdx = path.indexOf("/shared/");
-                if (sharedIdx < 0 && !path.startsWith("shared/")) continue;
+                boolean isConfigServerDir = path.contains("/shared/") || path.startsWith("shared/")
+                        || path.contains("/config-repo/") || path.startsWith("config-repo/");
+                if (!isConfigServerDir) continue;
                 String fname = filename(path);
                 boolean sharedApp = isConfigFileWithBase(fname, "application");
                 boolean sharedSvc = !sharedApp && isConfigFileWithBase(fname, appName);
