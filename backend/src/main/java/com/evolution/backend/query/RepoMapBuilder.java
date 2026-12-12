@@ -46,7 +46,7 @@ public final class RepoMapBuilder {
     private static final Set<String> HIGH_WEIGHT_EDGES = Set.of(
             "spring.selected-binding", "spring.injection-candidate", "spring.injects",
             "INJECTS", "syntax.injects",
-            "CALLS_SERVICE", "INVOKES_RPC", "PUBLISHES_EVENT",
+            "CALLS_SERVICE", "INVOKES_RPC", "PUBLISHES_EVENT", "EMITS_TELEMETRY",
             "polyglot.service-call.candidate", "polyglot.grpc-service-call.candidate",
             "polyglot.event-flow.candidate", "polyglot.grpc-contract.candidate");
     private static final Set<String> CALL_INHERIT_EDGES = Set.of(

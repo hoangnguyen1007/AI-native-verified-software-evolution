@@ -66,7 +66,7 @@ public final class McpToolDispatcher {
     public static final long SESSION_TTL_MILLIS = TimeUnit.HOURS.toMillis(4);
 
     public static final Set<String> SERVICE_BRIDGE_KINDS = Set.of(
-            "CALLS_SERVICE", "INVOKES_RPC", "PUBLISHES_EVENT",
+            "CALLS_SERVICE", "INVOKES_RPC", "PUBLISHES_EVENT", "EMITS_TELEMETRY",
             "polyglot.service-call.candidate", "polyglot.grpc-service-call.candidate",
             "polyglot.event-flow.candidate", "polyglot.grpc-contract.candidate");
 

@@ -98,10 +98,16 @@ public final class CanonicalServiceIdentityResolver {
             "protobuf", "graphql", "openapi", "thrift", "avro");
 
     private static final List<String> GENERIC_ROLE_SUFFIXES = List.of(
-            "-microservice", "-service", "-server", "-ms", "-app", "-dashboard", "-registry");
+            "-microservice", "-service", "-server", "-ms", "-app", "-dashboard", "-registry",
+            "-webservice", "-svc", "-stream");
 
     private static final List<String> COLLAPSED_ROLE_SUFFIXES = List.of(
-            "microservice", "service", "server", "dashboard", "registry", "app");
+            "microservice", "service", "server", "dashboard", "registry", "app",
+            "webservice", "svc", "stream");
+
+    private static final Set<String> DATASTORE_ENGINE_STEMS = Set.of(
+            "mysql", "postgres", "postgresql", "mariadb", "mongodb", "mongo",
+            "redis", "cassandra", "elasticsearch", "memcached", "rabbitmq", "kafka");
 
     private static final String AMBIGUOUS = "__AMBIGUOUS__";
 
@@ -110,6 +116,8 @@ public final class CanonicalServiceIdentityResolver {
     private final Map<String, String> nodeIdByExactName = new HashMap<>();
     private final Map<String, String> uniqueNodeIdByDirBase = new HashMap<>();
     private final Map<String, String> uniqueNodeIdByBaseToken = new HashMap<>();
+    private final Map<String, String> uniqueNodeIdByStemToken = new HashMap<>();
+    private final Map<String, String> uniqueNodeIdByDatastoreEngine = new HashMap<>();
     private final Map<String, String> uniqueNodeIdBySuffix = new HashMap<>();
     private final Map<String, String> uniqueNodeIdByPortRoute = new HashMap<>();
     private final Map<String, String> uniqueNodeIdByPort = new HashMap<>();
@@ -117,6 +125,7 @@ public final class CanonicalServiceIdentityResolver {
     private final Map<String, EnumSet<EvidenceLayer>> layersByNodeId = new TreeMap<>();
     private final Set<String> dockerfileNodeIds = new HashSet<>();
     private final Set<String> codeBuildNodeIds = new HashSet<>();
+    private final Set<String> sharedBuildDirs = new HashSet<>();
     private final Map<String, String> canonicalNameByNodeId = new HashMap<>();
     private String sharedDeclPrefix = "";
 
@@ -191,6 +200,10 @@ public final class CanonicalServiceIdentityResolver {
         if (canonicalName != null && !canonicalName.isEmpty()) {
             nodeIdByExactName.putIfAbsent(canonicalName, nodeId);
             putUnique(uniqueNodeIdBySuffix, canonicalName, nodeId);
+            String dsEngine = extractDatastoreEngineKey(canonicalName, sharedDeclPrefix);
+            if (!dsEngine.isEmpty()) {
+                putUnique(uniqueNodeIdByDatastoreEngine, dsEngine, nodeId);
+            }
         }
         if (buildDir != null && !buildDir.isEmpty()) {
             nodeIdByDir.putIfAbsent(buildDir, nodeId);
@@ -207,9 +220,27 @@ public final class CanonicalServiceIdentityResolver {
         }
     }
 
+    /** Registers build/Dockerfile directories claimed by >= 2 distinct service declarations so they are never collapsed. */
+    public void registerSharedBuildDirs(Collection<String> dirs) {
+        if (dirs == null) {
+            return;
+        }
+        for (String d : dirs) {
+            String clean = cleanPath(d);
+            if (!clean.isEmpty()) {
+                sharedBuildDirs.add(clean);
+            }
+        }
+    }
+
     /** Computes a data-driven shared hyphen prefix (e.g. {@code "app-"}) across sibling declaration names. */
     public void observeDeclarationNames(Collection<String> normalizedNames) {
         this.sharedDeclPrefix = detectSharedPrefix(normalizedNames);
+    }
+
+    /** Computes a data-driven shared hyphen prefix assisted by registered source module names. */
+    public void observeDeclarationNames(Collection<String> normalizedNames, Collection<String> sourceModuleNames) {
+        this.sharedDeclPrefix = detectSharedPrefix(normalizedNames, sourceModuleNames);
     }
 
     public String sharedDeclPrefix() {
@@ -286,25 +317,31 @@ public final class CanonicalServiceIdentityResolver {
             return Optional.empty();
         }
         // 1. Build context directory (exact, enclosing parent, or unique basename)
-        // Guard against collapsing distinct same-layer infra instances sharing a generic Dockerfile dir (e.g. build: ./db).
+        // Guard against collapsing distinct same-layer infra instances or multi-instance services sharing a template dir.
         if (signal.buildContextDir() != null && !signal.buildContextDir().isEmpty()) {
-            String byDir = resolveNearestDir(signal.buildContextDir(), nodeIdByDir);
-            if (byDir != null && !isSameLayerDistinctInfra(byDir, signal)) {
-                return Optional.of(byDir);
-            }
-            if (!signal.buildContextDir().contains("/")) {
-                String byBase = getUnique(uniqueNodeIdByDirBase, normalizeName(signal.buildContextDir()));
-                if (byBase != null && !isSameLayerDistinctInfra(byBase, signal)) {
-                    return Optional.of(byBase);
+            String cleanBuildDir = cleanPath(signal.buildContextDir());
+            if (!sharedBuildDirs.contains(cleanBuildDir)) {
+                String byDir = resolveNearestDir(signal.buildContextDir(), nodeIdByDir);
+                if (byDir != null && !isSameLayerDistinctInfra(byDir, signal)) {
+                    return Optional.of(byDir);
+                }
+                if (!signal.buildContextDir().contains("/")) {
+                    String byBase = getUnique(uniqueNodeIdByDirBase, normalizeName(signal.buildContextDir()));
+                    if (byBase != null && !isSameLayerDistinctInfra(byBase, signal)) {
+                        return Optional.of(byBase);
+                    }
                 }
             }
         }
         // 2. Dockerfile path / parent directory
         if (signal.dockerfilePath() != null && !signal.dockerfilePath().isEmpty()) {
             String dfDir = parentDirOf(signal.dockerfilePath());
-            String byDf = resolveNearestDir(dfDir.isEmpty() ? signal.dockerfilePath() : dfDir, nodeIdByDockerfileDir);
-            if (byDf != null && !isSameLayerDistinctInfra(byDf, signal)) {
-                return Optional.of(byDf);
+            String dfKey = cleanPath(dfDir.isEmpty() ? signal.dockerfilePath() : dfDir);
+            if (!sharedBuildDirs.contains(dfKey)) {
+                String byDf = resolveNearestDir(dfDir.isEmpty() ? signal.dockerfilePath() : dfDir, nodeIdByDockerfileDir);
+                if (byDf != null && !isSameLayerDistinctInfra(byDf, signal)) {
+                    return Optional.of(byDf);
+                }
             }
         }
         // 3. Exact normalized name or container name
@@ -342,6 +379,18 @@ public final class CanonicalServiceIdentityResolver {
                 if (byCodeName != null && codeBuildNodeIds.contains(byCodeName)) {
                     return Optional.of(byCodeName);
                 }
+                String byCodeDirBase = getUnique(uniqueNodeIdByDirBase, imageTail);
+                if (byCodeDirBase != null && codeBuildNodeIds.contains(byCodeDirBase)) {
+                    return Optional.of(byCodeDirBase);
+                }
+                String byCodeSuffix = getUnique(uniqueNodeIdBySuffix, imageTail);
+                if (byCodeSuffix != null && codeBuildNodeIds.contains(byCodeSuffix)) {
+                    return Optional.of(byCodeSuffix);
+                }
+                String byCodeToken = getUnique(uniqueNodeIdByBaseToken, canonicalBaseToken(imageTail));
+                if (byCodeToken != null && codeBuildNodeIds.contains(byCodeToken)) {
+                    return Optional.of(byCodeToken);
+                }
             }
         }
         // 5. Normalized artifact suffix (works for reverse-DNS modules & shared-prefix K8s names!)
@@ -373,6 +422,24 @@ public final class CanonicalServiceIdentityResolver {
                     String byStrippedToken = getUnique(uniqueNodeIdByBaseToken, canonicalBaseToken(stripped));
                     if (byStrippedToken != null) {
                         return Optional.of(byStrippedToken);
+                    }
+                }
+                String byStem = getUnique(uniqueNodeIdByStemToken, canonicalStemToken(norm));
+                if (byStem != null) {
+                    return Optional.of(byStem);
+                }
+                if (!stripped.equals(norm) && stripped.length() >= 2) {
+                    String byStrippedStem = getUnique(uniqueNodeIdByStemToken, canonicalStemToken(stripped));
+                    if (byStrippedStem != null) {
+                        return Optional.of(byStrippedStem);
+                    }
+                }
+            } else if (signal.layer() != null) {
+                String dsKey = extractDatastoreEngineKey(norm, sharedDeclPrefix);
+                if (!dsKey.isEmpty()) {
+                    String byDs = getUnique(uniqueNodeIdByDatastoreEngine, dsKey);
+                    if (byDs != null && !hasLayer(byDs, signal.layer())) {
+                        return Optional.of(byDs);
                     }
                 }
             }
@@ -420,7 +487,12 @@ public final class CanonicalServiceIdentityResolver {
         if (tok.length() < 2) {
             return Optional.empty();
         }
-        return Optional.ofNullable(getUnique(uniqueNodeIdByBaseToken, tok));
+        String direct = getUnique(uniqueNodeIdByBaseToken, tok);
+        if (direct != null) {
+            return Optional.of(direct);
+        }
+        String stem = canonicalStemToken(raw);
+        return stem.length() >= 2 ? Optional.ofNullable(getUnique(uniqueNodeIdByStemToken, stem)) : Optional.empty();
     }
 
     /** O(1) unique lookup by normalized hyphen/dot suffix. */
@@ -476,16 +548,22 @@ public final class CanonicalServiceIdentityResolver {
                     && s.repoHasDeployableServices()) {
                 return ComponentRole.SHARED_LIBRARY_MODULE;
             }
+            boolean hasDeployableServiceSignal = s.hasComposeWorkload()
+                    || s.hasK8sWorkload()
+                    || s.hasSpringRole()
+                    || s.hasSpringAppName()
+                    || s.hasServerPort()
+                    || s.hasEndpointOrRoute();
+            // Case A: Non-deployable library JAR / .NET class library in a multi-module service repo
+            // (even if it contains outbound client helpers or transitive web/framework dependencies).
+            boolean libraryPackaging = ("jar".equals(pkg) && !s.executablePackaging() && !s.hasDockerfile())
+                    || ("library".equals(pkg) && !s.executablePackaging() && !s.hasDockerfile());
+            if (libraryPackaging && !hasDeployableServiceSignal && s.repoHasDeployableServices()) {
+                return ComponentRole.SHARED_LIBRARY_MODULE;
+            }
             if (!hasRuntimeSignal) {
                 boolean isPlain = "PLAIN".equalsIgnoreCase(s.tool())
                         || (s.compId() != null && s.compId().toUpperCase(Locale.ROOT).startsWith("PLAIN:"));
-
-                // Case A: Non-deployable library JAR / .NET class library in a multi-module service repo.
-                boolean libraryPackaging = ("jar".equals(pkg) && !s.executablePackaging() && !s.hasDockerfile())
-                        || ("library".equals(pkg) && !s.executablePackaging() && !s.hasDockerfile());
-                if (libraryPackaging && s.repoHasDeployableServices()) {
-                    return ComponentRole.SHARED_LIBRARY_MODULE;
-                }
 
                 // Case B: IDL / schema-only plain directory (e.g. standalone .proto / .graphql definitions).
                 if (isPlain && !s.hasDockerfile() && !s.languages().isEmpty()
@@ -526,6 +604,11 @@ public final class CanonicalServiceIdentityResolver {
 
     /** Data-driven detection of a common hyphenated project prefix shared by >= 2 sibling names. */
     public static String detectSharedPrefix(Collection<String> normalizedNames) {
+        return detectSharedPrefix(normalizedNames, Set.of());
+    }
+
+    /** Data-driven detection of a common hyphenated project prefix shared by >= 2 sibling names or >= 3 matching source modules. */
+    public static String detectSharedPrefix(Collection<String> normalizedNames, Collection<String> sourceModuleNames) {
         if (normalizedNames == null || normalizedNames.size() < 2) {
             return "";
         }
@@ -538,23 +621,54 @@ public final class CanonicalServiceIdentityResolver {
         if (unique.size() < 2) {
             return "";
         }
+        var sourceTokens = new HashSet<String>();
+        if (sourceModuleNames != null) {
+            for (String src : sourceModuleNames) {
+                if (src == null || src.isBlank()) continue;
+                String normSrc = normalizeName(src);
+                if (!normSrc.isEmpty()) sourceTokens.add(normSrc);
+                String base = canonicalBaseToken(src);
+                if (base.length() >= 2) sourceTokens.add(base);
+                String stem = canonicalStemToken(src);
+                if (stem.length() >= 2) sourceTokens.add(stem);
+            }
+        }
         var counts = new TreeMap<String, Integer>();
+        var matchedSourceCounts = new TreeMap<String, Integer>();
         for (String name : unique) {
             int dash = name.indexOf('-');
             if (dash >= 2 && dash + 2 <= name.length()) {
                 String prefix = name.substring(0, dash + 1);
                 counts.merge(prefix, 1, Integer::sum);
+                if (!sourceTokens.isEmpty()) {
+                    String rest = name.substring(dash + 1);
+                    if (sourceTokens.contains(rest)
+                            || sourceTokens.contains(canonicalBaseToken(rest))
+                            || sourceTokens.contains(canonicalStemToken(rest))) {
+                        matchedSourceCounts.merge(prefix, 1, Integer::sum);
+                    }
+                }
             }
         }
         String best = "";
+        int bestSourceMatches = 0;
         int bestCount = 0;
         for (var e : counts.entrySet()) {
-            boolean qualifies = (e.getValue() >= 3 || (unique.size() == 2 && e.getValue() == 2))
-                    && e.getValue() * 2 >= unique.size();
-            if (qualifies && (e.getValue() > bestCount
-                    || (e.getValue() == bestCount && e.getKey().length() > best.length()))) {
-                best = e.getKey();
-                bestCount = e.getValue();
+            String prefix = e.getKey();
+            int cnt = e.getValue();
+            int srcMatches = matchedSourceCounts.getOrDefault(prefix, 0);
+            boolean majorityQualifies = (cnt >= 3 || (unique.size() == 2 && cnt == 2))
+                    && cnt * 2 >= unique.size();
+            boolean sourceFamilyQualifies = cnt >= 3 && srcMatches >= 2;
+            if (!majorityQualifies && !sourceFamilyQualifies) {
+                continue;
+            }
+            if (srcMatches > bestSourceMatches
+                    || (srcMatches == bestSourceMatches && cnt > bestCount)
+                    || (srcMatches == bestSourceMatches && cnt == bestCount && prefix.length() > best.length())) {
+                best = prefix;
+                bestSourceMatches = srcMatches;
+                bestCount = cnt;
             }
         }
         return best;
@@ -612,6 +726,10 @@ public final class CanonicalServiceIdentityResolver {
             if (tok.length() >= 2) {
                 putUnique(uniqueNodeIdByBaseToken, tok, nodeId);
             }
+            String stem = canonicalStemToken(canonicalName);
+            if (stem.length() >= 2) {
+                putUnique(uniqueNodeIdByStemToken, stem, nodeId);
+            }
         }
         if (fallbackName != null && !fallbackName.isEmpty()) {
             nodeIdByExactName.putIfAbsent(fallbackName, nodeId);
@@ -619,6 +737,10 @@ public final class CanonicalServiceIdentityResolver {
             String tok = canonicalBaseToken(fallbackName);
             if (tok.length() >= 2) {
                 putUnique(uniqueNodeIdByBaseToken, tok, nodeId);
+            }
+            String stem = canonicalStemToken(fallbackName);
+            if (stem.length() >= 2) {
+                putUnique(uniqueNodeIdByStemToken, stem, nodeId);
             }
         }
         if (normDir != null && !normDir.isEmpty()) {
@@ -629,6 +751,10 @@ public final class CanonicalServiceIdentityResolver {
                 String tok = canonicalBaseToken(dirBase);
                 if (tok.length() >= 2) {
                     putUnique(uniqueNodeIdByBaseToken, tok, nodeId);
+                }
+                String stem = canonicalStemToken(dirBase);
+                if (stem.length() >= 2) {
+                    putUnique(uniqueNodeIdByStemToken, stem, nodeId);
                 }
             }
         }
@@ -709,6 +835,61 @@ public final class CanonicalServiceIdentityResolver {
             }
         }
         return collapsed;
+    }
+
+    /** Singularizes regular plural stems (e.g. comments -> comment) without altering tech nouns like redis/postgres. */
+    public static String canonicalStemToken(String raw) {
+        String base = canonicalBaseToken(raw);
+        if (base.length() >= 5 && base.endsWith("s")
+                && !base.endsWith("ss") && !base.endsWith("us") && !base.endsWith("is")
+                && !base.endsWith("as") && !base.endsWith("os") && !base.endsWith("es")
+                && !base.equals("metrics") && !base.equals("analytics") && !base.equals("https")) {
+            return base.substring(0, base.length() - 1);
+        }
+        return base;
+    }
+
+    private static String extractDatastoreEngineKey(String normName, String sharedPrefix) {
+        if (normName == null || normName.isEmpty()) {
+            return "";
+        }
+        String stripped = stripSharedPrefix(normName, sharedPrefix);
+        String candidate = stripped.isEmpty() ? normName : stripped;
+        if (DATASTORE_ENGINE_STEMS.contains(candidate)) {
+            return candidate;
+        }
+        if (candidate.endsWith("db") && candidate.length() > 4) {
+            String stem = candidate.substring(0, candidate.length() - 2);
+            if (stem.endsWith("-")) stem = stem.substring(0, stem.length() - 1);
+            if (DATASTORE_ENGINE_STEMS.contains(stem)) {
+                return stem;
+            }
+        }
+        int dash = candidate.lastIndexOf('-');
+        if (dash >= 1 && dash + 1 < candidate.length()) {
+            String tail = candidate.substring(dash + 1);
+            if (DATASTORE_ENGINE_STEMS.contains(tail)) {
+                return tail;
+            }
+            if (tail.endsWith("db") && tail.length() > 4) {
+                String tailStem = tail.substring(0, tail.length() - 2);
+                if (DATASTORE_ENGINE_STEMS.contains(tailStem)) {
+                    return tailStem;
+                }
+            }
+        }
+        return "";
+    }
+
+    private static String cleanPath(String path) {
+        if (path == null || path.isBlank()) {
+            return "";
+        }
+        String clean = path.replace('\\', '/').trim();
+        while (clean.startsWith("./")) clean = clean.substring(2);
+        while (clean.startsWith("/")) clean = clean.substring(1);
+        while (clean.endsWith("/")) clean = clean.substring(0, clean.length() - 1);
+        return clean.equals(".") ? "" : clean;
     }
 
     private static String normalizeRoutePrefix(String raw) {

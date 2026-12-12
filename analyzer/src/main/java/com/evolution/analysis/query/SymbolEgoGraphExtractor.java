@@ -116,7 +116,7 @@ public final class SymbolEgoGraphExtractor {
 
     private static final Set<String> CALL_EDGE_KINDS = Set.of(
             "java.calls", "CALLS", "CALLS_SYMBOL", "syntax.calls", "syntax.calls-declaration",
-            "CALLS_SERVICE", "INVOKES_RPC");
+            "CALLS_SERVICE", "INVOKES_RPC", "EMITS_TELEMETRY");
 
     private static final Set<String> INJECT_EDGE_KINDS = Set.of(
             "spring.selected-binding", "spring.injection-candidate", "spring.injects",

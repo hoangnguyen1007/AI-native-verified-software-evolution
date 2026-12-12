@@ -549,4 +549,94 @@ class CanonicalServiceIdentityResolverTest {
         }
         return node.identity();
     }
+
+    @Test
+    void waveP11SuffixesSharedBuildsDatastoreMergeLibraryRoleAndTelemetry() throws Exception {
+        assertEquals("billing", CanonicalServiceIdentityResolver.canonicalBaseToken("billing-webservice"));
+        assertEquals("shipping", CanonicalServiceIdentityResolver.canonicalBaseToken("shipping-svc"));
+        assertEquals("ledger", CanonicalServiceIdentityResolver.canonicalBaseToken("ledger-stream"));
+
+        var store = GraphProjectionStore.memory();
+        String root = "snapshot:" + id("snap:p11-wave");
+        putNode(store, root, id("lib-mod"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "MAVEN:libs/common-dto", "directory", "libs/common-dto", "languages", List.of("java"))));
+        putNode(store, root, id("lib-mod-pkg"), "SOURCE_CONFIG_PROPERTY", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("libs/common-dto/pom.xml"),
+                        "fact", Map.of("name", "build.packaging", "nodeKind", "build_descriptor_metadata",
+                                "attributes", Map.of("key", "build.packaging", "value", "jar", "executable", "false"))))));
+        putNode(store, root, id("svc-a"), "BUILD_COMPONENT", GraphEvidence.capture("polyglot.build-component",
+                Map.of("id", "NODE:services/worker", "directory", "services/worker", "languages", List.of("javascript"))));
+
+        // Two distinct compose services sharing buildDir: services/worker must stay distinct
+        putNode(store, root, id("df-worker"), "SOURCE_INFRA_BASE_IMAGE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("services/worker/Dockerfile"),
+                        "fact", Map.of("name", "node:20-alpine", "nodeKind", "dockerfile_from",
+                                "attributes", Map.of("image", "node:20-alpine"))))));
+        putNode(store, root, id("comp-1"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("name", "worker-alpha", "nodeKind", "compose_service",
+                                "span", Map.of("start", 1, "end", 5),
+                                "attributes", Map.of("spec", "docker-compose", "buildDir", "services/worker", "image", "worker-alpha:1.0"))))));
+        putNode(store, root, id("comp-2"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("name", "worker-beta", "nodeKind", "compose_service",
+                                "span", Map.of("start", 10, "end", 15),
+                                "attributes", Map.of("spec", "docker-compose", "buildDir", "services/worker", "image", "worker-beta:1.0"))))));
+
+        // Single datastore alias merge (orders-postgres <-> postgresdb)
+        putNode(store, root, id("ds-1"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("name", "orders-postgres", "nodeKind", "compose_service",
+                                "span", Map.of("start", 20, "end", 25),
+                                "attributes", Map.of("spec", "docker-compose", "image", "postgres:16-alpine"))))));
+        putNode(store, root, id("ds-ref"), "SOURCE_INFRA_CONFIG_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("services/worker/application.yml"),
+                        "fact", Map.of("name", "postgresdb", "nodeKind", "spring_config_ref",
+                                "attributes", Map.of("role", "datasource", "target", "postgresdb"))))));
+
+        // Wavefront observability target + telemetry ref
+        putNode(store, root, id("wf"), "SOURCE_DECLARATION", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("document", "dc", "path", b64("docker-compose.yml"),
+                        "fact", Map.of("name", "wavefront-proxy", "nodeKind", "compose_service",
+                                "span", Map.of("start", 30, "end", 35),
+                                "attributes", Map.of("spec", "docker-compose", "image", "wavefront/proxy:latest"))))));
+        putNode(store, root, id("wf-ref"), "SOURCE_INFRA_CONFIG_REF", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("services/worker/application.yml"),
+                        "fact", Map.of("name", "wavefront-proxy", "nodeKind", "spring_config_ref",
+                                "attributes", Map.of("role", "observability", "target", "wavefront-proxy"))))));
+
+        DeclarativeTopologyProjection.project(store, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
+
+        var nodes = store.records("nodes", GraphSnapshotCodec::node);
+        var evidence = store.records("evidence", GraphSnapshotCodec::evidence);
+        var edges = store.records("edges", GraphSnapshotCodec::edge);
+
+        var distinctWorkerNodes = nodes.values().stream()
+                .filter(n -> Set.of("SERVICE_COMPONENT", "INFRA_COMPONENT").contains(n.kind()))
+                .map(n -> "SERVICE_COMPONENT".equals(n.kind())
+                        ? extractServiceName(n, evidence) : extractInfraName(n, evidence))
+                .filter(name -> name.contains("worker"))
+                .distinct()
+                .toList();
+        assertEquals(2, distinctWorkerNodes.size(),
+                "Distinct compose services sharing buildDir must stay separate nodes, got: " + distinctWorkerNodes);
+
+        boolean hasSharedLib = nodes.get(root + "|" + id("lib-mod")).evidence().stream()
+                .map(ref -> evidence.get(ref.value()))
+                .filter(Objects::nonNull)
+                .anyMatch(ev -> "architecture.component-classification".equals(ev.family())
+                        && ev.canonicalJson().contains("SHARED_LIBRARY_MODULE"));
+        assertTrue(hasSharedLib, "Standalone library build module without runtime signal must classify as SHARED_LIBRARY_MODULE");
+
+        long pgInfraCount = nodes.values().stream()
+                .filter(n -> "INFRA_COMPONENT".equals(n.kind()) && extractInfraName(n, evidence).contains("postgres"))
+                .count();
+        assertEquals(1, pgInfraCount, "Single-engine postgres compose + config aliases must merge into 1 INFRA_COMPONENT");
+
+        assertTrue(nodes.values().stream().anyMatch(n -> "INFRA_COMPONENT".equals(n.kind())
+                && extractInfraName(n, evidence).contains("wavefront")),
+                "wavefront-proxy must classify as observability INFRA_COMPONENT");
+        assertTrue(edges.values().stream().anyMatch(e -> "EMITS_TELEMETRY".equals(e.kind())),
+                "Observability infrastructure in STRICT mode should emit EMITS_TELEMETRY edges");
+    }
 }

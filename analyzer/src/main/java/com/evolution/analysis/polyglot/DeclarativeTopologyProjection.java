@@ -113,6 +113,7 @@ public final class DeclarativeTopologyProjection {
             "cadvisor", "weave-scope", "weavescope", "promtail", "filebeat", "metricbeat",
             "fluentd", "fluentbit", "fluent-bit", "logspout", "vector", "telegraf",
             "datadog", "otel", "opentelemetry", "otel-collector", "opentelemetry-collector",
+            "wavefront", "wavefront-proxy",
             "collector", "monitor", "monitoring", "probe", "exporter", "node-exporter",
             "blackbox-exporter", "mysqld-exporter", "postgres-exporter", "redis-exporter",
             "nginx-exporter", "agent", "inspector", "glances", "netdata", "newrelic", "dynatrace");
@@ -156,11 +157,11 @@ public final class DeclarativeTopologyProjection {
     private static final Set<String> FRONTEND_BUILD_TOOLS = Set.of(
             "NPM", "YARN", "PNPM", "NODE", "VITE", "WEBPACK", "ANGULAR", "NEXT");
 
-    private static final List<String> GENERIC_ROLE_SUFFIXES = List.of(
-            "-microservice", "-service", "-server", "-ms", "-app", "-dashboard", "-registry");
+    private static final Set<String> PUBLIC_DNS_TLDS = Set.of(
+            "com", "org", "net", "io", "dev", "gov", "edu", "co", "uk", "de", "fr", "jp", "ai", "app", "cloud", "info", "biz");
 
-    private static final List<String> COLLAPSED_ROLE_SUFFIXES = List.of(
-            "microservice", "service", "server", "dashboard", "registry", "app");
+    private static final Set<String> GIT_CONFIG_REPO_NAMES = Set.of(
+            "github-repository", "gitlab-repository", "git-repository");
 
     private static final Set<String> NON_BUILD_SYNTAX_KINDS = Set.of(
             "SOURCE_DECLARATION",
@@ -549,9 +550,9 @@ public final class DeclarativeTopologyProjection {
         var additions = store.records("declarative-topology-additions", GraphSnapshotCodec::node);
         var addedEdges = store.records("declarative-edge-additions", GraphSnapshotCodec::edge);
 
-        // Track existing (source -> target) CALLS_SERVICE pairs so declarative edges avoid duplicating URI matches.
+        // Track existing (source -> target) CALLS_SERVICE / EMITS_TELEMETRY pairs so declarative edges avoid duplicates and stay idempotent (I2).
         var existingCalls = new HashSet<String>();
-        for (var e : store.valuesByKind("edges", Set.of("CALLS_SERVICE"), GraphSnapshotCodec::edge, KnowledgeGraph.Edge::kind)) {
+        for (var e : store.valuesByKind("edges", Set.of("CALLS_SERVICE", "EMITS_TELEMETRY"), GraphSnapshotCodec::edge, KnowledgeGraph.Edge::kind)) {
             for (String tgt : e.target().identities()) {
                 existingCalls.add(e.source() + "->" + tgt);
             }
@@ -1057,11 +1058,35 @@ public final class DeclarativeTopologyProjection {
 
         // Observe all normalized declaration names for data-driven shared prefix detection (e.g. "app-").
         var observedDeclNames = new ArrayList<String>(declSites.size());
+        var buildDirNamesByLayer = new HashMap<String, Set<String>>();
         for (var d : declSites) {
             String n = normalizeName(d.rawName());
             if (!n.isEmpty()) observedDeclNames.add(n);
+            String rawBuildDir = normDir(str(d.attrs().get("buildDir")));
+            if (!rawBuildDir.isEmpty() && !n.isEmpty()) {
+                String layerKey = "compose_service".equals(d.nodeKind()) ? "COMPOSE"
+                        : (d.nodeKind().startsWith("k8s_") ? "K8S" : "");
+                if (!layerKey.isEmpty()) {
+                    String declParent = parentDirOf(d.path());
+                    String resolvedBd = (!declParent.isEmpty()
+                            && !rawBuildDir.startsWith(declParent + "/") && !rawBuildDir.equals(declParent))
+                            ? normDir(declParent + "/" + rawBuildDir) : "";
+                    String effBd = !resolvedBd.isEmpty() && servicesByDir.containsKey(resolvedBd) ? resolvedBd : rawBuildDir;
+                    buildDirNamesByLayer.computeIfAbsent(layerKey + "|" + effBd, k -> new HashSet<>()).add(n);
+                }
+            }
         }
-        resolver.observeDeclarationNames(observedDeclNames);
+        var sharedBuildDirs = new HashSet<String>();
+        for (var e : buildDirNamesByLayer.entrySet()) {
+            if (e.getValue().size() >= 2) {
+                int bar = e.getKey().indexOf('|');
+                if (bar >= 0) {
+                    sharedBuildDirs.add(e.getKey().substring(bar + 1));
+                }
+            }
+        }
+        resolver.registerSharedBuildDirs(sharedBuildDirs);
+        resolver.observeDeclarationNames(observedDeclNames, servicesByName.keySet());
 
         // Process container workloads (Compose/K8s Deployment/StatefulSet/DaemonSet) before
         // K8s Service aliases (which bind via spec.selector) and standalone reverse-proxy configs.
@@ -1266,6 +1291,9 @@ public final class DeclarativeTopologyProjection {
                     String matchedDfDir = k8sWorkload && !isKnownInfra && !proxyDecl
                             ? findUniqueDockerfileDir(norm, resolver.sharedDeclPrefix(), dockerfilePathByDir, servicesByDir)
                             : "";
+                    if (matchedDfDir.isEmpty() && k8sWorkload && !isKnownInfra && !proxyDecl && !imageTail.isEmpty()) {
+                        matchedDfDir = findUniqueDockerfileDir(imageTail, resolver.sharedDeclPrefix(), dockerfilePathByDir, servicesByDir);
+                    }
                     if (!matchedDfDir.isEmpty()) {
                         // Elevate standalone Dockerfile + K8s workload (without Maven/Gradle/build manifest) to SERVICE_COMPONENT.
                         String svcId = KnowledgeGraph.derivedIdentity("service-component", List.of(PROVIDER, root, matchedDfDir, canonicalInfra));
@@ -1430,7 +1458,13 @@ public final class DeclarativeTopologyProjection {
             if (existing != null) return existing;
             if ("httpd".equals(norm) && servicesByName.containsKey("apache")) return servicesByName.get("apache");
             if ("apache".equals(norm) && servicesByName.containsKey("httpd")) return servicesByName.get("httpd");
-            if (norm.contains(".")) return null;
+            if (norm.contains(".")) {
+                String k8sSvc = extractK8sServiceName(norm, servicesByName, resolver);
+                if (k8sSvc.isEmpty()) return null;
+                norm = k8sSvc;
+                existing = servicesByName.get(norm);
+                if (existing != null) return existing;
+            }
             if (!isInfraNameOrImage(norm, "")) {
                 ServiceEntry alias = resolver.findUniqueByBaseToken(norm).map(servicesByNodeId::get).orElse(null);
                 if (alias != null) return alias;
@@ -1444,17 +1478,21 @@ public final class DeclarativeTopologyProjection {
             String promotedRole = "OBSERVABILITY".equals(promotedCategory)
                     ? CanonicalServiceIdentityResolver.ComponentRole.OBSERVABILITY_COMPONENT.name()
                     : "INFRA_COMPONENT";
-            var infraProof = GraphEvidence.capture("architecture.infra-component", Map.ofEntries(
-                    Map.entry("provider", PROVIDER),
-                    Map.entry("name", norm),
-                    Map.entry("image", norm),
-                    Map.entry("spec", "config-reference"),
-                    Map.entry("infraCategory", promotedCategory),
-                    Map.entry("componentRole", promotedRole),
-                    Map.entry("evidenceLayers", List.of("SPRING_CONFIG")),
-                    Map.entry("concordance", ServiceArchitectureProjection.EvidenceConcordance.SINGLE_LAYER_CONFIRMED.name()),
-                    Map.entry("trust", "DECLARATIVE_CONFIG"),
-                    Map.entry("runtimeObserved", false)));
+            var infraFields = new LinkedHashMap<String, Object>();
+            infraFields.put("provider", PROVIDER);
+            infraFields.put("name", norm);
+            infraFields.put("image", norm);
+            infraFields.put("spec", "config-reference");
+            infraFields.put("infraCategory", promotedCategory);
+            infraFields.put("componentRole", promotedRole);
+            if (GIT_CONFIG_REPO_NAMES.contains(norm)) {
+                infraFields.put("role", "GIT_CONFIG_REPOSITORY");
+            }
+            infraFields.put("evidenceLayers", List.of("SPRING_CONFIG"));
+            infraFields.put("concordance", ServiceArchitectureProjection.EvidenceConcordance.SINGLE_LAYER_CONFIRMED.name());
+            infraFields.put("trust", "DECLARATIVE_CONFIG");
+            infraFields.put("runtimeObserved", false);
+            var infraProof = GraphEvidence.capture("architecture.infra-component", infraFields);
             evidence.putIfAbsent(infraProof.identity().value(), infraProof);
             additions.putIfAbsent(root + "|" + infraId, new KnowledgeGraph.Node(infraId, root, "INFRA_COMPONENT",
                     List.of(infraProof.identity())));
@@ -1818,14 +1856,18 @@ public final class DeclarativeTopologyProjection {
                 String extHost = extractUriHostRaw(resolvedUri);
                 String actorName = extHost;
                 String extId = KnowledgeGraph.derivedIdentity("external-actor", List.of(PROVIDER, root, actorName));
-                var extProof = GraphEvidence.capture("architecture.external-actor", Map.of(
-                        "provider", PROVIDER, "name", actorName, "host", extHost,
-                        "category", "external-http-service",
-                        "sourceEvidence", call.proof(),
-                        "concordance", ServiceArchitectureProjection.EvidenceConcordance.DERIVED_DFD_ORIENTATION.name(),
-                        "orientationRole", ProtocolOrientationRole.DFD_POLICY_SYNTHESIS.name(),
-                        "trust", "DERIVED_DFD_POLICY",
-                        "rule", "DFD_EXTERNAL_HTTPS_API", "runtimeObserved", false));
+                var extProof = GraphEvidence.capture("architecture.external-actor", Map.ofEntries(
+                        Map.entry("provider", PROVIDER),
+                        Map.entry("name", actorName),
+                        Map.entry("host", extHost),
+                        Map.entry("role", "EXTERNAL_HTTP_API"),
+                        Map.entry("category", "external-http-service"),
+                        Map.entry("sourceEvidence", call.proof()),
+                        Map.entry("concordance", ServiceArchitectureProjection.EvidenceConcordance.DERIVED_DFD_ORIENTATION.name()),
+                        Map.entry("orientationRole", ProtocolOrientationRole.DFD_POLICY_SYNTHESIS.name()),
+                        Map.entry("trust", "DERIVED_DFD_POLICY"),
+                        Map.entry("rule", "DFD_EXTERNAL_HTTPS_API"),
+                        Map.entry("runtimeObserved", false)));
                 evidence.putIfAbsent(extProof.identity().value(), extProof);
                 String extKey = root + "|" + extId;
                 var existingExt = additions.get(extKey);
@@ -2212,6 +2254,7 @@ public final class DeclarativeTopologyProjection {
         int totalLeafBuildCount = leafBuildServices.size();
         var nonDeployableNodeIds = new HashSet<String>();
 
+        var observabilityNodeIds = new HashSet<String>();
         for (var bc : buildComps) {
             if (aggregatorDirs.contains(bc.normDir()) || foldedLayoutChildToParent.containsKey(bc.normDir())) {
                 continue;
@@ -2316,6 +2359,7 @@ public final class DeclarativeTopologyProjection {
                         : role.name());
                 if (obsRole) {
                     idFields.put("infraCategory", "OBSERVABILITY");
+                    observabilityNodeIds.add(nodeId);
                 }
                 idFields.put("isTestOnlyModule", false);
                 idFields.put("evidenceLayers", layers);
@@ -2365,9 +2409,16 @@ public final class DeclarativeTopologyProjection {
             infraFields.put("image", meta.image());
             infraFields.put("spec", meta.spec());
             infraFields.put("infraCategory", finalCategory);
-            infraFields.put("componentRole", "OBSERVABILITY".equals(finalCategory)
+            String compRole = "OBSERVABILITY".equals(finalCategory)
                     ? CanonicalServiceIdentityResolver.ComponentRole.OBSERVABILITY_COMPONENT.name()
-                    : "INFRA_COMPONENT");
+                    : "INFRA_COMPONENT";
+            if ("OBSERVABILITY".equals(finalCategory)) {
+                observabilityNodeIds.add(infraId);
+            }
+            infraFields.put("componentRole", compRole);
+            if (GIT_CONFIG_REPO_NAMES.contains(meta.name())) {
+                infraFields.put("role", "GIT_CONFIG_REPOSITORY");
+            }
             if (meta.sourceProof() != null) {
                 infraFields.put("sourceEvidence", meta.sourceProof());
             }
@@ -2383,7 +2434,17 @@ public final class DeclarativeTopologyProjection {
                     List.of(updatedProof.identity())));
         }
 
-        materializePendingEdges(pendingEdges, addedEdges, evidence, nonDeployableNodeIds, root);
+        for (var node : additions.values()) {
+            if (!"SERVICE_COMPONENT".equals(node.kind()) && !"INFRA_COMPONENT".equals(node.kind())) continue;
+            for (var ref : node.evidence()) {
+                var ev = evidence.get(ref.value());
+                if (ev != null && ev.canonicalJson().contains("OBSERVABILITY_COMPONENT")) {
+                    observabilityNodeIds.add(node.identity());
+                    break;
+                }
+            }
+        }
+        materializePendingEdges(profile, pendingEdges, addedEdges, evidence, nonDeployableNodeIds, observabilityNodeIds, root);
 
         nodes.putAll(additions);
         edges.putAll(addedEdges);
@@ -2556,20 +2617,26 @@ public final class DeclarativeTopologyProjection {
     }
 
     private static void materializePendingEdges(
+            ServiceArchitectureProjection.ProjectionProfile profile,
             Map<String, PendingEdge> pendingEdges,
             Map<String, KnowledgeGraph.Edge> edges,
             Map<String, GraphEvidence> evidence,
             Set<String> nonDeployableNodeIds,
+            Set<String> observabilityNodeIds,
             String root) {
         for (var pending : pendingEdges.values()) {
             if (nonDeployableNodeIds.contains(pending.src.nodeId())
                     || nonDeployableNodeIds.contains(pending.dst.nodeId())) {
                 continue;
             }
+            boolean emitsTelemetry = profile == ServiceArchitectureProjection.ProjectionProfile.STRICT
+                    && observabilityNodeIds.contains(pending.dst.nodeId())
+                    && !observabilityNodeIds.contains(pending.src.nodeId());
+            String edgeKind = emitsTelemetry ? "EMITS_TELEMETRY" : "CALLS_SERVICE";
             var concordance = classifyConcordance(pending.layers, pending.dfdDerived);
             var proofFields = new LinkedHashMap<String, Object>();
             proofFields.put("provider", PROVIDER);
-            proofFields.put("kind", "CALLS_SERVICE");
+            proofFields.put("kind", edgeKind);
             proofFields.put("mechanism", pending.primaryMechanism);
             proofFields.put("mechanisms", List.copyOf(pending.mechanisms));
             proofFields.put("source", pending.src.canonicalName());
@@ -2594,7 +2661,7 @@ public final class DeclarativeTopologyProjection {
                     List.of(PROVIDER, root, pending.src.nodeId(), target, pending.primaryMechanism, pending.trust));
             var edgeEvidence = new TreeSet<ContentDigest>(pending.supports);
             edgeEvidence.add(proof.identity());
-            edges.put(root + "|" + id, new KnowledgeGraph.Edge(id, root, "CALLS_SERVICE", pending.src.nodeId(),
+            edges.put(root + "|" + id, new KnowledgeGraph.Edge(id, root, edgeKind, pending.src.nodeId(),
                     target, List.copyOf(edgeEvidence), Optional.empty()));
         }
     }
@@ -2849,7 +2916,51 @@ public final class DeclarativeTopologyProjection {
                 found = se;
             }
         }
+        if (found != null) return found;
+        String targetStem = CanonicalServiceIdentityResolver.canonicalStemToken(raw);
+        if (targetStem.length() < 2 || targetStem.equals(target)) return null;
+        for (var se : leafBuildServices) {
+            String nameStem = CanonicalServiceIdentityResolver.canonicalStemToken(se.canonicalName());
+            String dirStem = CanonicalServiceIdentityResolver.canonicalStemToken(baseOrDirName(se.dirPrefix(), ""));
+            if (targetStem.equals(nameStem) || (!dirStem.isEmpty() && targetStem.equals(dirStem))) {
+                if (found != null && !found.nodeId().equals(se.nodeId())) return null;
+                found = se;
+            }
+        }
         return found;
+    }
+
+    private static String extractK8sServiceName(String dottedHost, Map<String, ServiceEntry> servicesByName,
+            CanonicalServiceIdentityResolver resolver) {
+        if (dottedHost == null || !dottedHost.contains(".")) {
+            return "";
+        }
+        String h = dottedHost.toLowerCase(Locale.ROOT).trim();
+        String candidate = "";
+        int svcClusterIdx = h.indexOf(".svc.cluster.local");
+        String svcSection = svcClusterIdx > 0 ? h.substring(0, svcClusterIdx)
+                : (h.endsWith(".svc") && h.length() > 4 ? h.substring(0, h.length() - 4) : "");
+        if (!svcSection.isEmpty()) {
+            String[] parts = svcSection.split("\\.");
+            if (parts.length == 2) {
+                candidate = parts[0];
+            } else if (parts.length >= 3 && parts[0].matches(".*-\\d+$")) {
+                // StatefulSet pod FQDN: <pod>-<ordinal>.<headless-svc>.<namespace>
+                candidate = parts[1];
+            } else if (parts.length >= 1) {
+                candidate = parts[0];
+            }
+        } else {
+            String[] parts = h.split("\\.");
+            if (parts.length == 2 && !PUBLIC_DNS_TLDS.contains(parts[1])) {
+                String svcPart = parts[0];
+                if (servicesByName.containsKey(svcPart)
+                        || (resolver != null && resolver.findUniqueByBaseToken(svcPart).isPresent())) {
+                    candidate = svcPart;
+                }
+            }
+        }
+        return normalizeName(candidate);
     }
 
     private static ServiceEntry resolveServiceByNameOrAlias(String raw, Map<String, ServiceEntry> servicesByName,
@@ -2858,6 +2969,14 @@ public final class DeclarativeTopologyProjection {
         if (norm.isEmpty()) return null;
         ServiceEntry exact = servicesByName.get(norm);
         if (exact != null) return exact;
+        if (norm.contains(".")) {
+            String k8sSvc = extractK8sServiceName(norm, servicesByName, null);
+            if (!k8sSvc.isEmpty()) {
+                ServiceEntry byK8s = servicesByName.get(k8sSvc);
+                if (byK8s != null) return byK8s;
+                return findUniqueBaseTokenMatch(k8sSvc, leafBuildServices);
+            }
+        }
         return findUniqueBaseTokenMatch(norm, leafBuildServices);
     }
 
@@ -3774,21 +3893,7 @@ public final class DeclarativeTopologyProjection {
     }
 
     private static String canonicalBaseToken(String raw) {
-        String s = normalizeName(raw);
-        for (String suf : GENERIC_ROLE_SUFFIXES) {
-            if (s.endsWith(suf) && s.length() > suf.length() + 1) {
-                s = s.substring(0, s.length() - suf.length());
-                break;
-            }
-        }
-        String collapsed = s.replace("-", "");
-        for (String suf : COLLAPSED_ROLE_SUFFIXES) {
-            if (collapsed.endsWith(suf) && collapsed.length() > suf.length() + 2) {
-                collapsed = collapsed.substring(0, collapsed.length() - suf.length());
-                break;
-            }
-        }
-        return collapsed;
+        return CanonicalServiceIdentityResolver.canonicalBaseToken(raw);
     }
 
     private static boolean hasToken(String normalizedName, String token) {

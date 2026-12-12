@@ -972,7 +972,7 @@ public final class GitHubPrDiffService {
             try {
                 var scope = poly ? ArchitectureQuery.Scope.ENTITY : ArchitectureQuery.Scope.TYPE;
                 var rels = poly
-                        ? Set.of("graph.depends-on", "java.calls", "CALLS_SERVICE", "INVOKES_RPC", "PUBLISHES_EVENT",
+                        ? Set.of("graph.depends-on", "java.calls", "CALLS_SERVICE", "INVOKES_RPC", "PUBLISHES_EVENT", "EMITS_TELEMETRY",
                                 "polyglot.imports", "polyglot.service-call.candidate", "polyglot.event-flow.candidate")
                         : Set.of("graph.depends-on");
                 var req = new ArchitectureQuery.Request(
@@ -1150,7 +1150,7 @@ public final class GitHubPrDiffService {
         var communityInfo = new LinkedHashMap<String, LeidenCommunityDetector.EmergentCommunity>();
         Set<String> metadataKinds = Set.of("REPOSITORY", "SOURCE_DOCUMENT", "INVENTORY_ENTRY", "CAPABILITY_GAP", "MODULE", "PACKAGE");
         Set<String> polyglotRelations = Set.of(
-                "graph.depends-on", "polyglot.imports", "CALLS_SERVICE", "INVOKES_RPC", "PUBLISHES_EVENT",
+                "graph.depends-on", "polyglot.imports", "CALLS_SERVICE", "INVOKES_RPC", "PUBLISHES_EVENT", "EMITS_TELEMETRY",
                 "polyglot.service-call.candidate", "polyglot.event-flow.candidate");
 
         // Include all analysis contexts (Java + Polyglot), plus snapshot context ONLY when it carries
