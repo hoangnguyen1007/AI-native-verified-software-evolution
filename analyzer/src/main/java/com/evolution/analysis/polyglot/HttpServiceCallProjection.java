@@ -378,6 +378,9 @@ public final class HttpServiceCallProjection {
             KnowledgeGraph.Node node,
             Map<String, List<Endpoint>> providers, Map<String, Endpoint> candidates, boolean countUnsupportedOnly,
             BooleanSupplier cancelled) throws IOException {
+        if ("/".equals(path) && requestedHost.isEmpty()) {
+            return 0;
+        }
         var group = new ArrayList<Endpoint>(providers.getOrDefault(bucket(path), List.of()));
         if (!bucket(path).equals("*"))
             group.addAll(providers.getOrDefault("*", List.of()));
@@ -407,8 +410,23 @@ public final class HttpServiceCallProjection {
             String wanted = normalizeSvc(requestedHost.orElseThrow());
             var hostFiltered = matched.stream()
                     .filter(t -> !t.serviceName().isEmpty() && normalizeSvc(t.serviceName()).equals(wanted)).toList();
-            if (!hostFiltered.isEmpty())
+            if (!hostFiltered.isEmpty()) {
                 matched = hostFiltered;
+            } else if ("localhost".equals(wanted) || "127.0.0.1".equals(wanted) || "0.0.0.0".equals(wanted)) {
+                var distinctServices = matched.stream().map(t -> normalizeSvc(t.serviceName()))
+                        .filter(s -> !s.isEmpty()).collect(java.util.stream.Collectors.toSet());
+                if (distinctServices.size() > 1) {
+                    return unsupportedPatterns;
+                }
+            } else if ("/".equals(path)) {
+                return unsupportedPatterns;
+            } else {
+                var unattributed = matched.stream().filter(t -> t.serviceName().isEmpty()).toList();
+                if (unattributed.isEmpty()) {
+                    return unsupportedPatterns;
+                }
+                matched = unattributed;
+            }
         }
         for (var target : matched)
             candidates.put(target.node().context() + "|" + target.node().identity(), target);

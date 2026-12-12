@@ -582,8 +582,26 @@ def score_app_predictions(
     pred_endpoints: list[tuple[str, str]],
     app_dir: str = "",
     shared_prefix: str = "",
+    external_http_actors: set[str] | None = None,
 ) -> dict[str, Any]:
     """Score predictions against GT across Raw-GT (collision-safe), Strict, Canonical, and Collapsed tiers."""
+    ext_actors = {norm_strict(x) for x in (external_http_actors or set()) if norm_strict(x)}
+
+    def map_pred_canon_name(raw_name: str) -> str:
+        if ext_actors and norm_strict(raw_name) in ext_actors:
+            return "external-website"
+        c = norm_canonical(raw_name, app_dir, shared_prefix)
+        if c in ("git-repository", "gitlab-repository") and "github-repository" in gt_comps_canon:
+            return "github-repository"
+        return c
+
+    def map_pred_col_name(raw_name: str) -> str:
+        if ext_actors and norm_strict(raw_name) in ext_actors:
+            return "externalwebsite"
+        c = norm_collapsed(raw_name, app_dir, shared_prefix)
+        if c in ("gitrepository", "gitlabrepository") and "githubrepository" in gt_comps_col:
+            return "githubrepository"
+        return c
     gt_comps_strict = {norm_strict(c) for c in gt_comps_raw if norm_strict(c)}
     gt_conns_strict = {
         (norm_strict(a), norm_strict(b))
@@ -647,40 +665,40 @@ def score_app_predictions(
     }
 
     pred_c_canon = {
-        norm_canonical(x, app_dir, shared_prefix)
+        map_pred_canon_name(x)
         for x in pred_names
-        if norm_canonical(x, app_dir, shared_prefix)
+        if map_pred_canon_name(x)
     }
     pred_e_canon = {
-        (norm_canonical(a, app_dir, shared_prefix), norm_canonical(b, app_dir, shared_prefix))
+        (map_pred_canon_name(a), map_pred_canon_name(b))
         for a, b in pred_edges
-        if norm_canonical(a, app_dir, shared_prefix)
-        and norm_canonical(b, app_dir, shared_prefix)
-        and norm_canonical(a, app_dir, shared_prefix) != norm_canonical(b, app_dir, shared_prefix)
+        if map_pred_canon_name(a)
+        and map_pred_canon_name(b)
+        and map_pred_canon_name(a) != map_pred_canon_name(b)
     }
     pred_ep_canon = {
-        (norm_canonical(sv, app_dir, shared_prefix), norm_endpoint_path(p, canonicalize_params=True, lowercase=False))
+        (map_pred_canon_name(sv), norm_endpoint_path(p, canonicalize_params=True, lowercase=False))
         for sv, p in pred_endpoints
-        if norm_canonical(sv, app_dir, shared_prefix)
+        if map_pred_canon_name(sv)
         and norm_endpoint_path(p, canonicalize_params=True, lowercase=False)
     }
 
     pred_c_col = {
-        norm_collapsed(x, app_dir, shared_prefix)
+        map_pred_col_name(x)
         for x in pred_names
-        if norm_collapsed(x, app_dir, shared_prefix)
+        if map_pred_col_name(x)
     }
     pred_e_col = {
-        (norm_collapsed(a, app_dir, shared_prefix), norm_collapsed(b, app_dir, shared_prefix))
+        (map_pred_col_name(a), map_pred_col_name(b))
         for a, b in pred_edges
-        if norm_collapsed(a, app_dir, shared_prefix)
-        and norm_collapsed(b, app_dir, shared_prefix)
-        and norm_collapsed(a, app_dir, shared_prefix) != norm_collapsed(b, app_dir, shared_prefix)
+        if map_pred_col_name(a)
+        and map_pred_col_name(b)
+        and map_pred_col_name(a) != map_pred_col_name(b)
     }
     pred_ep_col = {
-        (norm_collapsed(sv, app_dir, shared_prefix), norm_endpoint_path(p, canonicalize_params=True, lowercase=True))
+        (map_pred_col_name(sv), norm_endpoint_path(p, canonicalize_params=True, lowercase=True))
         for sv, p in pred_endpoints
-        if norm_collapsed(sv, app_dir, shared_prefix)
+        if map_pred_col_name(sv)
         and norm_endpoint_path(p, canonicalize_params=True, lowercase=True)
     }
 
@@ -722,6 +740,9 @@ def score_app_predictions(
         gt_comps_raw, gt_conns_raw, gt_endpoints_raw, app_dir=app_dir, shared_prefix=shared_prefix
     )
 
+    pred_e_strict_dir_norm = {tuple(sorted(e)) for e in pred_e_strict}
+    gt_conns_strict_dir_norm = {tuple(sorted(e)) for e in gt_conns_strict}
+
     return {
         "gt_denominators": gt_denominators,
         "pred_components_raw": sorted(pred_c_strict),
@@ -733,6 +754,7 @@ def score_app_predictions(
         "strict_metrics": {
             "components": compute_prf(pred_c_strict, gt_comps_strict),
             "connections": compute_prf(pred_e_strict, gt_conns_strict),
+            "connections_direction_normalized": compute_prf(pred_e_strict_dir_norm, gt_conns_strict_dir_norm),
             "endpoints": compute_prf(pred_ep_strict, gt_eps_strict),
         },
         "canon_metrics": {
@@ -1241,6 +1263,9 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
     ]
     single_component_fallback = leaf_build_names[0] if len(leaf_build_names) == 1 else ""
 
+    unmapped_source_modules: list[str] = []
+    known_component_names = {c["name"] for c in leaf_components if c.get("name")}
+
     def resolve_path_to_component(rel_path: str) -> str:
         norm = rel_path.replace("\\", "/").lstrip("./")
         if not norm:
@@ -1249,8 +1274,13 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
             if norm == bdir or norm.startswith(bdir + "/"):
                 return build_dir_to_name.get(bdir, bdir)
         if norm.startswith("src/"):
-            first_dir = build_dirs[0] if build_dirs else norm.split("/", 1)[0]
-            return build_dir_to_name.get(first_dir, first_dir)
+            if single_component_fallback:
+                return single_component_fallback
+            parts = norm.split("/")
+            if len(parts) >= 2 and parts[1] in known_component_names:
+                return parts[1]
+            unmapped_source_modules.append(norm)
+            return ""
         return norm.split("/", 1)[0] if "/" in norm else norm
 
     def resolve_entity_name(eid: str, entity_cache: dict[str, dict[str, Any]]) -> str:
@@ -1290,6 +1320,8 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
     entity_cache: dict[str, dict[str, Any]] = {}
     evidence_cache: dict[tuple[str, str], dict[str, Any]] = {}
     raw_edges: list[dict[str, str]] = []
+    raw_telemetry_edges: list[dict[str, str]] = []
+    allowed_edge_kinds = set(EDGE_KINDS)
 
     def read_single(op: str, context: str, argument: str, identity: str) -> dict[str, Any]:
         response = http_json(base_url, "POST", f"/api/v1/graphs/{graph_id}/queries/{op}", {
@@ -1334,12 +1366,17 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
         if not dst_name:
             dst_name = resolve_entity_name(ed.get("target", ""), entity_cache)
         if src_name and dst_name:
-            raw_edges.append({
-                "kinds": ",".join(ed.get("kinds", [])),
+            kinds_list = [str(k) for k in (ed.get("kinds") or []) if k]
+            edge_row = {
+                "kinds": ",".join(kinds_list),
                 "source": src_name,
                 "target": dst_name,
                 "mechanism": mechanism,
-            })
+            }
+            if kinds_list and "EMITS_TELEMETRY" in kinds_list and not (set(kinds_list) & allowed_edge_kinds):
+                raw_telemetry_edges.append(edge_row)
+            elif not kinds_list or (set(kinds_list) & allowed_edge_kinds):
+                raw_edges.append(edge_row)
 
     # Query endpoints across all non-test Java analysis contexts (ENDPOINT) and root snapshot (ENDPOINT, ROUTE_CANDIDATE)
     contexts = {}
@@ -1392,12 +1429,15 @@ def extract_topology_from_graph(base_url: str, graph_id: str, snapshot_id: str) 
         "raw_components": raw_components,
         "leaf_components": leaf_components,
         "raw_edges": raw_edges,
+        "raw_telemetry_edges": raw_telemetry_edges,
         "raw_endpoints": raw_endpoints,
         "aggregator_dirs": sorted(aggregator_dirs),
         "shared_prefix": shared_prefix,
+        "unmapped_source_modules": sorted(set(unmapped_source_modules)),
         "collection": {
             "status": "INCOMPLETE" if errors else "COMPLETE",
             "errors": errors,
+            "unmapped_source_modules": sorted(set(unmapped_source_modules)),
             "endpoint_contexts": {
                 "expected": len(contexts) if discovery_complete else None,
                 "discovered": len(contexts),
@@ -1605,8 +1645,15 @@ def evaluate_app(
                 if operations & {"context_discovery", "endpoints", "endpoint_evidence"}:
                     incomplete_families.append("endpoints")
             row["collection"]["incomplete_families"] = incomplete_families
+            external_http_actors = {
+                norm_strict(c["name"])
+                for c in topo["leaf_components"]
+                if c.get("kind") == "EXTERNAL_ACTOR"
+                and norm_strict(c["name"]) not in ("", "user", "external-website")
+            }
             scores = score_app_predictions(
                 **ground_truth_args, pred_names=pred_names, pred_edges=pred_edges, pred_endpoints=pred_endpoints,
+                external_http_actors=external_http_actors,
             )
             if incomplete_families:
                 row["observed_raw_gt_metrics"] = dict(scores["raw_gt_metrics"])

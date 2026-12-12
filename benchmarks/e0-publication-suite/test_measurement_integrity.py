@@ -147,6 +147,22 @@ class MeasurementIntegrityTest(unittest.TestCase):
             self.assertEqual(1, row['raw_gt_metrics']['endpoints']['fn'])
             extract.assert_not_called()
 
+    def test_wave_p12_telemetry_separation_and_direction_normalization(self):
+        scores = micro.score_app_predictions(
+            gt_comps_raw={'svc-a', 'svc-b', 'external-website', 'github-repository'},
+            gt_conns_raw={('svc-a', 'svc-b')},
+            gt_endpoints_raw=set(),
+            pred_names=['svc-a', 'svc-b', 'partner-api', 'git-repository'],
+            pred_edges=[('svc-b', 'svc-a')],
+            pred_endpoints=[],
+            external_http_actors={'partner-api'},
+        )
+        self.assertEqual(0.0, scores['strict_metrics']['connections']['f1'])
+        self.assertEqual(1.0, scores['strict_metrics']['connections_direction_normalized']['f1'])
+        self.assertIn('external-website', scores['pred_components_canon'])
+        self.assertIn('github-repository', scores['pred_components_canon'])
+        self.assertEqual(1.0, scores['canon_metrics']['components']['f1'])
+
 
 if __name__ == '__main__':
     unittest.main()

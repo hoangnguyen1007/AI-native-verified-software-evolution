@@ -320,12 +320,16 @@ final class DeclarativeTopologyParsers {
         int templateMetaIndent = -1;
         boolean inTemplateLabels = false;
         int templateLabelsIndent = -1;
+        boolean inCommandArgs = false;
+        int commandArgsIndent = -1;
+        var commandArgTokens = new ArrayList<String>();
+        var commandArgSpans = new ArrayList<int[]>();
         String currentEnvName = null;
         int metaNameStart = -1;
         int metaNameEnd = -1;
         String declWritten = "";
         record PendingImage(String image, String written, int start, int end) {}
-        record PendingEnvRef(String target, String port, String envKey, String written, int start, int end) {}
+        record PendingEnvRef(String target, String port, String envKey, String mechanism, String written, int start, int end) {}
         var pendingImages = new ArrayList<PendingImage>();
         var pendingEnvRefs = new ArrayList<PendingEnvRef>();
         List<int[]> pendingPortSpans = new ArrayList<>();
@@ -346,9 +350,14 @@ final class DeclarativeTopologyParsers {
                 int absEnd = baseOffset + contentEnd;
                 String body = cleaned.startsWith("- ") ? cleaned.substring(2).trim() : cleaned;
                 int colon = findYamlColon(body);
-                if (colon > 0) {
+                if (inCommandArgs && indent <= commandArgsIndent && !cleaned.startsWith("-")) {
+                    inCommandArgs = false;
+                    commandArgsIndent = -1;
+                }
+                if (colon > 0 && (!inCommandArgs || indent <= commandArgsIndent || !cleaned.startsWith("-"))) {
                     String k = unquote(body.substring(0, colon).trim());
-                    String v = unquote(body.substring(colon + 1).trim());
+                    String rawV = body.substring(colon + 1).trim();
+                    String v = unquote(rawV);
                     if (k.equals("$patch") && v.equalsIgnoreCase("delete")) {
                         isDeletePatch = true;
                         return;
@@ -373,17 +382,21 @@ final class DeclarativeTopologyParsers {
                         kind = v;
                         inMetadata = false;
                         inSpec = false;
+                        inCommandArgs = false;
                     } else if (indent == 0 && k.equals("metadata")) {
                         inMetadata = true;
                         inSpec = false;
+                        inCommandArgs = false;
                         metaIndent = indent;
                         metaChildIndent = -1;
                     } else if (indent == 0 && k.equals("spec")) {
                         inMetadata = false;
                         inSpec = true;
+                        inCommandArgs = false;
                     } else if (indent == 0) {
                         inMetadata = false;
                         inSpec = false;
+                        inCommandArgs = false;
                     } else if (inMetadata && indent > metaIndent) {
                         if (metaChildIndent < 0 || indent < metaChildIndent) {
                             metaChildIndent = indent;
@@ -431,6 +444,16 @@ final class DeclarativeTopologyParsers {
                         } else if ((k.equals("containerPort") || k.equals("port")) && v.matches("\\d+")) {
                             pendingPortSpans.add(new int[]{start, Math.max(start + 1, absEnd)});
                             pendingPortVals.add(v);
+                        } else if (k.equals("command") || k.equals("args")) {
+                            if (rawV.isEmpty()) {
+                                inCommandArgs = true;
+                                commandArgsIndent = indent;
+                            } else {
+                                for (String tok : splitYamlInlineOrCommandTokens(rawV)) {
+                                    commandArgTokens.add(tok);
+                                    commandArgSpans.add(new int[]{start, Math.max(start + 1, absEnd)});
+                                }
+                            }
                         } else if (k.equals("name") && cleaned.startsWith("-")) {
                             currentEnvName = v;
                         } else if (k.equals("name") && !cleaned.startsWith("-") && indent >= 8) {
@@ -442,15 +465,25 @@ final class DeclarativeTopologyParsers {
                                 Optional<HostPort> hpOpt = extractHostAndPort(v, false);
                                 if (hpOpt.isPresent()) {
                                     HostPort hp = hpOpt.orElseThrow();
-                                    pendingEnvRefs.add(new PendingEnvRef(hp.target(), hp.port(), envKey,
+                                    pendingEnvRefs.add(new PendingEnvRef(hp.target(), hp.port(), envKey, "",
                                             truncate(envKey + "=" + v, 1024), start, Math.max(start + 1, absEnd)));
                                 }
                             }
                         }
                     }
+                } else if (inSpec && inCommandArgs && indent > commandArgsIndent && cleaned.startsWith("-")) {
+                    String item = unquote(body);
+                    if (!item.isEmpty()) {
+                        commandArgTokens.add(item);
+                        commandArgSpans.add(new int[]{start, Math.max(start + 1, absEnd)});
+                    }
                 }
             }
             offset = nl < 0 ? len : nl + 1;
+        }
+        for (var cmdRef : extractCommandArgTargets(commandArgTokens, commandArgSpans)) {
+            pendingEnvRefs.add(new PendingEnvRef(cmdRef.target(), cmdRef.port(), cmdRef.flagKey(),
+                    "K8S_CONTAINER_ARGS", cmdRef.written(), cmdRef.start(), cmdRef.end()));
         }
         if (isDeletePatch || invalidMetaName || metaName.isEmpty() || metaNameStart < 0
                 || !Set.of("Deployment", "StatefulSet", "DaemonSet", "Service").contains(kind)) {
@@ -487,6 +520,9 @@ final class DeclarativeTopologyParsers {
             var envAttrs = new TreeMap<String, String>();
             envAttrs.put("target", envRef.target());
             envAttrs.put("envKey", envRef.envKey());
+            if (!envRef.mechanism().isEmpty()) {
+                envAttrs.put("mechanism", envRef.mechanism());
+            }
             envAttrs.put("spec", "kubernetes");
             if (!envRef.port().isEmpty()) envAttrs.put("port", envRef.port());
             if (optionalOverlay) envAttrs.put("kustomizeScope", "OPTIONAL_OVERLAY");
@@ -509,6 +545,92 @@ final class DeclarativeTopologyParsers {
                         pv, span, ownerSlot, false, portAttrs));
             }
         }
+    }
+
+    record CommandArgTarget(String target, String port, String flagKey, String written, int start, int end) {}
+
+    static List<String> splitYamlInlineOrCommandTokens(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return List.of();
+        }
+        String trimmed = raw.trim();
+        var tokens = new ArrayList<String>();
+        if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+            for (String item : trimmed.substring(1, trimmed.length() - 1).split(",")) {
+                String tok = unquote(item.trim());
+                if (!tok.isEmpty()) {
+                    tokens.add(tok);
+                }
+            }
+            return tokens;
+        }
+        String unquoted = unquote(trimmed);
+        for (String tok : unquoted.split("\\s+")) {
+            String clean = unquote(tok.trim());
+            if (!clean.isEmpty()) {
+                tokens.add(clean);
+            }
+        }
+        return tokens;
+    }
+
+    static List<CommandArgTarget> extractCommandArgTargets(List<String> tokens, List<int[]> spans) {
+        if (tokens == null || tokens.isEmpty()) {
+            return List.of();
+        }
+        Set<String> nextValueFlags = Set.of("--host", "--target", "--endpoint", "--url", "--addr", "--address", "-H", "-u");
+        var out = new ArrayList<CommandArgTarget>();
+        String pendingFlag = null;
+        for (int i = 0; i < tokens.size(); i++) {
+            String tok = tokens.get(i).trim();
+            if (tok.isEmpty() || tok.contains("{{")) {
+                pendingFlag = null;
+                continue;
+            }
+            int[] sp = (spans != null && i < spans.size()) ? spans.get(i) : new int[]{0, 1};
+            if (pendingFlag != null) {
+                Optional<HostPort> hpOpt = extractHostAndPort(tok, false);
+                if (hpOpt.isPresent()) {
+                    HostPort hp = hpOpt.orElseThrow();
+                    out.add(new CommandArgTarget(hp.target(), hp.port(), pendingFlag,
+                            truncate(pendingFlag + "=" + tok, 1024), sp[0], sp[1]));
+                }
+                pendingFlag = null;
+                continue;
+            }
+            int eq = tok.indexOf('=');
+            if (tok.startsWith("-") && eq > 1 && eq + 1 < tok.length()) {
+                String flag = tok.substring(0, eq).trim();
+                String val = unquote(tok.substring(eq + 1).trim());
+                String lowerFlag = flag.toLowerCase(Locale.ROOT);
+                if (lowerFlag.contains("host") || lowerFlag.contains("target")
+                        || lowerFlag.contains("endpoint") || lowerFlag.contains("url")
+                        || lowerFlag.contains("addr")) {
+                    Optional<HostPort> hpOpt = extractHostAndPort(val, false);
+                    if (hpOpt.isPresent()) {
+                        HostPort hp = hpOpt.orElseThrow();
+                        out.add(new CommandArgTarget(hp.target(), hp.port(), flag,
+                                truncate(tok, 1024), sp[0], sp[1]));
+                    }
+                }
+                continue;
+            }
+            if (nextValueFlags.contains(tok)) {
+                pendingFlag = tok;
+                continue;
+            }
+            String lowerTok = tok.toLowerCase(Locale.ROOT);
+            if (lowerTok.startsWith("http://") || lowerTok.startsWith("https://")
+                    || lowerTok.startsWith("grpc://") || lowerTok.startsWith("lb://")) {
+                Optional<HostPort> hpOpt = extractHostAndPort(tok, false);
+                if (hpOpt.isPresent()) {
+                    HostPort hp = hpOpt.orElseThrow();
+                    out.add(new CommandArgTarget(hp.target(), hp.port(), "arg",
+                            truncate(tok, 1024), sp[0], sp[1]));
+                }
+            }
+        }
+        return out;
     }
 
     static boolean looksLikePrometheusYaml(String path, String text) {
@@ -871,8 +993,8 @@ final class DeclarativeTopologyParsers {
                         var span = coords.range(gitUri.start(), gitUri.end(), SourceCoordinates.Encoding.UTF16);
                         out.add(new TreeSitterSourceFrontend.Fact("INFRA_CONFIG_REF", "spring_config_git", target,
                                 gitUri.value(), span, "", false,
-                                withConfigRepo(Map.of("role", "config-git-repo", "target", target,
-                                        "spec", "spring-cloud"), configRepoFile)));
+                                withConfigRepo(Map.of("role", "config-git-repo", "canonicalRole", "GIT_CONFIG_REPOSITORY",
+                                        "target", target, "spec", "spring-cloud"), configRepoFile)));
                     }
                 }
             }
@@ -1085,6 +1207,23 @@ final class DeclarativeTopologyParsers {
             attrs.put("spec", "spring-config");
             var span = coords.range(e.start(), e.end(), SourceCoordinates.Encoding.UTF16);
             out.add(new TreeSitterSourceFrontend.Fact("CONFIG_PROPERTY", "spring_http_property", e.key(),
+                    e.key() + "=" + e.value(), span, "", false, withConfigRepo(attrs, configRepoFile)));
+        }
+        for (PropEntry e : all) {
+            String keyLower = e.key().toLowerCase(Locale.ROOT);
+            if (!"spring.rabbitmq.template.exchange".equals(keyLower)
+                    && !"spring.rabbitmq.template.routing-key".equals(keyLower)
+                    && !"spring.rabbitmq.template.routingkey".equals(keyLower)) {
+                continue;
+            }
+            String val = resolvePlaceholderOrValue(e.value()).trim();
+            if (val.isEmpty()) continue;
+            var attrs = new TreeMap<String, String>();
+            attrs.put("key", e.key());
+            attrs.put("value", val);
+            attrs.put("spec", "spring-amqp");
+            var span = coords.range(e.start(), e.end(), SourceCoordinates.Encoding.UTF16);
+            out.add(new TreeSitterSourceFrontend.Fact("CONFIG_PROPERTY", "spring_amqp_template_property", e.key(),
                     e.key() + "=" + e.value(), span, "", false, withConfigRepo(attrs, configRepoFile)));
         }
     }

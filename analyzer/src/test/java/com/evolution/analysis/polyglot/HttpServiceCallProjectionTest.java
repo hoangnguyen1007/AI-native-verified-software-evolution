@@ -288,5 +288,52 @@ class HttpServiceCallProjectionTest {
         assertEquals(2, spelGaps.size(), "Expected SPEL_DYNAMIC_URI gaps for both Feign and Gateway SpEL URIs");
     }
 
+    @Test void waveP12AndP13GuardHostlessRootExplicitHostMismatchAndRegexUriVars() throws Exception {
+        add("orders-id", root, "SOURCE_CONFIG_SERVICE_IDENTITY", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", "orders-svc/src/main/resources/application.yml",
+                        "fact", Map.of("name", "orders", "recovered", false,
+                                "attributes", Map.of("serviceName", "orders"))))));
+        add("catalog-id", root, "SOURCE_CONFIG_SERVICE_IDENTITY", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", "catalog-svc/src/main/resources/application.yml",
+                        "fact", Map.of("name", "catalog", "recovered", false,
+                                "attributes", Map.of("serviceName", "catalog"))))));
+        String ordersEp = add("orders-item-ep", root, "ENDPOINT", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", "orders-svc/src/main/java/OrdersController.java",
+                        "fact", Map.of("name", "'/orders/{id:[0-9]+}'", "recovered", false,
+                                "attributes", Map.of("serviceName", "orders", "method", "GET"))))));
+        String catalogRootEp = add("catalog-root-ep", root, "ENDPOINT", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", "catalog-svc/src/main/java/CatalogController.java",
+                        "fact", Map.of("name", "'/'", "recovered", false,
+                                "attributes", Map.of("serviceName", "catalog", "method", "GET"))))));
+
+        // Hostless "/" should NOT fan out to unrelated service endpoints
+        add("hostless-root-call", root, "SOURCE_HTTP_CALL_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", "web-app/src/app.js",
+                        "fact", Map.of("name", "\"/\"", "recovered", false,
+                                "attributes", Map.of("method", "GET"))))));
+
+        // Unmatched explicit host "http://missing-svc/orders/42" must not cross-link to "orders"
+        add("unmatched-host-call", root, "SOURCE_HTTP_CALL_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", "web-app/src/missing.js",
+                        "fact", Map.of("name", "\"http://missing-svc/orders/42\"", "recovered", false,
+                                "attributes", Map.of("method", "GET", "targetService", "missing-svc"))))));
+
+        // Matched host hitting bounded Spring {id:[0-9]+} regex route MUST resolve to orders-item-ep
+        add("matched-regex-call", root, "SOURCE_HTTP_CALL_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", "checkout-svc/src/main/java/Client.java",
+                        "fact", Map.of("name", "\"http://orders/orders/42\"", "recovered", false,
+                                "attributes", Map.of("method", "GET", "targetService", "orders"))))));
+
+        HttpServiceCallProjection.project(nodes, edges, evidence, root, () -> false);
+
+        var joins = edges.values().stream()
+                .filter(e -> "polyglot.service-call.candidate".equals(e.kind()))
+                .toList();
+        assertEquals(1, joins.size(), "Only the host-matched call to orders/{id:[0-9]+} must link; got " + joins);
+        assertEquals(List.of(ordersEp), joins.getFirst().target().identities());
+        assertFalse(joins.stream().anyMatch(j -> j.target().identities().contains(catalogRootEp)),
+                "Hostless '/' call must never link to '/' endpoints");
+    }
+
     private String add(String name,String context,String kind,GraphEvidence proof){String id=ContentDigest.sha256Utf8(name).value();evidence.put(proof.identity().value(),proof);nodes.put(context+"|"+id,new KnowledgeGraph.Node(id,context,kind,List.of(proof.identity())));return id;}
 }
