@@ -283,7 +283,15 @@ public final class GoErrorPropagationSummarizer {
 
         Set<String> baseErrors = Set.of("error");
 
-        // Case 1: Inside errgroup.Go(...)
+        // Case 1: Inside errgroup.Go(...) or chan error goroutine
+        if ("__chan_error__".equals(cs.errgroupVar()) && cs.closureReturnsError()) {
+            return new MethodErrorSummary(
+                    "go", fnName, cs.callsiteId(), path, cs.line(), cs.endLine(),
+                    cs.targetCall(), cs.protocol(), baseErrors, Set.of("error"),
+                    List.of(new ExceptionTransformation("error", "chan error", "GO_CHAN_ERROR")),
+                    PropagationDisposition.PROPAGATES_ERROR, counterfactualOk,
+                    false, false, false, Optional.empty(), Optional.empty(), TrustTier.SOURCE_SYNTAX);
+        }
         if (cs.insideErrgroupClosure()) {
             ErrgroupWaitOutcome waitOutcome = errgroupWaitOutcomes.getOrDefault(
                     cs.errgroupVar(), ErrgroupWaitOutcome.missing());
@@ -446,13 +454,21 @@ public final class GoErrorPropagationSummarizer {
         }
 
         // 2. Inspect return statements inside the block
+        Optional<String> namedErrReturn = extractEnclosingNamedErrorReturn(block, utf8);
         var returns = new ArrayList<TSNode>();
         collectNodesByType(block, "return_statement", returns);
         boolean anyReturnSuppresses = false;
         for (TSNode ret : returns) {
+            if (isInsidePrunedConstantBranchGo(ret, block, utf8)) continue;
             String retText = slice(utf8, ret).strip();
-            // Bare `return` in void/named-return function: check if error was assigned before return
+            // Bare `return` in void/named-return function: check if named error return variable was mutated to non-nil
             if ("return".equals(retText)) {
+                if (namedErrReturn.isPresent()
+                        && hasNonNilAssignmentBefore(block, ret, namedErrReturn.get(), utf8)) {
+                    propagated.add("error");
+                    return new BlockOutcome(true, false, propagated, transforms);
+                }
+                anyReturnSuppresses = true;
                 continue;
             }
             String exprPart = retText.substring("return".length()).strip();
@@ -718,6 +734,30 @@ public final class GoErrorPropagationSummarizer {
             }
         }
 
+        // Prune unreachable constant branches (`if false { ... }`, `if true { ... } else { pruned }`)
+        if ("if_statement".equals(type)) {
+            TSNode cond = node.getChildByFieldName("condition");
+            TSNode cons = node.getChildByFieldName("consequence");
+            TSNode alt = node.getChildByFieldName("alternative");
+            String condText = (cond != null && !cond.isNull()) ? slice(utf8, cond).strip() : "";
+            if ("false".equals(condText)) {
+                if (alt != null && !alt.isNull()) {
+                    collectCallSites(alt, path, utf8, errgroupVars, node, activeErrgroupVar, insideErrgroupClosure, out);
+                }
+                return;
+            }
+            if ("true".equals(condText) && cons != null && !cons.isNull()) {
+                collectCallSites(cons, path, utf8, errgroupVars, node, activeErrgroupVar, insideErrgroupClosure, out);
+                return;
+            }
+        }
+
+        // Detect Go `go func() { ... }()` and `go remoteCall(...)` goroutines (checking chan error / sync.WaitGroup propagation)
+        if ("go_statement".equals(type)) {
+            handleGoroutineStatement(node, path, utf8, activeErrgroupVar, out);
+            return;
+        }
+
         TSNode nextIf = "if_statement".equals(type) ? node : currentIf;
 
         if ("short_var_declaration".equals(type) || "assignment_statement".equals(type)) {
@@ -889,18 +929,197 @@ public final class GoErrorPropagationSummarizer {
         String lowerRecv = baseRecv.toLowerCase(Locale.ROOT);
         if ("http".equals(baseRecv) || lowerRecv.contains("http") || method.equals("Get") || method.equals("Post") || method.equals("Do")) {
             protocol = "HTTP_CLIENT";
-        } else if (lowerRecv.contains("grpc") || lowerRecv.contains("stub") || lowerRecv.contains("client") || lowerRecv.contains("svc") || lowerRecv.contains("service") || lowerRecv.contains("fallback") || lowerRecv.contains("primary")) {
+        } else if (lowerRecv.contains("grpc") || lowerRecv.contains("stub") || lowerRecv.contains("client")
+                || lowerRecv.contains("svc") || lowerRecv.contains("service") || lowerRecv.contains("fallback")
+                || lowerRecv.contains("primary") || lowerRecv.contains("rpc") || lowerRecv.endsWith("api")) {
             protocol = "GRPC_STUB";
         } else {
-            // Check if first argument looks like context (`ctx`) -> Go RPC idiom
+            // Accept GO_RPC only when calling a non-trivial external/service receiver with a context parameter
             TSNode args = call.getChildByFieldName("arguments");
-            if (args != null && !args.isNull() && slice(utf8, args).contains("ctx")) {
+            String argsText = (args != null && !args.isNull()) ? slice(utf8, args) : "";
+            if (containsIdentifier(argsText, "ctx") || argsText.contains("context.")) {
                 protocol = "GO_RPC";
             } else {
-                protocol = "GO_RPC";
+                return Optional.empty();
             }
         }
         return Optional.of(new RpcCallInfo(full, protocol));
+    }
+
+    private static void handleGoroutineStatement(
+            TSNode goStmt,
+            String path,
+            byte[] utf8,
+            String activeErrgroupVar,
+            List<GoCallSite> out) {
+        TSNode call = findDirectCallExpression(goStmt);
+        if (call == null || call.isNull()) {
+            return;
+        }
+        TSNode fn = call.getChildByFieldName("function");
+        if (fn != null && !fn.isNull() && "func_literal".equals(fn.getType())) {
+            TSNode closureBody = fn.getChildByFieldName("body");
+            if (closureBody == null || closureBody.isNull()) return;
+            TSNode enclosingFn = findEnclosingFunctionBody(goStmt);
+            Set<String> errChannels = enclosingFn != null ? detectErrorChannels(enclosingFn, utf8) : Set.of();
+            var innerCalls = new ArrayList<GoCallSite>();
+            collectCallSites(closureBody, path, utf8, Set.of(), null, activeErrgroupVar, false, innerCalls);
+            for (GoCallSite inner : innerCalls) {
+                boolean sentToReceivedChannel = !inner.discardedError()
+                        && !inner.errVar().isEmpty()
+                        && !"_".equals(inner.errVar())
+                        && isSentToPropagatedErrorChannel(closureBody, enclosingFn, inner.errVar(), errChannels, utf8);
+                if (sentToReceivedChannel) {
+                    out.add(new GoCallSite(
+                            inner.callsiteId(), inner.line(), inner.endLine(), inner.targetCall(), inner.protocol(),
+                            inner.errVar(), inner.discardedError(), inner.stmtNode(), inner.enclosingIfNode(),
+                            "__chan_error__", true, true, false));
+                } else {
+                    // Goroutine does not propagate error over a channel back to caller -> fire-and-forget suppressed
+                    out.add(new GoCallSite(
+                            inner.callsiteId(), inner.line(), inner.endLine(), inner.targetCall(), inner.protocol(),
+                            "_", true, inner.stmtNode(), inner.enclosingIfNode(),
+                            activeErrgroupVar, false, false, false));
+                }
+            }
+            return;
+        }
+        // Check direct `go client.Call(ctx)` if classifyRpcCall recognizes it -> opaque/discarded async
+        Optional<RpcCallInfo> info = classifyRpcCall(call, utf8);
+        if (info.isPresent()) {
+            int line = call.getStartPoint().getRow() + 1;
+            int endLine = call.getEndPoint().getRow() + 1;
+            out.add(new GoCallSite(
+                    path + ":" + line + "#" + info.get().target(),
+                    line, endLine, info.get().target(), info.get().protocol(),
+                    "", false, goStmt, null, "__goroutine_opaque__", true, false, true));
+        }
+    }
+
+    private static TSNode findEnclosingFunctionBody(TSNode node) {
+        TSNode cur = node.getParent();
+        while (cur != null && !cur.isNull()) {
+            String t = cur.getType();
+            if ("function_declaration".equals(t) || "method_declaration".equals(t)) {
+                return cur.getChildByFieldName("body");
+            }
+            cur = cur.getParent();
+        }
+        return null;
+    }
+
+    private static Set<String> detectErrorChannels(TSNode fnBody, byte[] utf8) {
+        var chans = new HashSet<String>();
+        var decls = new ArrayList<TSNode>();
+        collectNodesByType(fnBody, "short_var_declaration", decls);
+        collectNodesByType(fnBody, "var_spec", decls);
+        for (TSNode d : decls) {
+            String text = slice(utf8, d);
+            if (text.contains("chan error")) {
+                TSNode left = d.getChildByFieldName("left");
+                if (left != null && !left.isNull()) {
+                    String lhs = slice(utf8, left).strip();
+                    if (lhs.matches("[A-Za-z_][A-Za-z0-9_]*")) chans.add(lhs);
+                } else {
+                    TSNode name = d.getChildByFieldName("name");
+                    if (name != null && !name.isNull()) chans.add(slice(utf8, name).strip());
+                }
+            }
+        }
+        return chans;
+    }
+
+    private static boolean isSentToPropagatedErrorChannel(
+            TSNode closureBody, TSNode enclosingFn, String errVar, Set<String> errChannels, byte[] utf8) {
+        if (errChannels.isEmpty() || enclosingFn == null) return false;
+        String closureText = slice(utf8, closureBody);
+        String fnText = slice(utf8, enclosingFn);
+        for (String ch : errChannels) {
+            boolean sendsErr = closureText.contains(ch + " <- " + errVar) || closureText.contains(ch + "<-" + errVar);
+            boolean recvsAndReturns = fnText.contains("<-" + ch)
+                    && (fnText.contains("return") || fnText.contains("!= nil"));
+            if (sendsErr && recvsAndReturns) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Optional<String> extractEnclosingNamedErrorReturn(TSNode node, byte[] utf8) {
+        TSNode cur = node;
+        while (cur != null && !cur.isNull()) {
+            String t = cur.getType();
+            if ("function_declaration".equals(t) || "method_declaration".equals(t)) {
+                TSNode result = cur.getChildByFieldName("result");
+                if (result != null && !result.isNull()) {
+                    String resText = slice(utf8, result).strip();
+                    // Look for `(..., err error)` named result
+                    if (resText.startsWith("(") && resText.endsWith(")")) {
+                        resText = resText.substring(1, resText.length() - 1).strip();
+                    }
+                    List<String> parts = splitTopLevelComma(resText);
+                    if (!parts.isEmpty()) {
+                        String[] toks = parts.getLast().strip().split("\\s+");
+                        if (toks.length == 2 && "error".equals(toks[1])) {
+                            return Optional.of(toks[0]);
+                        }
+                    }
+                }
+                return Optional.empty();
+            }
+            cur = cur.getParent();
+        }
+        return Optional.empty();
+    }
+
+    private static boolean hasNonNilAssignmentBefore(TSNode block, TSNode retNode, String namedErr, byte[] utf8) {
+        int count = block.getNamedChildCount();
+        for (int i = 0; i < count; i++) {
+            TSNode st = block.getNamedChild(i);
+            if (st.getStartByte() >= retNode.getStartByte()) break;
+            String stText = slice(utf8, st).strip();
+            if (stText.startsWith(namedErr + " =") && !stText.endsWith("nil")) {
+                return true;
+            }
+        }
+        // Also check enclosing function's defer statements mutating namedErr
+        TSNode fnBody = findEnclosingFunctionBody(block);
+        if (fnBody != null) {
+            var defers = new ArrayList<TSNode>();
+            collectNodesByType(fnBody, "defer_statement", defers);
+            for (TSNode df : defers) {
+                String dfText = slice(utf8, df);
+                if (dfText.contains(namedErr + " =") && !dfText.contains(namedErr + " = nil")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean isInsidePrunedConstantBranchGo(TSNode node, TSNode stopAt, byte[] utf8) {
+        TSNode cur = node;
+        while (cur != null && !cur.isNull() && cur.getStartByte() >= stopAt.getStartByte()) {
+            TSNode parent = cur.getParent();
+            if (parent == null || parent.isNull()) break;
+            if ("if_statement".equals(parent.getType())) {
+                TSNode cond = parent.getChildByFieldName("condition");
+                TSNode cons = parent.getChildByFieldName("consequence");
+                TSNode alt = parent.getChildByFieldName("alternative");
+                String condText = (cond != null && !cond.isNull()) ? slice(utf8, cond).strip() : "";
+                if ("false".equals(condText) && cons != null && isDescendant(cur, cons)) {
+                    return true;
+                }
+                if ("true".equals(condText) && alt != null && isDescendant(cur, alt)) {
+                    return true;
+                }
+            }
+            if (parent.getStartByte() == stopAt.getStartByte() && parent.getEndByte() == stopAt.getEndByte()) {
+                break;
+            }
+            cur = parent;
+        }
+        return false;
     }
 
     private static Set<String> detectConjunctionErrorVars(TSNode body, byte[] utf8) {

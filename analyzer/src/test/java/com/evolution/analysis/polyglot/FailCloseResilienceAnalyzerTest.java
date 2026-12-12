@@ -496,4 +496,26 @@ class FailCloseResilienceAnalyzerTest {
                 .orElse(true),
                 "Explicit :/health vs :/checkout endpoint mismatch must never join across svc-b");
     }
+
+    @Test
+    void nonTransparentControllerAndInRepoExceptionHierarchyBehaveFailClosedAndAccurate() {
+        var nodes = new TreeMap<String, CallNode>();
+        nodes.put("ctrl", new CallNode("ctrl", "OrderController.create", "SPRING_CONTROLLER", "orders", "src/OrderController.java", 10, 20, true));
+        nodes.put("ob", new CallNode("ob", "payment-svc", "SERVICE", "payment", "src/Payment.java", 1, 5, false));
+
+        var report = FailCloseResilienceAnalyzer.analyzeCallGraph(
+                ContentDigest.sha256Utf8("ctrl-non-transparent"),
+                sampleContext(),
+                new CallGraph(nodes, List.of(new CallEdge("ctrl", "ob", "CALLS_SERVICE"))),
+                Map.of(),
+                AnalysisConfig.defaults());
+        PathVerdict pv = report.pathVerdicts().values().iterator().next();
+        assertEquals(ResilienceVerdict.UNKNOWN, pv.verdict(),
+                "SPRING_CONTROLLER without summary must be UNKNOWN (non-transparent)");
+
+        var ancestors = Map.of("GatewayTimeoutCustomException", Set.of("HttpServerErrorException"));
+        assertTrue(FailCloseResilienceAnalyzer.exceptionMatches("HttpStatusCodeException", "HttpClientErrorException"));
+        assertTrue(FailCloseResilienceAnalyzer.exceptionMatches("RestClientResponseException", "HttpServerErrorException"));
+        assertTrue(FailCloseResilienceAnalyzer.exceptionMatches("RuntimeException", "GatewayTimeoutCustomException", ancestors));
+    }
 }

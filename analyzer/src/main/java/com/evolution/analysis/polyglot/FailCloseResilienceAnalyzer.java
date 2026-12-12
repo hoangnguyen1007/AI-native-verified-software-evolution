@@ -234,7 +234,6 @@ public final class FailCloseResilienceAnalyzer {
             "BEAN_PRODUCER",
             "INJECTION_POINT",
             "INJECTION_USE",
-            "SPRING_CONTROLLER",
             "SERVICE_ENDPOINT_REFERENCE",
             "RPC_SOURCE_REFERENCE"
     );
@@ -708,13 +707,30 @@ public final class FailCloseResilienceAnalyzer {
         Objects.requireNonNull(graph, "graph");
         Objects.requireNonNull(config, "config");
         CallGraph callGraph = extractCallGraph(graph);
+        return analyze(graph, callGraph, summariesByMethod, config);
+    }
+
+    /**
+     * Composes intra-method error summaries backwards over a pre-extracted {@link CallGraph}
+     * together with in-repo exception inheritance metadata from {@code graph}.
+     */
+    public static ResilienceReport analyze(
+            KnowledgeGraph graph,
+            CallGraph callGraph,
+            Map<String, List<MethodErrorSummary>> summariesByMethod,
+            AnalysisConfig config) {
+        Objects.requireNonNull(graph, "graph");
+        Objects.requireNonNull(callGraph, "callGraph");
+        Objects.requireNonNull(config, "config");
         EvidenceContext evidenceContext = EvidenceContext.forSnapshot(graph.snapshot());
+        Map<String, Set<String>> exceptionAncestors = extractExceptionAncestors(graph);
         return analyzeCallGraph(
                 graph.identity(),
                 evidenceContext,
                 callGraph,
                 summariesByMethod == null ? Map.of() : summariesByMethod,
-                config);
+                config,
+                exceptionAncestors);
     }
 
     /**
@@ -727,6 +743,16 @@ public final class FailCloseResilienceAnalyzer {
             CallGraph callGraph,
             Map<String, List<MethodErrorSummary>> summariesByMethod,
             AnalysisConfig config) {
+        return analyzeCallGraph(graphDigest, evidenceContext, callGraph, summariesByMethod, config, Map.of());
+    }
+
+    private static ResilienceReport analyzeCallGraph(
+            ContentDigest graphDigest,
+            EvidenceContext evidenceContext,
+            CallGraph callGraph,
+            Map<String, List<MethodErrorSummary>> summariesByMethod,
+            AnalysisConfig config,
+            Map<String, Set<String>> exceptionAncestors) {
         Objects.requireNonNull(graphDigest, "graphDigest");
         Objects.requireNonNull(evidenceContext, "evidenceContext");
         Objects.requireNonNull(callGraph, "callGraph");
@@ -808,6 +834,7 @@ public final class FailCloseResilienceAnalyzer {
                     config,
                     graphDigest,
                     evidenceContext,
+                    exceptionAncestors == null ? Map.of() : exceptionAncestors,
                     visitedStates,
                     finalDedupMap,
                     gaps,
@@ -908,12 +935,9 @@ public final class FailCloseResilienceAnalyzer {
         int boundedMaxHops = Math.max(1, Math.min(32, maxHops <= 0 ? DEFAULT_TRANSITIVE_MAX_HOPS : maxHops));
         var retryMap = retryAttemptsByPairOrService == null ? Map.<String, Integer>of() : retryAttemptsByPairOrService;
 
-        var forwardReach = callGraph == null
-                ? Map.<String, Set<String>>of()
-                : buildForwardReachability(callGraph);
-
         var hopsByFromService = new TreeMap<String, List<FailCloseHop>>();
         var allHops = new ArrayList<FailCloseHop>();
+        var seedNodeIds = new HashSet<String>();
         for (var entry : singleHopReport.pairSummaries().entrySet()) {
             PairSummary ps = entry.getValue();
             if (ps.aggregateVerdict() != ResilienceVerdict.FAIL_CLOSE
@@ -928,8 +952,14 @@ public final class FailCloseResilienceAnalyzer {
             int retries = resolveHopRetries(entry.getKey(), fromSvc, toSvc, retryMap);
             var hop = new FailCloseHop(entry.getKey(), ps, fromSvc, toSvc, retries);
             allHops.add(hop);
+            if (!ps.outboundId().isEmpty()) {
+                seedNodeIds.add(ps.outboundId());
+            }
             hopsByFromService.computeIfAbsent(fromSvc, ignored -> new ArrayList<>()).add(hop);
         }
+        var forwardReach = callGraph == null
+                ? Map.<String, Set<String>>of()
+                : buildForwardReachability(callGraph, seedNodeIds);
         for (var list : hopsByFromService.values()) {
             list.sort(Comparator.comparing(FailCloseHop::pairKey));
         }
@@ -1144,13 +1174,21 @@ public final class FailCloseResilienceAnalyzer {
         return Optional.of(Boolean.FALSE);
     }
 
-    private static Map<String, Set<String>> buildForwardReachability(CallGraph callGraph) {
+    private static Map<String, Set<String>> buildForwardReachability(CallGraph callGraph, Set<String> seedNodeIds) {
+        if (seedNodeIds.isEmpty()) {
+            return Map.of();
+        }
         var adj = new HashMap<String, List<String>>();
         for (CallEdge edge : callGraph.edges()) {
+            String kind = edge.edgeKind();
+            if ("graph.contains".equals(kind) || "graph.declares".equals(kind) || "graph.depends-on".equals(kind)) {
+                continue;
+            }
             adj.computeIfAbsent(edge.sourceId(), ignored -> new ArrayList<>()).add(edge.targetId());
         }
         var reach = new HashMap<String, Set<String>>();
-        for (String start : adj.keySet()) {
+        for (String start : seedNodeIds) {
+            if (!adj.containsKey(start)) continue;
             var seen = new HashSet<String>();
             var queue = new ArrayDeque<String>();
             for (String n : adj.getOrDefault(start, List.of())) {
@@ -1292,7 +1330,8 @@ public final class FailCloseResilienceAnalyzer {
             ErrorState downstream,
             CallNode caller,
             CallNode callee,
-            SummaryLookup lookup) {
+            SummaryLookup lookup,
+            Map<String, Set<String>> exceptionAncestors) {
         if (downstream.disposition() == PropagationDisposition.SUPPRESSED_FAIL_OPEN) {
             return downstream;
         }
@@ -1316,7 +1355,7 @@ public final class FailCloseResilienceAnalyzer {
 
         if (callerSummary.disposition() == PropagationDisposition.SUPPRESSED_FAIL_OPEN
                 && !callerSummary.opaqueHandler()) {
-            if (catchesOrSuppressesAll(callerSummary, downstream.exceptions())) {
+            if (catchesOrSuppressesAll(callerSummary, downstream.exceptions(), exceptionAncestors)) {
                 var mergedTransforms = new ArrayList<ExceptionTransformation>(downstream.transformations());
                 mergedTransforms.addAll(callerSummary.transformations());
                 return new ErrorState(
@@ -1353,7 +1392,7 @@ public final class FailCloseResilienceAnalyzer {
                 mergedTransforms.add(tr);
                 boolean matched = false;
                 for (String ex : List.copyOf(nextExceptions)) {
-                    if (exceptionMatches(tr.sourceException(), ex)) {
+                    if (exceptionMatches(tr.sourceException(), ex, exceptionAncestors)) {
                         nextExceptions.remove(ex);
                         nextExceptions.add(tr.targetException());
                         matched = true;
@@ -1373,7 +1412,10 @@ public final class FailCloseResilienceAnalyzer {
                 Optional.empty());
     }
 
-    private static boolean catchesOrSuppressesAll(MethodErrorSummary callerSummary, Set<String> activeExceptions) {
+    private static boolean catchesOrSuppressesAll(
+            MethodErrorSummary callerSummary,
+            Set<String> activeExceptions,
+            Map<String, Set<String>> exceptionAncestors) {
         if (callerSummary.fallbackMechanism().isPresent()) {
             String fb = callerSummary.fallbackMechanism().get();
             if (fb.startsWith("CIRCUIT_BREAKER_FALLBACK")
@@ -1394,7 +1436,7 @@ public final class FailCloseResilienceAnalyzer {
         for (String active : activeExceptions) {
             boolean caught = false;
             for (String base : callerSummary.baseExceptions()) {
-                if (exceptionMatches(base, active)) {
+                if (exceptionMatches(base, active, exceptionAncestors)) {
                     caught = true;
                     break;
                 }
@@ -1407,9 +1449,43 @@ public final class FailCloseResilienceAnalyzer {
     }
 
     public static boolean exceptionMatches(String catchType, String thrownType) {
+        return exceptionMatches(catchType, thrownType, Map.of());
+    }
+
+    public static boolean exceptionMatches(
+            String catchType,
+            String thrownType,
+            Map<String, Set<String>> exceptionAncestors) {
         if (catchType == null || thrownType == null) return false;
         String c = simpleTypeName(catchType);
         String t = simpleTypeName(thrownType);
+        if (builtinExceptionMatches(c, t)) {
+            return true;
+        }
+        if (exceptionAncestors == null || exceptionAncestors.isEmpty()) {
+            return false;
+        }
+        var visited = new HashSet<String>();
+        var queue = new ArrayDeque<String>();
+        visited.add(t);
+        queue.add(t);
+        int hops = 0;
+        while (!queue.isEmpty() && hops++ < 32) {
+            String cur = queue.poll();
+            for (String parent : exceptionAncestors.getOrDefault(cur, Set.of())) {
+                String pSimple = simpleTypeName(parent);
+                if (builtinExceptionMatches(c, pSimple)) {
+                    return true;
+                }
+                if (visited.add(pSimple)) {
+                    queue.add(pSimple);
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean builtinExceptionMatches(String c, String t) {
         if (c.equals(t) || c.equals("*") || c.equals("Throwable") || c.equals("error")) {
             return true;
         }
@@ -1419,7 +1495,10 @@ public final class FailCloseResilienceAnalyzer {
         if (c.equals("RuntimeException")) {
             return t.endsWith("RuntimeException")
                     || t.equals("RestClientException")
+                    || t.equals("RestClientResponseException")
                     || t.equals("HttpStatusCodeException")
+                    || t.equals("HttpClientErrorException")
+                    || t.equals("HttpServerErrorException")
                     || t.equals("ResourceAccessException")
                     || t.equals("WebClientException")
                     || t.equals("WebClientResponseException")
@@ -1431,16 +1510,34 @@ public final class FailCloseResilienceAnalyzer {
                     || t.equals("IllegalStateException")
                     || t.equals("IllegalArgumentException")
                     || t.equals("NullPointerException")
-                    || t.equals("CompletionException");
+                    || t.equals("CompletionException")
+                    || t.equals("CallNotPermittedException")
+                    || t.equals("DataAccessException")
+                    || t.equals("TransientDataAccessException")
+                    || t.equals("DataIntegrityViolationException")
+                    || t.equals("ConstraintViolationException")
+                    || t.equals("BadCredentialsException")
+                    || t.equals("AccessDeniedException");
         }
         if (c.equals("IOException")) {
             return t.equals("IOException") || t.endsWith("IOException")
                     || t.equals("HttpConnectTimeoutException") || t.equals("SocketTimeoutException")
                     || t.equals("ConnectException") || t.equals("RetryableException");
         }
+        if (c.equals("RestClientResponseException")) {
+            return t.equals("HttpStatusCodeException")
+                    || t.equals("HttpClientErrorException")
+                    || t.equals("HttpServerErrorException");
+        }
+        if (c.equals("HttpStatusCodeException")) {
+            return t.equals("HttpClientErrorException") || t.equals("HttpServerErrorException");
+        }
         if (c.equals("RestClientException")) {
-            return t.equals("HttpStatusCodeException") || t.equals("ResourceAccessException")
-                    || t.equals("HttpClientErrorException") || t.equals("HttpServerErrorException");
+            return t.equals("RestClientResponseException")
+                    || t.equals("HttpStatusCodeException")
+                    || t.equals("ResourceAccessException")
+                    || t.equals("HttpClientErrorException")
+                    || t.equals("HttpServerErrorException");
         }
         if (c.equals("WebClientException")) {
             return t.equals("WebClientResponseException") || t.equals("WebClientRequestException");
@@ -1449,6 +1546,43 @@ public final class FailCloseResilienceAnalyzer {
             return t.equals("RetryableException") || t.startsWith("FeignException");
         }
         return false;
+    }
+
+    private static Map<String, Set<String>> extractExceptionAncestors(KnowledgeGraph graph) {
+        var evidenceCache = new HashMap<ContentDigest, Map<String, Object>>();
+        var nodeNames = new HashMap<String, String>();
+        for (var node : graph.nodes()) {
+            for (var ref : node.evidence()) {
+                var ev = graph.evidence(ref).orElse(null);
+                if (ev == null) continue;
+                var payload = parseEvidence(ev, evidenceCache);
+                String qn = firstNonEmpty(optString(payload, "qualifiedName"),
+                        optString(payload, "label"), optString(payload, "name"));
+                if (!qn.isEmpty()) {
+                    nodeNames.putIfAbsent(node.identity(), simpleTypeName(qn));
+                    break;
+                }
+            }
+        }
+        var ancestors = new HashMap<String, Set<String>>();
+        for (var edge : graph.edges()) {
+            String kind = edge.kind();
+            if (!"syntax.inherits-declaration".equals(kind)
+                    && !"EXTENDS".equals(kind)
+                    && !"graph.extends".equals(kind)
+                    && !"java.extends".equals(kind)) {
+                continue;
+            }
+            String child = nodeNames.getOrDefault(edge.source(), simpleTypeName(edge.source()));
+            if (child.isEmpty()) continue;
+            for (String targetId : edge.target().identities()) {
+                String parent = nodeNames.getOrDefault(targetId, simpleTypeName(targetId));
+                if (!parent.isEmpty() && !parent.equals(child)) {
+                    ancestors.computeIfAbsent(child, ignored -> new LinkedHashSet<>()).add(parent);
+                }
+            }
+        }
+        return ancestors;
     }
 
     private static String simpleTypeName(String raw) {
@@ -1471,6 +1605,7 @@ public final class FailCloseResilienceAnalyzer {
             AnalysisConfig config,
             ContentDigest graphDigest,
             EvidenceContext evidenceContext,
+            Map<String, Set<String>> exceptionAncestors,
             Set<StepDedupKey> visitedStates,
             Map<FinalXorKey, PathVerdict> finalDedupMap,
             Set<CapabilityGapRecord> gaps,
@@ -1522,7 +1657,7 @@ public final class FailCloseResilienceAnalyzer {
             }
             explored++;
 
-            ErrorState nextState = composeBackwardStep(state, callerNode, current, lookup);
+            ErrorState nextState = composeBackwardStep(state, callerNode, current, lookup, exceptionAncestors);
             if (nextState.opaque() && !state.opaque()) {
                 String rawReason = nextState.opaqueReason().orElse(GAP_REASON_HANDLER_OPAQUE);
                 String reasonCode = GAP_REASON_MISSING_CALLER_ERROR_SUMMARY.equals(rawReason)
@@ -1555,6 +1690,7 @@ public final class FailCloseResilienceAnalyzer {
                     config,
                     graphDigest,
                     evidenceContext,
+                    exceptionAncestors == null ? Map.of() : exceptionAncestors,
                     visitedStates,
                     finalDedupMap,
                     gaps,
@@ -1901,12 +2037,28 @@ public final class FailCloseResilienceAnalyzer {
                 return Optional.empty();
             }
             // Deterministic candidate order (I2) before prioritized specificity matching
-            candidates.sort(Comparator.comparing(MethodErrorSummary::callsiteId)
+            candidates.sort(Comparator.comparingInt(MethodErrorSummary::line)
+                    .thenComparing(MethodErrorSummary::callsiteId)
                     .thenComparing(MethodErrorSummary::targetCall));
             String tgtLabel = target.label().toLowerCase(Locale.ROOT);
             String tgtSvc = target.serviceName().toLowerCase(Locale.ROOT);
             String tgtId = target.nodeId().toLowerCase(Locale.ROOT);
             String tgtSimple = simpleSymbol(target.label()).toLowerCase(Locale.ROOT);
+
+            // Pass 0: exact caller line span + exact target match
+            if (caller.startLine() > 0) {
+                int spanEnd = Math.max(caller.startLine(), caller.endLine());
+                for (MethodErrorSummary s : candidates) {
+                    if (s.line() >= caller.startLine() && s.line() <= spanEnd) {
+                        String tc = s.targetCall().toLowerCase(Locale.ROOT).strip();
+                        if (!tc.isEmpty() && (tc.equals(tgtLabel)
+                                || (!tgtSvc.isEmpty() && tc.equals(tgtSvc))
+                                || (!tgtId.isEmpty() && tc.equals(tgtId)))) {
+                            return Optional.of(s);
+                        }
+                    }
+                }
+            }
 
             // Pass 1: exact target call, service-name, or node-ID match
             for (MethodErrorSummary s : candidates) {
@@ -1956,7 +2108,8 @@ public final class FailCloseResilienceAnalyzer {
         }
 
         private static final Set<String> GENERIC_CALL_TOKENS = Set.of(
-                "api", "svc", "service", "client", "endpoint", "call", "invoke", "request", "fetch", "rpc", "http", "grpc"
+                "api", "svc", "service", "client", "endpoint", "call", "invoke", "request", "fetch", "rpc", "http", "grpc",
+                "rest", "web", "proxy", "stub", "gateway", "adapter", "helper", "handler", "manager", "worker", "impl"
         );
 
         private static Set<String> meaningfulTokens(String... inputs) {
@@ -1997,7 +2150,7 @@ public final class FailCloseResilienceAnalyzer {
                     if (a.equals(b)) {
                         return true;
                     }
-                    if (a.length() >= 3 && b.length() >= 3 && (b.startsWith(a) || a.startsWith(b))) {
+                    if (a.length() >= 5 && b.length() >= 5 && (b.startsWith(a) || a.startsWith(b))) {
                         return true;
                     }
                 }

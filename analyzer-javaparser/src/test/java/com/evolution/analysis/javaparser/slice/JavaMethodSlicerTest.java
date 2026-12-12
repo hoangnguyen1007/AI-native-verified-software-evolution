@@ -2,6 +2,7 @@ package com.evolution.analysis.javaparser.slice;
 
 import com.evolution.analysis.contract.semantic.TrustTier;
 import com.evolution.analysis.contract.serialization.CanonicalJson;
+import com.evolution.analysis.polyglot.FailCloseResilienceAnalyzer;
 import com.evolution.analysis.query.trace.MethodSliceResult;
 import com.evolution.analysis.query.trace.MethodSliceResult.SliceDirection;
 import com.evolution.analysis.query.trace.MethodSliceResult.SliceStatement;
@@ -205,5 +206,47 @@ class JavaMethodSlicerTest {
         assertTrue(truncated.truncated());
         assertEquals(2, truncated.statements().size());
         assertTrue(truncated.limitations().stream().anyMatch(l -> l.contains("truncated")));
+    }
+
+    @Test
+    void missingCircuitBreakerFallbackIsOpaqueNonFeignInfraClientIsExcludedAndSccpPrunesDeadIfFalse() {
+        String source = """
+                package com.acme.res;
+                import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+                import org.springframework.web.bind.annotation.ExceptionHandler;
+                import org.springframework.web.bind.annotation.ResponseStatus;
+                import org.springframework.web.bind.annotation.RestControllerAdvice;
+                import org.springframework.http.HttpStatus;
+
+                public class ResilienceChecks {
+                    private RedisClient redisClient;
+
+                    @CircuitBreaker(name = "cb", fallbackMethod = "missingFallback")
+                    public String missingFallbackMethod(HttpClient netClient) {
+                        if (false) {
+                            netClient.send(null, null);
+                        }
+                        redisClient.get("k");
+                        return netClient.send(null, null);
+                    }
+                }
+
+                @RestControllerAdvice
+                class GlobalAdvice {
+                    @ExceptionHandler(IllegalStateException.class)
+                    @ResponseStatus(HttpStatus.INTERNAL_SERVER_ERROR)
+                    public String onErr() { return "err"; }
+                }
+                """;
+        var summaries = JavaMethodSlicer.summarizeErrorPropagation("src/ResilienceChecks.java", source);
+        var cbMissing = summaries.stream()
+                .filter(s -> s.methodId().contains("missingFallbackMethod"))
+                .toList();
+        // redisClient is excluded as non-Feign infra client; dead if(false) call is pruned; only netClient.send remains!
+        assertEquals(1, cbMissing.size(), "Expected only reachable HttpClient call, got: " + cbMissing);
+        assertEquals(FailCloseResilienceAnalyzer.PropagationDisposition.UNKNOWN_OPAQUE, cbMissing.getFirst().disposition(),
+                "Unresolved @CircuitBreaker fallbackMethod must be UNKNOWN_OPAQUE (fail-closed)");
+        assertTrue(summaries.stream().anyMatch(s -> "SPRING_CONTROLLER_ADVICE".equals(s.callProtocol())),
+                "Expected @RestControllerAdvice @ExceptionHandler summary");
     }
 }

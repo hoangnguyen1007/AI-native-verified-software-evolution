@@ -1408,11 +1408,13 @@ public final class JavaMethodSlicer {
         boolean importsFeign = imports.stream().anyMatch(i -> i.contains("openfeign") || i.startsWith("feign."));
         boolean importsGrpc = imports.stream().anyMatch(i -> i.startsWith("io.grpc."));
 
-        // Index all methods declared in this compilation unit for local fallback/handler inspection
+        // Index all methods & constants declared in this compilation unit for local fallback/handler inspection
         var methodsByName = new HashMap<String, List<MethodDeclaration>>();
         for (MethodDeclaration md : cu.findAll(MethodDeclaration.class)) {
             methodsByName.computeIfAbsent(md.getNameAsString(), k -> new ArrayList<>()).add(md);
         }
+        Map<String, String> classStringConstants = collectClassStringConstants(cu);
+        Map<String, Boolean> responseStatus5xxByExType = collectResponseStatus5xxExceptions(cu);
 
         var summaries = new ArrayList<MethodErrorSummary>();
         for (MethodDeclaration md : cu.findAll(MethodDeclaration.class)) {
@@ -1423,7 +1425,11 @@ public final class JavaMethodSlicer {
                 continue;
             }
             summarizeJavaMethod(
-                    safePath, md, importsFeign, importsGrpc, methodsByName, includeInternalCalls, summaries);
+                    safePath, md, importsFeign, importsGrpc, methodsByName,
+                    classStringConstants, responseStatus5xxByExType, includeInternalCalls, summaries);
+        }
+        if (safeSig.isEmpty()) {
+            extractAdviceAndErrorDecoderSummaries(safePath, cu, methodsByName, responseStatus5xxByExType, summaries);
         }
 
         summaries.sort(Comparator.comparingInt(MethodErrorSummary::line)
@@ -1447,6 +1453,8 @@ public final class JavaMethodSlicer {
             boolean importsFeign,
             boolean importsGrpc,
             Map<String, List<MethodDeclaration>> methodsByName,
+            Map<String, String> classStringConstants,
+            Map<String, Boolean> responseStatus5xxByExType,
             boolean includeInternalCalls,
             List<MethodErrorSummary> out) {
         BlockStmt body = md.getBody().orElseThrow();
@@ -1456,8 +1464,9 @@ public final class JavaMethodSlicer {
         String methodId = (ownerClass.isEmpty() ? path + "#" : path + "#" + ownerClass + ".")
                 + md.getSignature().asString();
 
-        // Build CFG/DFG/CDG over method body to support reaching-def & exit-path checks
+        // Build CFG/DFG/CDG over method body + simple constant booleans for dead-branch SCCP pruning
         Set<String> enclosingFields = collectEnclosingFields(md);
+        Map<String, Boolean> constBooleans = collectConstantBooleans(body);
         Set<String> paramNames = new LinkedHashSet<>();
         var varTypes = new HashMap<String, String>();
         var varAnnotations = new HashMap<String, Set<String>>();
@@ -1470,15 +1479,19 @@ public final class JavaMethodSlicer {
         Map<Integer, Set<Integer>> dataDeps = graphBuilder.computeDataDependencies();
 
         // Verify counterfactual D1.3 (at least one normal Ok return path exists when error branch not taken)
-        boolean counterfactualOk = hasCounterfactualNormalOkPath(md, body);
+        boolean counterfactualOk = hasCounterfactualNormalOkPath(md, body, constBooleans);
 
         // Check method-level @CircuitBreaker / @Retry / @Bulkhead / @TimeLimiter fallbackMethod annotations
-        Optional<ResilienceFallbackInfo> resilienceFallback = detectResilienceAnnotationFallback(md, methodsByName);
+        Optional<ResilienceFallbackInfo> resilienceFallback = detectResilienceAnnotationFallback(
+                md, methodsByName, classStringConstants);
 
-        // Detect outbound RPC/HTTP calls (plus optional internal calls)
+        // Detect outbound RPC/HTTP calls (plus optional internal calls) ignoring statically unreachable constant branches
         var detectedCalls = new ArrayList<JavaOutboundCall>();
         var visitedWebClientRoots = new HashSet<Integer>();
         for (MethodCallExpr call : body.findAll(MethodCallExpr.class)) {
+            if (isInsidePrunedConstantBranch(call, body, constBooleans)) {
+                continue;
+            }
             Optional<JavaOutboundCall> classified = classifyJavaCall(
                     call, varTypes, varAnnotations, importsFeign, importsGrpc, includeInternalCalls, visitedWebClientRoots);
             classified.ifPresent(detectedCalls::add);
@@ -1502,7 +1515,9 @@ public final class JavaMethodSlicer {
                     dataDeps,
                     counterfactualOk,
                     resilienceFallback,
-                    methodsByName);
+                    methodsByName,
+                    constBooleans,
+                    responseStatus5xxByExType);
             out.add(summary);
         }
     }
@@ -1517,21 +1532,22 @@ public final class JavaMethodSlicer {
 
     private static Optional<ResilienceFallbackInfo> detectResilienceAnnotationFallback(
             MethodDeclaration md,
-            Map<String, List<MethodDeclaration>> methodsByName) {
+            Map<String, List<MethodDeclaration>> methodsByName,
+            Map<String, String> classStringConstants) {
         for (AnnotationExpr ann : md.getAnnotations()) {
             String annName = ann.getName().getIdentifier();
             if (!Set.of("CircuitBreaker", "Retry", "Bulkhead", "TimeLimiter", "HystrixCommand").contains(annName)) {
                 continue;
             }
-            Optional<String> fbNameOpt = extractAnnotationStringAttr(ann, "fallbackMethod");
+            Optional<String> fbNameOpt = extractAnnotationStringAttr(ann, "fallbackMethod", classStringConstants);
             if (fbNameOpt.isEmpty()) continue;
             String fbName = fbNameOpt.get();
             List<MethodDeclaration> fbDecls = methodsByName.getOrDefault(fbName, List.of());
             if (fbDecls.isEmpty()) {
-                // Declared Resilience4j fallback (e.g. inherited or external stub) -> fail-open fallback
-                return Optional.of(new ResilienceFallbackInfo(annName, fbName, false, false, Optional.empty()));
+                // Unresolved fallback declaration (e.g. external superclass or typo) -> UNKNOWN_OPAQUE (fail-closed)
+                return Optional.of(new ResilienceFallbackInfo(annName, fbName, false, true, Optional.empty()));
             }
-            MethodDeclaration fbMethod = fbDecls.getFirst();
+            MethodDeclaration fbMethod = selectBestFallbackOverload(md, fbDecls);
             if (fbMethod.getBody().isEmpty()) {
                 return Optional.of(new ResilienceFallbackInfo(annName, fbName, false, true, Optional.empty()));
             }
@@ -1542,17 +1558,58 @@ public final class JavaMethodSlicer {
                         annName, fbName, true, false,
                         Optional.of(new ExceptionTransformation("Throwable", targetEx, annName.toUpperCase(Locale.ROOT) + "_FALLBACK_ERROR"))));
             }
+            var fbErrParams = new HashSet<String>();
+            for (Parameter p : fbMethod.getParameters()) {
+                String pType = p.getType().asString();
+                if (pType.endsWith("Throwable") || pType.endsWith("Exception") || p.getNameAsString().contains("err") || p.getNameAsString().equals("ex") || p.getNameAsString().equals("t")) {
+                    fbErrParams.add(p.getNameAsString());
+                }
+            }
+            if (!fbErrParams.isEmpty() && containsOpaqueHandlerCall(fbBody, fbErrParams, methodsByName)) {
+                return Optional.of(new ResilienceFallbackInfo(annName, fbName, false, true, Optional.empty()));
+            }
             return Optional.of(new ResilienceFallbackInfo(annName, fbName, false, false, Optional.empty()));
         }
         return Optional.empty();
     }
 
-    private static Optional<String> extractAnnotationStringAttr(AnnotationExpr ann, String attrName) {
+    private static MethodDeclaration selectBestFallbackOverload(MethodDeclaration primary, List<MethodDeclaration> candidates) {
+        if (candidates.size() == 1) {
+            return candidates.getFirst();
+        }
+        int primaryParams = primary.getParameters().size();
+        for (MethodDeclaration c : candidates) {
+            int cp = c.getParameters().size();
+            if (cp == primaryParams + 1 && cp > 0) {
+                String lastType = c.getParameter(cp - 1).getType().asString();
+                if (lastType.endsWith("Throwable") || lastType.endsWith("Exception")) {
+                    return c;
+                }
+            }
+        }
+        for (MethodDeclaration c : candidates) {
+            if (c.getParameters().size() == primaryParams) {
+                return c;
+            }
+        }
+        return candidates.getFirst();
+    }
+
+    private static Optional<String> extractAnnotationStringAttr(
+            AnnotationExpr ann, String attrName, Map<String, String> classStringConstants) {
         if (ann instanceof NormalAnnotationExpr normal) {
             for (MemberValuePair pair : normal.getPairs()) {
-                if (attrName.equals(pair.getNameAsString()) && pair.getValue() instanceof StringLiteralExpr lit) {
+                if (!attrName.equals(pair.getNameAsString())) continue;
+                Expression v = pair.getValue();
+                if (v instanceof StringLiteralExpr lit) {
                     String val = lit.getValue().strip();
                     if (!val.isEmpty()) return Optional.of(val);
+                } else if (v instanceof NameExpr ne) {
+                    String resolved = classStringConstants.get(ne.getNameAsString());
+                    if (resolved != null && !resolved.isBlank()) return Optional.of(resolved.strip());
+                } else if (v instanceof FieldAccessExpr fa) {
+                    String resolved = classStringConstants.get(fa.getNameAsString());
+                    if (resolved != null && !resolved.isBlank()) return Optional.of(resolved.strip());
                 }
             }
         }
@@ -1572,7 +1629,9 @@ public final class JavaMethodSlicer {
             Map<Integer, Set<Integer>> dataDeps,
             boolean counterfactualOk,
             Optional<ResilienceFallbackInfo> resilienceFallback,
-            Map<String, List<MethodDeclaration>> methodsByName) {
+            Map<String, List<MethodDeclaration>> methodsByName,
+            Map<String, Boolean> constBooleans,
+            Map<String, Boolean> responseStatus5xxByExType) {
 
         var activeExceptions = new TreeSet<String>(call.baseExceptions());
         var transformations = new ArrayList<ExceptionTransformation>();
@@ -1635,7 +1694,7 @@ public final class JavaMethodSlicer {
                     if (matched.isEmpty()) continue;
                     remainingAfterTry.removeAll(matched);
 
-                    CatchOutcome outcome = inspectCatchClause(cc, methodsByName);
+                    CatchOutcome outcome = inspectCatchClause(cc, methodsByName, constBooleans);
                     if (outcome.opaque()) {
                         opaque = true;
                         opaqueReason = "OPAQUE_CATCH_HANDLER:" + outcome.detail();
@@ -1644,10 +1703,18 @@ public final class JavaMethodSlicer {
                         newlyAdded.addAll(matched);
                     } else if (outcome.wrapsToException().isPresent()) {
                         String targetEx = outcome.wrapsToException().get();
-                        for (String srcEx : matched) {
-                            transformations.add(new ExceptionTransformation(srcEx, targetEx, "CATCH_WRAP_RETHROW"));
+                        String simpleTarget = targetEx.contains(".") ? targetEx.substring(targetEx.lastIndexOf('.') + 1) : targetEx;
+                        if (Boolean.TRUE.equals(responseStatus5xxByExType.get(simpleTarget))) {
+                            for (String srcEx : matched) {
+                                transformations.add(new ExceptionTransformation(srcEx, "HTTP_5XX", "CATCH_WRAP_RESPONSE_STATUS_5XX"));
+                            }
+                            newlyAdded.add("HTTP_5XX");
+                        } else {
+                            for (String srcEx : matched) {
+                                transformations.add(new ExceptionTransformation(srcEx, targetEx, "CATCH_WRAP_RETHROW"));
+                            }
+                            newlyAdded.add(targetEx);
                         }
-                        newlyAdded.add(targetEx);
                     } else if (outcome.returnsHttp5xx()) {
                         for (String srcEx : matched) {
                             transformations.add(new ExceptionTransformation(srcEx, "HTTP_5XX", "CATCH_HTTP_5XX_RETURN"));
@@ -1878,12 +1945,15 @@ public final class JavaMethodSlicer {
 
     private static CatchOutcome inspectCatchClause(
             CatchClause cc,
-            Map<String, List<MethodDeclaration>> methodsByName) {
+            Map<String, List<MethodDeclaration>> methodsByName,
+            Map<String, Boolean> constBooleans) {
         BlockStmt catchBody = cc.getBody();
         String catchVar = cc.getParameter().getNameAsString();
 
-        // 1. Check ThrowStmt inside catch body
-        List<ThrowStmt> throwsInCatch = catchBody.findAll(ThrowStmt.class);
+        // 1. Check reachable ThrowStmt inside catch body (pruning `if (false)` constant dead branches)
+        List<ThrowStmt> throwsInCatch = catchBody.findAll(ThrowStmt.class).stream()
+                .filter(ts -> !isInsidePrunedConstantBranch(ts, catchBody, constBooleans))
+                .toList();
         for (ThrowStmt ts : throwsInCatch) {
             Expression thrown = ts.getExpression();
             if (thrown instanceof NameExpr ne && ne.getNameAsString().equals(catchVar)) {
@@ -1949,8 +2019,9 @@ public final class JavaMethodSlicer {
         return false;
     }
 
-    private static boolean hasCounterfactualNormalOkPath(MethodDeclaration md, BlockStmt body) {
-        // Check if normal execution (excluding catch blocks) has at least one non-throwing, non-5xx return/exit.
+    private static boolean hasCounterfactualNormalOkPath(
+            MethodDeclaration md, BlockStmt body, Map<String, Boolean> constBooleans) {
+        // Check if normal execution (excluding catch blocks and pruned constant branches) has at least one non-throwing, non-5xx return/exit.
         var normalReturns = new ArrayList<ReturnStmt>();
         collectStatementsOutsideCatch(body, normalReturns, ReturnStmt.class);
 
@@ -1958,6 +2029,7 @@ public final class JavaMethodSlicer {
             // Void method: verify top-level body does not unconditionally throw or unconditionally send 5xx
             boolean topUnconditionalThrow = false;
             for (Statement s : body.getStatements()) {
+                if (isInsidePrunedConstantBranch(s, body, constBooleans)) continue;
                 if (s instanceof ThrowStmt) {
                     topUnconditionalThrow = true;
                     break;
@@ -1974,12 +2046,197 @@ public final class JavaMethodSlicer {
             return false;
         }
         for (ReturnStmt ret : normalReturns) {
+            if (isInsidePrunedConstantBranch(ret, body, constBooleans)) continue;
             if (ret.getExpression().isEmpty()) return true;
             if (!isHttp5xxExpression(ret.getExpression().get())) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static Map<String, Boolean> collectConstantBooleans(BlockStmt body) {
+        var consts = new HashMap<String, Boolean>();
+        var reassigned = new HashSet<String>();
+        for (AssignExpr ae : body.findAll(AssignExpr.class)) {
+            if (ae.getTarget() instanceof NameExpr ne) {
+                reassigned.add(ne.getNameAsString());
+            }
+        }
+        for (VariableDeclarator vd : body.findAll(VariableDeclarator.class)) {
+            String name = vd.getNameAsString();
+            if (!reassigned.contains(name) && vd.getInitializer().isPresent()) {
+                evalConstBool(vd.getInitializer().get(), Map.of()).ifPresent(v -> consts.put(name, v));
+            }
+        }
+        return consts;
+    }
+
+    private static Optional<Boolean> evalConstBool(Expression expr, Map<String, Boolean> consts) {
+        if (expr instanceof BooleanLiteralExpr ble) {
+            return Optional.of(ble.getValue());
+        }
+        if (expr instanceof EnclosedExpr enc) {
+            return evalConstBool(enc.getInner(), consts);
+        }
+        if (expr instanceof UnaryExpr ue && ue.getOperator() == UnaryExpr.Operator.LOGICAL_COMPLEMENT) {
+            return evalConstBool(ue.getExpression(), consts).map(b -> !b);
+        }
+        if (expr instanceof NameExpr ne) {
+            return Optional.ofNullable(consts.get(ne.getNameAsString()));
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isInsidePrunedConstantBranch(
+            Node node, Node stopAt, Map<String, Boolean> constBooleans) {
+        Node cur = node;
+        while (cur != null && cur != stopAt) {
+            Optional<Node> parentOpt = cur.getParentNode();
+            if (parentOpt.isEmpty()) break;
+            Node parent = parentOpt.get();
+            if (parent instanceof IfStmt ifStmt) {
+                Optional<Boolean> condVal = evalConstBool(ifStmt.getCondition(), constBooleans);
+                if (condVal.isPresent()) {
+                    if (Boolean.FALSE.equals(condVal.get()) && isDescendantOf(cur, ifStmt.getThenStmt())) {
+                        return true;
+                    }
+                    if (Boolean.TRUE.equals(condVal.get()) && ifStmt.getElseStmt().isPresent()
+                            && isDescendantOf(cur, ifStmt.getElseStmt().get())) {
+                        return true;
+                    }
+                }
+            }
+            cur = parent;
+        }
+        return false;
+    }
+
+    private static Map<String, String> collectClassStringConstants(CompilationUnit cu) {
+        var map = new HashMap<String, String>();
+        for (FieldDeclaration fd : cu.findAll(FieldDeclaration.class)) {
+            for (VariableDeclarator vd : fd.getVariables()) {
+                if (vd.getInitializer().isPresent() && vd.getInitializer().get() instanceof StringLiteralExpr lit) {
+                    map.putIfAbsent(vd.getNameAsString(), lit.getValue());
+                }
+            }
+        }
+        return map;
+    }
+
+    private static Map<String, Boolean> collectResponseStatus5xxExceptions(CompilationUnit cu) {
+        var map = new HashMap<String, Boolean>();
+        for (ClassOrInterfaceDeclaration cls : cu.findAll(ClassOrInterfaceDeclaration.class)) {
+            if (hasResponseStatus5xx(cls.getAnnotations())) {
+                map.put(cls.getNameAsString(), Boolean.TRUE);
+            }
+        }
+        return map;
+    }
+
+    private static boolean hasResponseStatus5xx(List<AnnotationExpr> anns) {
+        for (AnnotationExpr ann : anns) {
+            if (!"ResponseStatus".equals(ann.getName().getIdentifier())) continue;
+            String text = ann.toString();
+            for (String c : HTTP_5XX_STATUS_CONSTANTS) {
+                if (text.contains(c)) return true;
+            }
+            if (text.matches(".*\\b5\\d\\d\\b.*")) return true;
+        }
+        return false;
+    }
+
+    private static void extractAdviceAndErrorDecoderSummaries(
+            String path,
+            CompilationUnit cu,
+            Map<String, List<MethodDeclaration>> methodsByName,
+            Map<String, Boolean> responseStatus5xxByExType,
+            List<MethodErrorSummary> out) {
+        for (ClassOrInterfaceDeclaration cls : cu.findAll(ClassOrInterfaceDeclaration.class)) {
+            if (cls.isInterface()) continue;
+            String clsName = cls.getNameAsString();
+            boolean isAdvice = cls.getAnnotations().stream()
+                    .map(a -> a.getName().getIdentifier())
+                    .anyMatch(n -> "ControllerAdvice".equals(n) || "RestControllerAdvice".equals(n));
+            boolean isErrorDecoder = cls.getImplementedTypes().stream()
+                    .anyMatch(t -> t.getNameAsString().endsWith("ErrorDecoder"));
+            for (MethodDeclaration md : cls.getMethods()) {
+                if (md.getBody().isEmpty()) continue;
+                BlockStmt body = md.getBody().get();
+                int line = md.getBegin().map(p -> p.line).orElse(1);
+                int endLine = md.getEnd().map(p -> p.line).orElse(line);
+                if (isAdvice) {
+                    Optional<AnnotationExpr> ehOpt = md.getAnnotations().stream()
+                            .filter(a -> "ExceptionHandler".equals(a.getName().getIdentifier()))
+                            .findFirst();
+                    if (ehOpt.isPresent()) {
+                        var handled = extractExceptionHandlerTypes(ehOpt.get(), md);
+                        boolean returns5xx = hasResponseStatus5xx(md.getAnnotations()) || containsHttp5xx(body)
+                                || !body.findAll(ThrowStmt.class).isEmpty();
+                        String methodId = path + "#" + clsName + "." + md.getSignature().asString();
+                        String callsiteId = path + ":" + line + "#@ExceptionHandler." + String.join("|", handled);
+                        PropagationDisposition disp = returns5xx
+                                ? PropagationDisposition.PROPAGATES_ERROR
+                                : PropagationDisposition.SUPPRESSED_FAIL_OPEN;
+                        List<ExceptionTransformation> tr = returns5xx
+                                ? List.of(new ExceptionTransformation(
+                                        handled.isEmpty() ? "Exception" : handled.getFirst(),
+                                        "HTTP_5XX",
+                                        "CONTROLLER_ADVICE_5XX"))
+                                : List.of();
+                        out.add(new MethodErrorSummary(
+                                "java", methodId, callsiteId, path, line, endLine,
+                                md.getNameAsString(), "SPRING_CONTROLLER_ADVICE",
+                                Set.copyOf(handled), returns5xx ? Set.of("HTTP_5XX") : Set.of(),
+                                tr, disp, true, false, false, false,
+                                Optional.empty(),
+                                returns5xx ? Optional.empty() : Optional.of("CONTROLLER_ADVICE_HANDLER"),
+                                TrustTier.SOURCE_SYNTAX));
+                    }
+                }
+                if (isErrorDecoder && "decode".equals(md.getNameAsString())) {
+                    String thrownOrRet = extractFirstThrownOr5xx(body);
+                    boolean raises5xxOrThrows = !body.findAll(ThrowStmt.class).isEmpty() || containsHttp5xx(body)
+                            || !body.findAll(ReturnStmt.class).isEmpty();
+                    String methodId = path + "#" + clsName + "." + md.getSignature().asString();
+                    String callsiteId = path + ":" + line + "#ErrorDecoder.decode";
+                    PropagationDisposition disp = raises5xxOrThrows
+                            ? PropagationDisposition.PROPAGATES_ERROR
+                            : PropagationDisposition.SUPPRESSED_FAIL_OPEN;
+                    out.add(new MethodErrorSummary(
+                            "java", methodId, callsiteId, path, line, endLine,
+                            "ErrorDecoder.decode", "FEIGN_ERROR_DECODER",
+                            Set.of("FeignException"),
+                            raises5xxOrThrows ? Set.of(thrownOrRet) : Set.of(),
+                            raises5xxOrThrows
+                                    ? List.of(new ExceptionTransformation("FeignException", thrownOrRet, "FEIGN_ERROR_DECODER"))
+                                    : List.of(),
+                            disp, true, false, false, false,
+                            Optional.empty(),
+                            raises5xxOrThrows ? Optional.empty() : Optional.of("FEIGN_ERROR_DECODER_NULL"),
+                            TrustTier.SOURCE_SYNTAX));
+                }
+            }
+        }
+    }
+
+    private static List<String> extractExceptionHandlerTypes(AnnotationExpr ehAnn, MethodDeclaration md) {
+        var types = new ArrayList<String>();
+        for (ClassExpr ce : ehAnn.findAll(ClassExpr.class)) {
+            types.add(ce.getType().asString());
+        }
+        if (types.isEmpty()) {
+            for (Parameter p : md.getParameters()) {
+                String pt = p.getType().asString();
+                if (pt.endsWith("Exception") || pt.endsWith("Throwable")) {
+                    types.add(pt);
+                }
+            }
+        }
+        if (types.isEmpty()) {
+            types.add("Exception");
+        }
+        return types;
     }
 
     private static <T extends Statement> void collectStatementsOutsideCatch(Node root, List<T> out, Class<T> targetClass) {
@@ -2235,14 +2492,19 @@ public final class JavaMethodSlicer {
                     Set.of("StatusRuntimeException")));
         }
 
-        // 4. Feign Client
+        // 4. Feign Client (require @FeignClient, feign type, or feign import + domain *Client — exclude generic non-Feign clients)
         if (recvAnns.contains("FeignClient") || recvTypeLower.contains("feign")
-                || (importsFeign && (recvType.endsWith("Client") || recvLower.endsWith("client")))
-                || (recvType.endsWith("Client") && !recvType.contains("HttpClient") && !recvType.contains("WebClient"))
-                || (recvLower.endsWith("client") && !recvLower.contains("httpclient") && !recvLower.contains("webclient"))) {
+                || (importsFeign && isFeignCandidateClient(recvType, recvLower))) {
             return Optional.of(new JavaOutboundCall(
                     call, target, "FEIGN",
                     Set.of("FeignException", "RetryableException")));
+        }
+
+        // 4b. Unannotated domain RPC client interface/stub injected without Feign imports in caller class
+        if (isFeignCandidateClient(recvType, recvLower)) {
+            return Optional.of(new JavaOutboundCall(
+                    call, target, "RPC_CLIENT",
+                    Set.of("RuntimeException", "Exception")));
         }
 
         // 5. Generic HTTP Client (java.net.http.HttpClient, OkHttpClient, CloseableHttpClient)
@@ -2265,6 +2527,28 @@ public final class JavaMethodSlicer {
         }
 
         return Optional.empty();
+    }
+
+    private static final Set<String> NON_FEIGN_CLIENT_TYPES = Set.of(
+            "HttpClient", "CloseableHttpClient", "AsyncHttpClient", "OkHttpClient",
+            "WebClient", "RestClient", "RedisClient", "MongoClient", "S3Client",
+            "KafkaClient", "JdbcClient", "DiscoveryClient", "ElasticsearchClient",
+            "VaultClient", "DynamoDbClient", "GrpcClient"
+    );
+
+    private static boolean isFeignCandidateClient(String recvType, String recvLower) {
+        if (!recvType.isEmpty()) {
+            if (NON_FEIGN_CLIENT_TYPES.contains(recvType)) return false;
+            return recvType.endsWith("Client");
+        }
+        if (!recvLower.endsWith("client")) return false;
+        return !recvLower.contains("httpclient") && !recvLower.contains("webclient")
+                && !recvLower.contains("restclient") && !recvLower.contains("redisclient")
+                && !recvLower.contains("mongoclient") && !recvLower.contains("s3client")
+                && !recvLower.contains("kafkaclient") && !recvLower.contains("jdbcclient")
+                && !recvLower.contains("discoveryclient") && !recvLower.contains("elasticsearchclient")
+                && !recvLower.contains("vaultclient") && !recvLower.contains("dynamodbclient")
+                && !recvLower.contains("grpcclient");
     }
 
     private static String directReceiverName(Expression scope) {

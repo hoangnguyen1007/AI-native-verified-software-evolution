@@ -246,6 +246,46 @@ class FailCloseResilienceAnalyzerTest {
         assertEquals(ResilienceVerdict.FAIL_OPEN, alwaysFails.localVerdict());
     }
 
+    @Test
+    void goNamedReturnDeferChanErrorGoroutineAndNonRpcFilter() {
+        String goSrc = """
+                package worker
+                import "context"
+
+                func helperCompute(x int) int { return x + 1 }
+
+                func Process(ctx context.Context, rpcSvc BillingClient) (err error) {
+                    if false {
+                        _, _ = rpcSvc.DeadCall(ctx)
+                    }
+                    _ = helperCompute(42)
+                    defer func() {
+                        if err != nil {
+                            err = rpcSvc.Report(ctx)
+                        }
+                    }()
+                    ch := make(chan error, 1)
+                    go func() {
+                        _, e := rpcSvc.AsyncCharge(ctx)
+                        ch <- e
+                    }()
+                    if e2 := <-ch; e2 != nil {
+                        err = e2
+                        return
+                    }
+                    return nil
+                }
+                """;
+        var summaries = GoErrorPropagationSummarizer.summarizeErrorPropagation("services/worker/process.go", goSrc);
+        assertFalse(summaries.stream().anyMatch(s -> s.targetCall().contains("DeadCall")),
+                "if false branch must be pruned by SCCP");
+        assertFalse(summaries.stream().anyMatch(s -> s.targetCall().contains("helperCompute")),
+                "Local non-RPC helper without ctx must not be misclassified as GO_RPC");
+        assertTrue(summaries.stream().anyMatch(s -> s.targetCall().equals("rpcSvc.AsyncCharge")
+                        && s.disposition() == PropagationDisposition.PROPAGATES_ERROR),
+                "chan error propagation from goroutine must mark PROPAGATES_ERROR");
+    }
+
     private static MethodErrorSummary findByTarget(List<MethodErrorSummary> list, String target) {
         return list.stream()
                 .filter(s -> s.targetCall().equals(target))
