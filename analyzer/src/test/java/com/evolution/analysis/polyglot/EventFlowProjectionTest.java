@@ -230,6 +230,77 @@ class EventFlowProjectionTest {
         assertEquals(2, gapEvidence.size());
     }
 
+    @Test
+    void serviceScopedAmqpBeansHeadersGapAndStrictBrokerSuppression() throws Exception {
+        var store = GraphProjectionStore.memory();
+        String snapRoot = root;
+
+        // Broker infra node named "rabbit"
+        putNode(store, root, id("rabbit-broker"), "INFRA_COMPONENT", GraphEvidence.capture("architecture.infra-component",
+                Map.of("canonicalName", "rabbit", "service", "rabbit", "role", "message-broker", "image", "rabbitmq:3-management")));
+
+        // Service A declares queueA + bean named "queue" + header exchange binding
+        putNode(store, root, id("qa"), "SOURCE_AMQP_QUEUE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("svc-a/src/main/java/AmqpCfg.java"),
+                        "fact", Map.of("name", "\"queue-a\"", "recovered", false,
+                                "attributes", Map.of("beanName", "queue", "queueName", "queue-a"))))));
+        putNode(store, root, id("exa"), "SOURCE_AMQP_EXCHANGE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("svc-a/src/main/java/AmqpCfg.java"),
+                        "fact", Map.of("name", "\"ex-a\"", "recovered", false,
+                                "attributes", Map.of("beanName", "exchange", "exchangeName", "ex-a", "exchangeType", "TOPIC"))))));
+        putNode(store, root, id("bind-a"), "SOURCE_AMQP_BINDING", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("svc-a/src/main/java/AmqpCfg.java"),
+                        "fact", Map.of("name", "b", "recovered", false,
+                                "attributes", Map.of("queueBeanRef", "queue", "exchangeBeanRef", "exchange",
+                                        "routingKeyPattern", "order.*"))))));
+
+        // Service B also declares bean named "queue" -> must not collide with Service A
+        putNode(store, root, id("qb"), "SOURCE_AMQP_QUEUE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("svc-b/src/main/java/AmqpCfg.java"),
+                        "fact", Map.of("name", "\"queue-b\"", "recovered", false,
+                                "attributes", Map.of("beanName", "queue", "queueName", "queue-b"))))));
+        putNode(store, root, id("exb"), "SOURCE_AMQP_EXCHANGE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("svc-b/src/main/java/AmqpCfg.java"),
+                        "fact", Map.of("name", "\"ex-b\"", "recovered", false,
+                                "attributes", Map.of("beanName", "exchange", "exchangeName", "ex-b", "exchangeType", "HEADERS"))))));
+        putNode(store, root, id("bind-hdr"), "SOURCE_AMQP_BINDING", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("svc-b/src/main/java/AmqpCfg.java"),
+                        "fact", Map.of("name", "b2", "recovered", false,
+                                "attributes", Map.of("queueBeanRef", "queue", "exchangeBeanRef", "exchange",
+                                        "exchangeType", "HEADERS"))))));
+
+        // Producer with usesTemplateDefaults=true + config properties
+        putNode(store, root, id("cfg-ex"), "SOURCE_CONFIG_PROPERTY", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("svc-a/src/main/resources/application.yml"),
+                        "fact", Map.of("name", "spring.rabbitmq.template.exchange", "recovered", false,
+                                "attributes", Map.of("key", "spring.rabbitmq.template.exchange", "value", "ex-a"))))));
+        putNode(store, root, id("cfg-rk"), "SOURCE_CONFIG_PROPERTY", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("svc-a/src/main/resources/application.yml"),
+                        "fact", Map.of("name", "spring.rabbitmq.template.routing-key", "recovered", false,
+                                "attributes", Map.of("key", "spring.rabbitmq.template.routing-key", "value", "order.created"))))));
+        putNode(store, root, id("prod-a"), "SOURCE_EVENT_PRODUCER_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("svc-a/src/main/java/Publisher.java"),
+                        "fact", Map.of("name", "\"spring.rabbitmq.template\"", "recovered", false,
+                                "attributes", Map.of("protocol", "RABBITMQ", "usesTemplateDefaults", "true"))))));
+        putNode(store, root, id("cons-a"), "SOURCE_EVENT_CONSUMER_CANDIDATE", GraphEvidence.capture("polyglot.source-syntax",
+                Map.of("fields", Map.of("path", b64("svc-a/src/main/java/Listener.java"),
+                        "fact", Map.of("name", "\"queue-a\"", "recovered", false,
+                                "attributes", Map.of("protocol", "RABBITMQ"))))));
+
+        EventFlowProjection.project(store, root, ServiceArchitectureProjection.ProjectionProfile.STRICT, () -> false);
+
+        var edges = store.records("edges", GraphSnapshotCodec::edge).values();
+        var evidence = store.records("evidence", GraphSnapshotCodec::evidence).values();
+        assertTrue(edges.stream().anyMatch(e -> "EVENT_FLOW".equals(e.kind())
+                && e.source().equals(id("prod-a")) && e.target().identities().equals(List.of(id("cons-a")))),
+                "Service-scoped bean resolution + spring.rabbitmq.template.* must connect prod-a to queue-a consumer");
+        assertTrue(edges.stream().noneMatch(e -> "PUBLISHES_EVENT".equals(e.kind())),
+                "Broker-mediated STRICT mode must suppress direct PUBLISHES_EVENT edges");
+        assertTrue(evidence.stream().anyMatch(e -> "evidence.gap".equals(e.family())
+                && e.canonicalJson().contains("AMQP_HEADERS_EXCHANGE_UNSUPPORTED")),
+                "HEADERS exchange must emit AMQP_HEADERS_EXCHANGE_UNSUPPORTED capability gap");
+    }
+
     private static String putNode(GraphProjectionStore store, String ctx, String id, String kind, GraphEvidence proof) {
         store.records("evidence", GraphSnapshotCodec::evidence).put(proof.identity().value(), proof);
         store.records("nodes", GraphSnapshotCodec::node).put(ctx + "|" + id,

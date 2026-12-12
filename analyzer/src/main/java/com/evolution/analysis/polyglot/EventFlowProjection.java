@@ -36,13 +36,17 @@ public final class EventFlowProjection {
             String exchange,
             String routingKey,
             boolean dynamicRoutingKey,
-            String rawRoutingKeyExpr) {}
+            String rawRoutingKeyExpr,
+            String scope,
+            boolean usesTemplateDefaults) {}
 
-    private record ExchangeBean(String exchangeName, String exchangeType) implements Comparable<ExchangeBean> {
+    private record ExchangeBean(String exchangeName, String exchangeType, String scope) implements Comparable<ExchangeBean> {
         @Override
         public int compareTo(ExchangeBean other) {
             int cmp = this.exchangeName.compareTo(other.exchangeName);
-            return cmp != 0 ? cmp : this.exchangeType.compareTo(other.exchangeType);
+            if (cmp != 0) return cmp;
+            cmp = this.exchangeType.compareTo(other.exchangeType);
+            return cmp != 0 ? cmp : this.scope.compareTo(other.scope);
         }
     }
 
@@ -51,7 +55,8 @@ public final class EventFlowProjection {
             KnowledgeGraph.Node node,
             ContentDigest proof,
             boolean dynamicRoutingKey,
-            String rawRoutingKeyExpr) implements Comparable<AmqpBindingSite> {
+            String rawRoutingKeyExpr,
+            String scope) implements Comparable<AmqpBindingSite> {
         @Override
         public int compareTo(AmqpBindingSite other) {
             int cmp = this.fact.compareTo(other.fact);
@@ -75,9 +80,17 @@ public final class EventFlowProjection {
         var amqpQueueNodes = store.valuesByKind("nodes", Set.of("SOURCE_AMQP_QUEUE"), GraphSnapshotCodec::node, KnowledgeGraph.Node::kind);
         var amqpExchangeNodes = store.valuesByKind("nodes", Set.of("SOURCE_AMQP_EXCHANGE"), GraphSnapshotCodec::node, KnowledgeGraph.Node::kind);
         var amqpBindingNodes = store.valuesByKind("nodes", Set.of("SOURCE_AMQP_BINDING"), GraphSnapshotCodec::node, KnowledgeGraph.Node::kind);
+        var configPropertyNodes = store.valuesByKind("nodes", Set.of("SOURCE_CONFIG_PROPERTY"), GraphSnapshotCodec::node, KnowledgeGraph.Node::kind);
         var edges = store.records("edges", GraphSnapshotCodec::edge);
         var evidence = store.records("evidence", GraphSnapshotCodec::evidence);
         var additions = store.records("event-projection-additions", GraphSnapshotCodec::node);
+
+        var rabbitTemplateExchangeByScope = new TreeMap<String, String>();
+        var rabbitTemplateKeyByScope = new TreeMap<String, String>();
+        for (var cfgNode : configPropertyNodes) {
+            check(cancelled);
+            extractRabbitTemplateDefaults(cfgNode, evidence, rabbitTemplateExchangeByScope, rabbitTemplateKeyByScope);
+        }
 
         var brokersByProto = new TreeMap<String, List<KnowledgeGraph.Node>>();
         for (var infra : infraNodes) {
@@ -88,29 +101,52 @@ public final class EventFlowProjection {
             }
         }
 
-        // Cross-file [DiInj-Param] bean index for AMQP Queue and Exchange @Bean declarations
-        var queueByBeanName = new TreeMap<String, String>();
+        // Cross-file [DiInj-Param] bean index for AMQP Queue and Exchange @Bean declarations, service-scoped first
+        var queuesByBeanByScope = new TreeMap<String, TreeMap<String, String>>();
+        var queueNamesByScope = new TreeMap<String, TreeSet<String>>();
+        var globalQueueByBean = new TreeMap<String, String>();
+        var ambiguousQueueBeans = new HashSet<String>();
         var queueNamesAll = new TreeSet<String>();
         for (var qNode : amqpQueueNodes) {
             check(cancelled);
-            extractAmqpQueueBean(qNode, evidence, queueByBeanName, queueNamesAll);
+            extractAmqpQueueBean(qNode, evidence, queuesByBeanByScope, queueNamesByScope,
+                    globalQueueByBean, ambiguousQueueBeans, queueNamesAll);
         }
-        var exchangeByBeanName = new TreeMap<String, ExchangeBean>();
-        var exchangesByType = new TreeMap<String, TreeSet<ExchangeBean>>();
+        var exchangesByBeanByScope = new TreeMap<String, TreeMap<String, ExchangeBean>>();
+        var exchangesByTypeByScope = new TreeMap<String, TreeMap<String, TreeSet<ExchangeBean>>>();
+        var exchangesByScope = new TreeMap<String, TreeSet<ExchangeBean>>();
+        var globalExchangeByBean = new TreeMap<String, ExchangeBean>();
+        var ambiguousExchangeBeans = new HashSet<String>();
+        var exchangesByTypeGlobal = new TreeMap<String, TreeSet<ExchangeBean>>();
         var exchangesAll = new TreeSet<ExchangeBean>();
         for (var exNode : amqpExchangeNodes) {
             check(cancelled);
-            extractAmqpExchangeBean(exNode, evidence, exchangeByBeanName, exchangesByType, exchangesAll);
+            extractAmqpExchangeBean(exNode, evidence, exchangesByBeanByScope, exchangesByTypeByScope, exchangesByScope,
+                    globalExchangeByBean, ambiguousExchangeBeans, exchangesByTypeGlobal, exchangesAll);
         }
 
         // Deterministic TreeMap<exchangeName, TreeSet<AmqpBindingSite>> binding table
         var bindingsByExchange = new TreeMap<String, TreeSet<AmqpBindingSite>>();
         for (var bNode : amqpBindingNodes) {
             check(cancelled);
-            extractAmqpBinding(bNode, evidence, queueByBeanName, queueNamesAll,
-                    exchangeByBeanName, exchangesByType, exchangesAll)
+            extractAmqpBinding(bNode, evidence, queuesByBeanByScope, queueNamesByScope,
+                    globalQueueByBean, ambiguousQueueBeans, queueNamesAll,
+                    exchangesByBeanByScope, exchangesByTypeByScope, exchangesByScope,
+                    globalExchangeByBean, ambiguousExchangeBeans, exchangesByTypeGlobal, exchangesAll)
                     .ifPresent(bindingSite -> {
-                        if (bindingSite.dynamicRoutingKey()) {
+                        if (AmqpBindingFact.TYPE_HEADERS.equals(bindingSite.fact().exchangeType())) {
+                            emitAmqpGap(
+                                    root,
+                                    bindingSite.node().identity(),
+                                    bindingSite.proof(),
+                                    bindingSite.fact().exchangeName(),
+                                    bindingSite.rawRoutingKeyExpr(),
+                                    "amqp_binding",
+                                    "AMQP_HEADERS_EXCHANGE_UNSUPPORTED",
+                                    "AMQP headers exchanges depend on runtime message headers and cannot be matched solely by static routing keys.",
+                                    evidence,
+                                    additions);
+                        } else if (bindingSite.dynamicRoutingKey()) {
                             emitDynamicRoutingKeyGap(
                                     root,
                                     bindingSite.node().identity(),
@@ -133,7 +169,7 @@ public final class EventFlowProjection {
         var rabbitConsumersByQueue = new TreeMap<String, List<EventSite>>();
         for (var node : consumers) {
             check(cancelled);
-            descriptor(node, evidence).ifPresent(site -> {
+            descriptor(node, evidence, rabbitTemplateExchangeByScope, rabbitTemplateKeyByScope).ifPresent(site -> {
                 if (!site.recovered()) {
                     emitBrokerEdge(site, false, brokersByProto, edges, evidence, additions, root, profile);
                     if (!site.symbolicTopic() && !site.topic().isEmpty()) {
@@ -149,7 +185,7 @@ public final class EventFlowProjection {
         var producerList = new ArrayList<EventSite>();
         for (var node : producers) {
             check(cancelled);
-            var optProducer = descriptor(node, evidence);
+            var optProducer = descriptor(node, evidence, rabbitTemplateExchangeByScope, rabbitTemplateKeyByScope);
             if (optProducer.isEmpty() || optProducer.orElseThrow().recovered()) continue;
             var producer = optProducer.orElseThrow();
             emitBrokerEdge(producer, true, brokersByProto, edges, evidence, additions, root, profile);
@@ -165,7 +201,8 @@ public final class EventFlowProjection {
                         additions);
                 continue;
             }
-            if (!producer.symbolicTopic() || ("RABBITMQ".equals(producer.protocol()) && !producer.exchange().isEmpty())) {
+            if (!producer.symbolicTopic()
+                    || ("RABBITMQ".equals(producer.protocol()) && (!producer.exchange().isEmpty() || !producer.routingKey().isEmpty()))) {
                 producerList.add(producer);
             }
         }
@@ -235,7 +272,7 @@ public final class EventFlowProjection {
                     candidateId, root, "polyglot.event-flow.candidate", from, target, List.copyOf(supports), Optional.empty()));
 
             boolean brokerMediated = !resolveBrokers(producer.protocol(), brokersByProto).isEmpty();
-            if (profile == ServiceArchitectureProjection.ProjectionProfile.STRICT || !brokerMediated) {
+            if (!brokerMediated) {
                 String edgeId = KnowledgeGraph.derivedIdentity("architecture-event-edge", List.of(PROVIDER, root, "PUBLISHES_EVENT", from, target, proof.identity()));
                 edges.put(root + "|" + edgeId, new KnowledgeGraph.Edge(
                         edgeId, root, "PUBLISHES_EVENT", from, target, List.copyOf(supports), Optional.empty()));
@@ -313,7 +350,7 @@ public final class EventFlowProjection {
                 candidateId, root, "polyglot.event-flow.candidate", from, target, List.copyOf(supports), Optional.empty()));
 
         boolean brokerMediated = !resolveBrokers(producer.protocol(), brokersByProto).isEmpty();
-        if (profile == ServiceArchitectureProjection.ProjectionProfile.STRICT || !brokerMediated) {
+        if (!brokerMediated) {
             String edgeId = KnowledgeGraph.derivedIdentity("architecture-event-edge",
                     List.of(PROVIDER, root, "PUBLISHES_EVENT", from, target, proof.identity()));
             edges.put(root + "|" + edgeId, new KnowledgeGraph.Edge(
@@ -335,6 +372,30 @@ public final class EventFlowProjection {
             String siteKind,
             Map<String, GraphEvidence> evidence,
             Map<String, KnowledgeGraph.Node> additions) {
+        emitAmqpGap(
+                root,
+                sourceNodeId,
+                sourceProof,
+                exchangeName,
+                rawExpr,
+                siteKind,
+                "DYNAMIC_ROUTING_KEY_UNRESOLVED",
+                "Non-foldable dynamic AMQP routing keys cannot be wildcard-matched statically without runtime evidence.",
+                evidence,
+                additions);
+    }
+
+    private static void emitAmqpGap(
+            String root,
+            String sourceNodeId,
+            ContentDigest sourceProof,
+            String exchangeName,
+            String rawExpr,
+            String siteKind,
+            String reasonCode,
+            String diagnosticMessage,
+            Map<String, GraphEvidence> evidence,
+            Map<String, KnowledgeGraph.Node> additions) {
         var obsFields = new LinkedHashMap<String, Object>();
         obsFields.put("provider", PROVIDER);
         obsFields.put("site", sourceNodeId);
@@ -342,7 +403,7 @@ public final class EventFlowProjection {
         obsFields.put("exchange", exchangeName == null ? "" : exchangeName);
         obsFields.put("rawRoutingKeyExpr", rawExpr == null ? "" : rawExpr);
         obsFields.put("trustTier", TrustTier.SOURCE_SYNTAX.name());
-        obsFields.put("reasonCode", "DYNAMIC_ROUTING_KEY_UNRESOLVED");
+        obsFields.put("reasonCode", reasonCode);
         var obsProof = GraphEvidence.capture("polyglot.amqp-dynamic-routing-key", obsFields);
         evidence.putIfAbsent(obsProof.identity().value(), obsProof);
 
@@ -357,7 +418,7 @@ public final class EventFlowProjection {
                 EvidenceContext.forSnapshot(new SnapshotIdentity(root)),
                 PROVIDER,
                 "polyglot.amqp-routing",
-                "DYNAMIC_ROUTING_KEY_UNRESOLVED",
+                reasonCode,
                 subject,
                 List.of(),
                 List.of(ProviderObservationReference.create(PROVIDER, "polyglot.amqp-dynamic-routing-key",
@@ -367,7 +428,7 @@ public final class EventFlowProjection {
                 List.of(new AffectedOutput(AffectedOutput.Kind.ANALYSIS_COVERAGE, "polyglot.event-flow")),
                 List.of(),
                 List.of(),
-                List.of("Non-foldable dynamic AMQP routing keys cannot be wildcard-matched statically without runtime evidence."));
+                List.of(diagnosticMessage));
         var gapProof = GraphEvidence.capture("evidence.gap", gap);
         evidence.putIfAbsent(gapProof.identity().value(), gapProof);
         additions.put(root + "|" + gap.gapIdentity().value(), new KnowledgeGraph.Node(
@@ -403,7 +464,10 @@ public final class EventFlowProjection {
     private static void extractAmqpQueueBean(
             KnowledgeGraph.Node node,
             Map<String, GraphEvidence> evidence,
-            Map<String, String> queueByBeanName,
+            Map<String, TreeMap<String, String>> queuesByBeanByScope,
+            Map<String, TreeSet<String>> queueNamesByScope,
+            Map<String, String> globalQueueByBean,
+            Set<String> ambiguousQueueBeans,
             Set<String> queueNamesAll) {
         for (var support : node.evidence()) {
             var proof = evidence.get(support.value());
@@ -412,20 +476,28 @@ public final class EventFlowProjection {
             var fact = GraphJson.object(fields.get("fact"));
             if (Boolean.TRUE.equals(fact.get("recovered"))) continue;
             var attrs = fact.get("attributes") instanceof Map<?, ?> m ? GraphJson.object(m) : Map.<String, Object>of();
-            if (isTestSource(attrs, decodePath(fields.get("path")))) continue;
+            String normPath = decodePath(fields.get("path"));
+            if (isTestSource(attrs, normPath)) continue;
+            String scope = serviceScopeKey(normPath, attrs);
             String queueName = unquote(str(attrs.get("queueName")));
             if (queueName.isEmpty()) queueName = unquote(GraphJson.string(fact.get("name")));
             String beanName = str(attrs.get("beanName"));
             if (!queueName.isEmpty()) {
                 queueNamesAll.add(queueName);
+                queueNamesByScope.computeIfAbsent(scope, ignored -> new TreeSet<>()).add(queueName);
+                var scopedBeans = queuesByBeanByScope.computeIfAbsent(scope, ignored -> new TreeMap<>());
                 if (!beanName.isEmpty()) {
-                    queueByBeanName.putIfAbsent(beanName, queueName);
+                    scopedBeans.putIfAbsent(beanName, queueName);
+                    registerUniqueGlobalBean(globalQueueByBean, ambiguousQueueBeans, beanName, queueName);
                 }
                 String beanAliases = str(attrs.get("beanAliases"));
                 if (!beanAliases.isEmpty()) {
                     for (String alias : beanAliases.split(",")) {
                         String trimmed = alias.trim();
-                        if (!trimmed.isEmpty()) queueByBeanName.putIfAbsent(trimmed, queueName);
+                        if (!trimmed.isEmpty()) {
+                            scopedBeans.putIfAbsent(trimmed, queueName);
+                            registerUniqueGlobalBean(globalQueueByBean, ambiguousQueueBeans, trimmed, queueName);
+                        }
                     }
                 }
             }
@@ -435,8 +507,12 @@ public final class EventFlowProjection {
     private static void extractAmqpExchangeBean(
             KnowledgeGraph.Node node,
             Map<String, GraphEvidence> evidence,
-            Map<String, ExchangeBean> exchangeByBeanName,
-            Map<String, TreeSet<ExchangeBean>> exchangesByType,
+            Map<String, TreeMap<String, ExchangeBean>> exchangesByBeanByScope,
+            Map<String, TreeMap<String, TreeSet<ExchangeBean>>> exchangesByTypeByScope,
+            Map<String, TreeSet<ExchangeBean>> exchangesByScope,
+            Map<String, ExchangeBean> globalExchangeByBean,
+            Set<String> ambiguousExchangeBeans,
+            Map<String, TreeSet<ExchangeBean>> exchangesByTypeGlobal,
             Set<ExchangeBean> exchangesAll) {
         for (var support : node.evidence()) {
             var proof = evidence.get(support.value());
@@ -445,36 +521,65 @@ public final class EventFlowProjection {
             var fact = GraphJson.object(fields.get("fact"));
             if (Boolean.TRUE.equals(fact.get("recovered"))) continue;
             var attrs = fact.get("attributes") instanceof Map<?, ?> m ? GraphJson.object(m) : Map.<String, Object>of();
-            if (isTestSource(attrs, decodePath(fields.get("path")))) continue;
+            String normPath = decodePath(fields.get("path"));
+            if (isTestSource(attrs, normPath)) continue;
+            String scope = serviceScopeKey(normPath, attrs);
             String exchName = unquote(str(attrs.get("exchangeName")));
             if (exchName.isEmpty()) exchName = unquote(GraphJson.string(fact.get("name")));
             String exchType = AmqpBindingFact.normalizeExchangeType(str(attrs.get("exchangeType")));
             String beanName = str(attrs.get("beanName"));
             if (!exchName.isEmpty()) {
-                var bean = new ExchangeBean(exchName, exchType);
+                var bean = new ExchangeBean(exchName, exchType, scope);
                 exchangesAll.add(bean);
-                exchangesByType.computeIfAbsent(exchType, ignored -> new TreeSet<>()).add(bean);
+                exchangesByTypeGlobal.computeIfAbsent(exchType, ignored -> new TreeSet<>()).add(bean);
+                exchangesByScope.computeIfAbsent(scope, ignored -> new TreeSet<>()).add(bean);
+                exchangesByTypeByScope.computeIfAbsent(scope, ignored -> new TreeMap<>())
+                        .computeIfAbsent(exchType, ignored -> new TreeSet<>()).add(bean);
+                var scopedBeans = exchangesByBeanByScope.computeIfAbsent(scope, ignored -> new TreeMap<>());
                 if (!beanName.isEmpty()) {
-                    exchangeByBeanName.putIfAbsent(beanName, bean);
+                    scopedBeans.putIfAbsent(beanName, bean);
+                    registerUniqueGlobalBean(globalExchangeByBean, ambiguousExchangeBeans, beanName, bean);
                 }
                 String beanAliases = str(attrs.get("beanAliases"));
                 if (!beanAliases.isEmpty()) {
                     for (String alias : beanAliases.split(",")) {
                         String trimmed = alias.trim();
-                        if (!trimmed.isEmpty()) exchangeByBeanName.putIfAbsent(trimmed, bean);
+                        if (!trimmed.isEmpty()) {
+                            scopedBeans.putIfAbsent(trimmed, bean);
+                            registerUniqueGlobalBean(globalExchangeByBean, ambiguousExchangeBeans, trimmed, bean);
+                        }
                     }
                 }
             }
         }
     }
 
+    private static <T> void registerUniqueGlobalBean(
+            Map<String, T> globalMap, Set<String> ambiguous, String beanName, T value) {
+        if (ambiguous.contains(beanName)) return;
+        T existing = globalMap.get(beanName);
+        if (existing == null) {
+            globalMap.put(beanName, value);
+        } else if (!existing.equals(value)) {
+            globalMap.remove(beanName);
+            ambiguous.add(beanName);
+        }
+    }
+
     private static Optional<AmqpBindingSite> extractAmqpBinding(
             KnowledgeGraph.Node node,
             Map<String, GraphEvidence> evidence,
-            Map<String, String> queueByBeanName,
+            Map<String, TreeMap<String, String>> queuesByBeanByScope,
+            Map<String, TreeSet<String>> queueNamesByScope,
+            Map<String, String> globalQueueByBean,
+            Set<String> ambiguousQueueBeans,
             Set<String> queueNamesAll,
-            Map<String, ExchangeBean> exchangeByBeanName,
-            Map<String, TreeSet<ExchangeBean>> exchangesByType,
+            Map<String, TreeMap<String, ExchangeBean>> exchangesByBeanByScope,
+            Map<String, TreeMap<String, TreeSet<ExchangeBean>>> exchangesByTypeByScope,
+            Map<String, TreeSet<ExchangeBean>> exchangesByScope,
+            Map<String, ExchangeBean> globalExchangeByBean,
+            Set<String> ambiguousExchangeBeans,
+            Map<String, TreeSet<ExchangeBean>> exchangesByTypeGlobal,
             Set<ExchangeBean> exchangesAll) {
         for (var support : node.evidence()) {
             var proof = evidence.get(support.value());
@@ -485,6 +590,7 @@ public final class EventFlowProjection {
             var attrs = fact.get("attributes") instanceof Map<?, ?> m ? GraphJson.object(m) : Map.<String, Object>of();
             String normPath = decodePath(fields.get("path"));
             if (isTestSource(attrs, normPath)) return Optional.empty();
+            String scope = serviceScopeKey(normPath, attrs);
 
             String exchangeName = unquote(str(attrs.get("exchangeName")));
             String exchangeType = str(attrs.get("exchangeType"));
@@ -493,31 +599,55 @@ public final class EventFlowProjection {
             boolean dynamicKey = "true".equalsIgnoreCase(str(attrs.get("dynamicRoutingKey")));
             String rawKeyExpr = str(attrs.get("rawRoutingKeyExpr"));
 
-            // Cross-file [DiInj-Param] fallback resolution when Queue/Exchange beans live in another file
+            // Service-scoped [DiInj-Param] resolution first, global fallback only if unambiguous
             if (queueName.isEmpty()) {
                 String qRef = str(attrs.get("queueBeanRef"));
-                if (!qRef.isEmpty() && queueByBeanName.containsKey(qRef)) {
-                    queueName = queueByBeanName.get(qRef);
-                } else if (queueNamesAll.size() == 1) {
+                var scopedQueueMap = queuesByBeanByScope.getOrDefault(scope, new TreeMap<>());
+                var scopedQueueSet = queueNamesByScope.getOrDefault(scope, new TreeSet<>());
+                if (!qRef.isEmpty() && scopedQueueMap.containsKey(qRef)) {
+                    queueName = scopedQueueMap.get(qRef);
+                } else if (scopedQueueSet.size() == 1) {
+                    queueName = scopedQueueSet.first();
+                } else if (!qRef.isEmpty() && !ambiguousQueueBeans.contains(qRef) && globalQueueByBean.containsKey(qRef)) {
+                    queueName = globalQueueByBean.get(qRef);
+                } else if (scopedQueueSet.isEmpty() && queueNamesAll.size() == 1) {
                     queueName = queueNamesAll.iterator().next();
                 }
             }
             if (exchangeName.isEmpty()) {
                 String exRef = str(attrs.get("exchangeBeanRef"));
                 String exBeanType = str(attrs.get("exchangeBeanType"));
+                var scopedExMap = exchangesByBeanByScope.getOrDefault(scope, new TreeMap<>());
+                var scopedExByType = exchangesByTypeByScope.getOrDefault(scope, new TreeMap<>());
+                var scopedExSet = exchangesByScope.getOrDefault(scope, new TreeSet<>());
                 ExchangeBean resolved = null;
                 if (!exRef.isEmpty()) {
-                    resolved = exchangeByBeanName.get(exRef);
+                    resolved = scopedExMap.get(exRef);
                 }
                 if (resolved == null && !exBeanType.isEmpty()) {
                     String normalizedWant = AmqpBindingFact.normalizeExchangeType(exBeanType);
-                    var matchingType = exchangesByType.getOrDefault(normalizedWant, new TreeSet<>());
+                    var matchingType = scopedExByType.getOrDefault(normalizedWant, new TreeSet<>());
                     if (matchingType.size() == 1) {
                         resolved = matchingType.first();
                     }
                 }
-                if (resolved == null && exchangesAll.size() == 1) {
-                    resolved = exchangesAll.iterator().next();
+                if (resolved == null && scopedExSet.size() == 1) {
+                    resolved = scopedExSet.first();
+                }
+                if (resolved == null && scopedExSet.isEmpty()) {
+                    if (!exRef.isEmpty() && !ambiguousExchangeBeans.contains(exRef)) {
+                        resolved = globalExchangeByBean.get(exRef);
+                    }
+                    if (resolved == null && !exBeanType.isEmpty()) {
+                        String normalizedWant = AmqpBindingFact.normalizeExchangeType(exBeanType);
+                        var matchingType = exchangesByTypeGlobal.getOrDefault(normalizedWant, new TreeSet<>());
+                        if (matchingType.size() == 1) {
+                            resolved = matchingType.first();
+                        }
+                    }
+                    if (resolved == null && exchangesAll.size() == 1) {
+                        resolved = exchangesAll.iterator().next();
+                    }
                 }
                 if (resolved != null) {
                     exchangeName = resolved.exchangeName();
@@ -532,9 +662,11 @@ public final class EventFlowProjection {
                 String end = String.valueOf(spanObj.getOrDefault("end", ""));
                 spanText = (normPath.isEmpty() ? "" : normPath + ":") + start + "-" + end;
             }
-            if (dynamicKey || (!exchangeName.isEmpty() && !queueName.isEmpty())) {
+            if (AmqpBindingFact.TYPE_HEADERS.equals(AmqpBindingFact.normalizeExchangeType(exchangeType))
+                    || dynamicKey
+                    || (!exchangeName.isEmpty() && !queueName.isEmpty())) {
                 var bindingFact = new AmqpBindingFact(exchangeName, routingKeyPattern, queueName, exchangeType, spanText);
-                return Optional.of(new AmqpBindingSite(bindingFact, node, support, dynamicKey, rawKeyExpr));
+                return Optional.of(new AmqpBindingSite(bindingFact, node, support, dynamicKey, rawKeyExpr, scope));
             }
         }
         return Optional.empty();
@@ -606,50 +738,142 @@ public final class EventFlowProjection {
         edges.put(root + "|" + edgeId, new KnowledgeGraph.Edge(edgeId, root, kind, siteRef, target, List.of(site.proof(), proof.identity()), Optional.empty()));
     }
 
-    private static String detectBrokerProtocol(KnowledgeGraph.Node infra, Map<String, GraphEvidence> evidence) {
-        for (var id : infra.evidence()) {
-            var proof = evidence.get(id.value());
-            if (proof == null) continue;
-            String json = proof.canonicalJson().toLowerCase(Locale.ROOT);
-            if (json.contains("rabbitmq") || json.contains("amqp") || json.contains("\"rabbit\"")) return "RABBITMQ";
-            if (json.contains("kafka")) return "KAFKA";
-            if (json.contains("nats")) return "NATS";
-            if (json.contains("redis")) return "REDIS";
-        }
-        return "";
-    }
-
-    private static Optional<EventSite> descriptor(KnowledgeGraph.Node node, Map<String, GraphEvidence> evidence) {
+    private static void extractRabbitTemplateDefaults(
+            KnowledgeGraph.Node node,
+            Map<String, GraphEvidence> evidence,
+            Map<String, String> exchangeByScope,
+            Map<String, String> keyByScope) {
         for (var support : node.evidence()) {
             var proof = evidence.get(support.value());
             if (proof == null || !proof.family().equals("polyglot.source-syntax")) continue;
             var fields = GraphJson.object(GraphJson.object(GraphJson.read(proof.canonicalJson(), GraphJson.Limits.defaults())).get("fields"));
             var fact = GraphJson.object(fields.get("fact"));
             var attrs = fact.get("attributes") instanceof Map<?, ?> m ? GraphJson.object(m) : Map.<String, Object>of();
-            if (isTestSource(attrs, decodePath(fields.get("path")))) return Optional.empty();
+            String normPath = decodePath(fields.get("path"));
+            String scope = serviceScopeKey(normPath, attrs);
+            String key = str(attrs.get("key")).toLowerCase(Locale.ROOT);
+            String val = unquote(str(attrs.get("value")));
+            if (val.isEmpty()) continue;
+            if ("spring.rabbitmq.template.exchange".equals(key)) {
+                exchangeByScope.putIfAbsent(scope, val);
+            } else if ("spring.rabbitmq.template.routing-key".equals(key)
+                    || "spring.rabbitmq.template.routingkey".equals(key)) {
+                keyByScope.putIfAbsent(scope, val);
+            }
+        }
+    }
+
+    private static String serviceScopeKey(String normPath, Map<String, Object> attrs) {
+        String svc = str(attrs.get("serviceName"));
+        if (!svc.isEmpty()) return svc.toLowerCase(Locale.ROOT);
+        String comp = str(attrs.get("componentName"));
+        if (!comp.isEmpty()) return comp.toLowerCase(Locale.ROOT);
+        if (normPath == null || normPath.isEmpty()) return "";
+        String norm = normPath.replace('\\', '/');
+        int srcIdx = norm.indexOf("/src/");
+        if (srcIdx > 0) return norm.substring(0, srcIdx).toLowerCase(Locale.ROOT);
+        int slash = norm.indexOf('/');
+        return slash > 0 ? norm.substring(0, slash).toLowerCase(Locale.ROOT) : "";
+    }
+
+    private static String detectBrokerProtocol(KnowledgeGraph.Node infra, Map<String, GraphEvidence> evidence) {
+        for (var id : infra.evidence()) {
+            var proof = evidence.get(id.value());
+            if (proof == null) continue;
+            var rootObj = GraphJson.object(GraphJson.read(proof.canonicalJson(), GraphJson.Limits.defaults()));
+            var fields = rootObj.get("fields") instanceof Map<?, ?> fm ? GraphJson.object(fm) : rootObj;
+            var fact = fields.get("fact") instanceof Map<?, ?> factMap ? GraphJson.object(factMap) : Map.<String, Object>of();
+            var attrs = fact.get("attributes") instanceof Map<?, ?> am ? GraphJson.object(am) : Map.<String, Object>of();
+            var signals = new StringBuilder();
+            for (String key : List.of("canonicalName", "componentName", "serviceName", "service", "name", "image",
+                    "role", "kind", "protocol", "ports", "port", "spec", "target")) {
+                appendSignalToken(signals, fields.get(key));
+                appendSignalToken(signals, fact.get(key));
+                appendSignalToken(signals, attrs.get(key));
+            }
+            String s = signals.toString().toLowerCase(Locale.ROOT);
+            if (s.contains("rabbitmq") || s.contains("amqp") || s.contains("5672")
+                    || containsWord(s, "rabbit")) return "RABBITMQ";
+            if (s.contains("kafka") || s.contains("9092")) return "KAFKA";
+            if (s.contains("nats") || s.contains("4222")) return "NATS";
+            if (s.contains("redis") || s.contains("6379")) return "REDIS";
+        }
+        return "";
+    }
+
+    private static boolean containsWord(String text, String word) {
+        int idx = 0;
+        while ((idx = text.indexOf(word, idx)) >= 0) {
+            boolean leftOk = idx == 0 || !Character.isLetterOrDigit(text.charAt(idx - 1));
+            int end = idx + word.length();
+            boolean rightOk = end >= text.length() || !Character.isLetterOrDigit(text.charAt(end));
+            if (leftOk && rightOk) return true;
+            idx = end;
+        }
+        return false;
+    }
+
+    private static void appendSignalToken(StringBuilder sb, Object val) {
+        if (val == null) return;
+        String text = val.toString();
+        if (!text.isEmpty() && !text.equals("{}")) {
+            sb.append(' ').append(text);
+        }
+    }
+
+    private static Optional<EventSite> descriptor(
+            KnowledgeGraph.Node node,
+            Map<String, GraphEvidence> evidence,
+            Map<String, String> rabbitTemplateExchangeByScope,
+            Map<String, String> rabbitTemplateKeyByScope) {
+        for (var support : node.evidence()) {
+            var proof = evidence.get(support.value());
+            if (proof == null || !proof.family().equals("polyglot.source-syntax")) continue;
+            var fields = GraphJson.object(GraphJson.object(GraphJson.read(proof.canonicalJson(), GraphJson.Limits.defaults())).get("fields"));
+            var fact = GraphJson.object(fields.get("fact"));
+            var attrs = fact.get("attributes") instanceof Map<?, ?> m ? GraphJson.object(m) : Map.<String, Object>of();
+            String normPath = decodePath(fields.get("path"));
+            if (isTestSource(attrs, normPath)) return Optional.empty();
+            String scope = serviceScopeKey(normPath, attrs);
             boolean symbolic = attrs.get("symbolicTopic") instanceof String st && "true".equalsIgnoreCase(st.trim());
             boolean dynamicKey = attrs.get("dynamicRoutingKey") instanceof String dk && "true".equalsIgnoreCase(dk.trim());
+            boolean usesTemplateDefaults = "true".equalsIgnoreCase(str(attrs.get("usesTemplateDefaults")));
             String exchange = str(attrs.get("exchange"));
             String routingKey = str(attrs.get("routingKey"));
             String rawRoutingKeyExpr = str(attrs.get("rawRoutingKeyExpr"));
             String raw = GraphJson.string(fact.get("name"));
+            if (usesTemplateDefaults) {
+                String defEx = rabbitTemplateExchangeByScope.getOrDefault(scope,
+                        rabbitTemplateExchangeByScope.size() == 1 ? rabbitTemplateExchangeByScope.values().iterator().next() : "");
+                String defKey = rabbitTemplateKeyByScope.getOrDefault(scope,
+                        rabbitTemplateKeyByScope.size() == 1 ? rabbitTemplateKeyByScope.values().iterator().next() : "");
+                if (!defEx.isEmpty()) exchange = defEx;
+                if (!defKey.isEmpty()) {
+                    routingKey = defKey;
+                    symbolic = false;
+                } else if (!defEx.isEmpty()) {
+                    symbolic = false;
+                }
+            }
             String topic;
-            if (raw.length() >= 3 && raw.indexOf('\\') < 0 && raw.charAt(raw.length() - 1) == raw.charAt(0)
+            if (!usesTemplateDefaults && raw.length() >= 3 && raw.indexOf('\\') < 0 && raw.charAt(raw.length() - 1) == raw.charAt(0)
                     && (raw.charAt(0) == '\'' || raw.charAt(0) == '"' || raw.charAt(0) == '`')) {
                 topic = raw.substring(1, raw.length() - 1).trim();
+            } else if (!routingKey.isEmpty() && exchange.isEmpty()) {
+                topic = routingKey;
             } else if (symbolic || dynamicKey || !exchange.isEmpty()) {
                 topic = unquote(raw);
             } else {
                 continue;
             }
-            if (topic.isEmpty() && !dynamicKey && exchange.isEmpty()) continue;
+            if (topic.isEmpty() && !dynamicKey && exchange.isEmpty() && routingKey.isEmpty()) continue;
             String protocol = "EVENT_BUS";
             if (attrs.get("protocol") instanceof String p && !p.isBlank()) {
                 protocol = p;
             }
             return Optional.of(new EventSite(node, topic, protocol, support,
                     Boolean.TRUE.equals(fact.get("recovered")), symbolic,
-                    exchange, routingKey, dynamicKey, rawRoutingKeyExpr));
+                    exchange, routingKey, dynamicKey, rawRoutingKeyExpr, scope, usesTemplateDefaults));
         }
         return Optional.empty();
     }

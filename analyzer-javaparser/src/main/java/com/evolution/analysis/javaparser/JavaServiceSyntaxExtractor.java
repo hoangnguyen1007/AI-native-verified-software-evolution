@@ -372,10 +372,13 @@ public final class JavaServiceSyntaxExtractor {
                     var decl = new AmqpQueueDecl(qName, primaryBeanName, beanNames);
                     queuesAll.add(decl);
                     for (String bn : beanNames) queuesByBeanName.putIfAbsent(bn, decl);
+                    String[] dlx = extractQueueDlxFromBody(method.getBody().orElseThrow(), typeConstants, enumConstants);
                     var attrs = new TreeMap<String, String>();
                     attrs.put("beanName", primaryBeanName);
                     if (beanNames.size() > 1) attrs.put("beanAliases", String.join(",", beanNames));
                     attrs.put("queueName", qName);
+                    if (!dlx[0].isEmpty()) attrs.put("deadLetterExchange", dlx[0]);
+                    if (!dlx[1].isEmpty()) attrs.put("deadLetterRoutingKey", dlx[1]);
                     attrs.put("trigger", "JAVA_SOURCE_SYNTAX");
                     emit(method, "AMQP_QUEUE", "amqp_queue_bean", "\"" + qName + "\"", ownerSlot,
                             attrs, coordinates, recovered, sink, counts);
@@ -700,6 +703,31 @@ public final class JavaServiceSyntaxExtractor {
         return "";
     }
 
+    private static String[] extractQueueDlxFromBody(BlockStmt body, Map<String, String> typeConstants,
+            HttpClientConstants.EnumConstantMap enumConstants) {
+        var consts = new LinkedHashMap<>(typeConstants);
+        collectLocalConstants(body, consts, new LinkedHashMap<>(), enumConstants);
+        String dlxExchange = "";
+        String dlxRoutingKey = "";
+        for (MethodCallExpr mc : body.findAll(MethodCallExpr.class)) {
+            String m = mc.getNameAsString();
+            if ("deadLetterExchange".equals(m) && !mc.getArguments().isEmpty() && dlxExchange.isEmpty()) {
+                dlxExchange = HttpClientConstants.syntaxUri(mc.getArgument(0), consts, enumConstants).trim();
+            } else if ("deadLetterRoutingKey".equals(m) && !mc.getArguments().isEmpty() && dlxRoutingKey.isEmpty()) {
+                dlxRoutingKey = HttpClientConstants.syntaxUri(mc.getArgument(0), consts, enumConstants).trim();
+            } else if (("withArgument".equals(m) || "put".equals(m)) && mc.getArguments().size() >= 2) {
+                String k = HttpClientConstants.syntaxUri(mc.getArgument(0), consts, enumConstants).trim();
+                String v = HttpClientConstants.syntaxUri(mc.getArgument(1), consts, enumConstants).trim();
+                if ("x-dead-letter-exchange".equals(k) && !v.isEmpty() && dlxExchange.isEmpty()) {
+                    dlxExchange = v;
+                } else if ("x-dead-letter-routing-key".equals(k) && !v.isEmpty() && dlxRoutingKey.isEmpty()) {
+                    dlxRoutingKey = v;
+                }
+            }
+        }
+        return new String[] { dlxExchange, dlxRoutingKey };
+    }
+
     private static String extractExchangeTypeFromBody(String retSimple, BlockStmt body) {
         String byRet = amqpExchangeTypeFromSimpleName(retSimple);
         if (!byRet.isEmpty()) return byRet;
@@ -986,7 +1014,87 @@ public final class JavaServiceSyntaxExtractor {
                 emit(ann, "EVENT_CONSUMER_CANDIDATE", "annotation", "\"" + entry.getKey() + "\"", ownerSlot,
                         attrs, coordinates, recovered, sink, counts);
             }
+            if ("RabbitListener".equals(sn)) {
+                extractRabbitQueueBindings(ann, constants, enumConstants, ownerSlot,
+                        coordinates, recovered, sink, counts, destinations.keySet());
+            }
         }
+    }
+
+    private static void extractRabbitQueueBindings(AnnotationExpr rabbitListenerAnn,
+            Map<String, String> constants, HttpClientConstants.EnumConstantMap enumConstants,
+            String ownerSlot, SourceCoordinates coordinates, boolean recovered,
+            JavaGrpcSourceFrontend.Sink sink, long[] counts, Set<String> alreadyEmittedQueues) throws IOException {
+        if (!(rabbitListenerAnn instanceof NormalAnnotationExpr normal)) return;
+        for (MemberValuePair pair : normal.getPairs()) {
+            if (!"bindings".equals(pair.getNameAsString())) continue;
+            var bindingAnns = new ArrayList<AnnotationExpr>();
+            if (pair.getValue() instanceof AnnotationExpr single) {
+                bindingAnns.add(single);
+            } else if (pair.getValue() instanceof ArrayInitializerExpr arr) {
+                for (Expression el : arr.getValues()) {
+                    if (el instanceof AnnotationExpr ae) bindingAnns.add(ae);
+                }
+            }
+            for (AnnotationExpr qb : bindingAnns) {
+                if (!"QueueBinding".equals(simpleName(qb.getNameAsString()))) continue;
+                String queueName = "";
+                String exchName = "";
+                String exchType = AmqpBindingFact.TYPE_DIRECT;
+                var keys = new ArrayList<String>();
+                if (qb instanceof NormalAnnotationExpr qbn) {
+                    for (MemberValuePair qbp : qbn.getPairs()) {
+                        String pn = qbp.getNameAsString();
+                        if (("value".equals(pn) || "queue".equals(pn)) && qbp.getValue() instanceof AnnotationExpr qAnn) {
+                            queueName = firstNonBlank(
+                                    attrString(qAnn, "name", constants, enumConstants),
+                                    attrString(qAnn, "value", constants, enumConstants)).trim();
+                        } else if ("exchange".equals(pn) && qbp.getValue() instanceof AnnotationExpr eAnn) {
+                            exchName = firstNonBlank(
+                                    attrString(eAnn, "name", constants, enumConstants),
+                                    attrString(eAnn, "value", constants, enumConstants)).trim();
+                            String rawType = attrString(eAnn, "type", constants, enumConstants).trim();
+                            if (!rawType.isEmpty()) {
+                                exchType = AmqpBindingFact.normalizeExchangeType(rawType);
+                            }
+                        } else if ("key".equals(pn)) {
+                            keys.addAll(attrStrings(qbn, "key", constants, enumConstants));
+                        }
+                    }
+                }
+                if (queueName.isEmpty()) {
+                    queueName = "@anonymous:" + slot(qb, coordinates);
+                } else if (!alreadyEmittedQueues.contains(queueName)) {
+                    var cAttrs = new TreeMap<String, String>();
+                    cAttrs.put("protocol", "RABBITMQ");
+                    cAttrs.put("role", "CONSUMER");
+                    cAttrs.put("trigger", "JAVA_SOURCE_SYNTAX");
+                    emit(qb, "EVENT_CONSUMER_CANDIDATE", "annotation", "\"" + queueName + "\"", ownerSlot,
+                            cAttrs, coordinates, recovered, sink, counts);
+                }
+                if (exchName.isEmpty()) continue;
+                if (keys.isEmpty()) {
+                    keys.add(AmqpBindingFact.TYPE_FANOUT.equals(exchType) ? "#" : "");
+                }
+                String spanStr = slot(qb, coordinates);
+                for (String rk : keys) {
+                    var bAttrs = new TreeMap<String, String>();
+                    bAttrs.put("exchangeName", exchName);
+                    bAttrs.put("routingKeyPattern", rk.trim());
+                    bAttrs.put("queueName", queueName);
+                    bAttrs.put("exchangeType", exchType);
+                    if (!spanStr.isEmpty()) bAttrs.put("sourceSpan", spanStr);
+                    bAttrs.put("trigger", "JAVA_SOURCE_SYNTAX");
+                    String name = "\"" + exchName + "|" + rk.trim() + "|" + queueName + "\"";
+                    emit(qb, "AMQP_BINDING", "amqp_binding_annotation", name, ownerSlot,
+                            bAttrs, coordinates, recovered, sink, counts);
+                }
+            }
+        }
+    }
+
+    private static String firstNonBlank(String a, String b) {
+        return a != null && !a.isBlank() ? a : (b != null ? b : "");
     }
 
     private static void extractBodyCalls(BlockStmt body, ClassOrInterfaceDeclaration ownerType,
@@ -1683,6 +1791,17 @@ public final class JavaServiceSyntaxExtractor {
                 emit(call, "EVENT_PRODUCER_CANDIDATE", "method_call", "\"" + symbolic + "\"", ownerSlot,
                         attrs, coordinates, recovered, sink, counts);
             }
+            return;
+        }
+        if (call.getArguments().size() == 1) {
+            var attrs = new TreeMap<String, String>();
+            attrs.put("protocol", "RABBITMQ");
+            attrs.put("role", "PRODUCER");
+            attrs.put("usesTemplateDefaults", "true");
+            attrs.put("symbolicTopic", "true");
+            attrs.put("trigger", "JAVA_SOURCE_SYNTAX");
+            emit(call, "EVENT_PRODUCER_CANDIDATE", "method_call", "\"spring.rabbitmq.template\"", ownerSlot,
+                    attrs, coordinates, recovered, sink, counts);
             return;
         }
         emitRabbitDefaultExchangeProducer(call, call.getArgument(0), constants, enumConstants,

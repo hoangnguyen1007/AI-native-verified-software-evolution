@@ -578,7 +578,10 @@ class ServiceArchitectureProjectionTest {
         assertEquals(1, strictConsume.size());
         assertEquals(id("cons-node"), strictConsume.getFirst().source());
         assertEquals(List.of(id("kafka-infra")), strictConsume.getFirst().target().identities());
-        assertTrue(strictEdges.stream().anyMatch(e -> "PUBLISHES_EVENT".equals(e.kind())));
+        assertTrue(strictEdges.stream().noneMatch(e -> "PUBLISHES_EVENT".equals(e.kind())),
+                "STRICT must also suppress direct peer-to-peer PUBLISHES_EVENT shortcuts when a concrete broker mediates the topic");
+        assertTrue(strictEdges.stream().anyMatch(e -> "PUBLISHES_TO".equals(e.kind())));
+        assertTrue(strictEdges.stream().anyMatch(e -> "EVENT_FLOW".equals(e.kind())));
 
         var dfdStore = newMemoryStore();
         seed.accept(dfdStore);
