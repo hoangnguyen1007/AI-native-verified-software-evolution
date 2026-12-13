@@ -233,6 +233,16 @@ final class WorkbenchReuseInputs {
     private static final Map<String, Set<String>> STABLE_GAPS = Map.ofEntries(
             Map.entry("repository.cas-compatibility", Set.of("MISSING_ROOT_POM")),
             Map.entry("build.maven-model", Set.of("GENERATED_SOURCES_NOT_ACQUIRED")),
+            Map.entry("classpath.maven-local", Set.of(
+                    "REACTOR_OUTPUT_NOT_ACQUIRED", "MISSING_POM", "MISSING_ARTIFACT",
+                    "INVALID_POM", "UNSAFE_POM", "POM_MODEL_FAILED", "POM_MODEL_WARNING",
+                    "COORDINATE_MISMATCH", "UNSUPPORTED_PROFILE_ACTIVATION", "UNSUPPORTED_SCOPE",
+                    "UNSUPPORTED_ARTIFACT_TYPE", "SYSTEM_PATH_UNAVAILABLE", "DUPLICATE_REACTOR_COORDINATE",
+                    "BUILD_MODEL_INCOMPLETE", "RELOCATION_UNSUPPORTED", "INVALID_JAR",
+                    "NON_EXACT_VERSION", "DEPENDENCY_CYCLE")),
+            Map.entry("dependency.artifact-cache", Set.of(
+                    "ARTIFACT_NOT_FOUND", "SNAPSHOT_UNSUPPORTED", "INVALID_POM",
+                    "CREDENTIALS_REQUIRED", "REMOTE_RESPONSE_DENIED")),
             Map.entry("build.readiness-planner", Set.of("CONTEXT_DISCOVERY_OPEN", "NATIVE_MODEL_REQUIRED",
                     "BUILD_TOOLCHAIN_REQUIRED",
                     "EXACT_DEPENDENCY_CLOSURE_REQUIRED", "ANALYZED_PLATFORM_REQUIRED", "GENERATOR_CLOSURE_REQUIRED",
@@ -241,6 +251,7 @@ final class WorkbenchReuseInputs {
                     "JPMS_MANIFEST_REQUIRED", "JSP_GENERATION_REQUIRED", "JAVAFX_PLATFORM_REQUIRED",
                     "WOVEN_BYTECODE_REQUIRED", "ANDROID_SDK_REQUIRED")),
             Map.entry("frontend.javaparser", Set.of("CATEGORY_PARTIAL", "CATEGORY_UNSUPPORTED")),
+            Map.entry("java.passive-generated-stub", Set.of("PASSIVE_GENERATED_STUB_SYNTHESIZED")),
             Map.entry("spring.component-scan-ingestion", Set.of("ANNOTATION_EVIDENCE_MISSING",
                     "FRAMEWORK_JARS_UNRESOLVED_SOURCE_SCOPED", "VERSION_FAMILY_COMPATIBLE_UNPINNED")),
             Map.entry("spring.condition-lowering", Set.of("FRAMEWORK_JARS_UNRESOLVED_SOURCE_SCOPED",

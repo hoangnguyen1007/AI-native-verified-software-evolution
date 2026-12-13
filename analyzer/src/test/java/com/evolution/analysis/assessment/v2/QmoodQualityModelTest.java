@@ -147,7 +147,7 @@ class QmoodQualityModelTest {
                         "canonicalName", "java:v1:[\"method\",[\"type\",\"com.acme\",\"Base\"],\"inheritedOnly\",[\"int\"]]"),
                 "spelling", "private void inheritedOnly(int count) {}"));
         var sf1Ev = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
-                "entity", java.util.Map.of("qualifiedName", "com.acme.Sub#secret"), "spelling", "private final int secret = 1;"));
+                "entity", java.util.Map.of("qualifiedName", "com.acme.Sub#secret"), "spelling", "private final Base secret = null;"));
         var sf2Ev = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
                 "entity", java.util.Map.of("qualifiedName", "com.acme.Sub#exposed"), "spelling", "public int exposed = 2;"));
         var sm1Ev = com.evolution.analysis.graph.GraphEvidence.capture("java.declaration", java.util.Map.of(
@@ -196,6 +196,8 @@ class QmoodQualityModelTest {
         assertEquals(1.0, q.properties().nop(), 1e-4);
         // MFA: Base has 0 inherited (0), Sub has 1 inherited out of (2 + 1) = 0.3333 => mean MFA = 0.1667
         assertEquals(0.1667, q.properties().mfa(), 1e-3);
+        // MOA: Base has 0 fields (0), Sub has 1 project-typed field (Base) & 1 primitive (int) => mean MOA = 0.5
+        assertEquals(0.5, q.properties().moa(), 1e-4);
     }
 
     private static com.evolution.analysis.graph.KnowledgeGraph.Edge declEdge(

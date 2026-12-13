@@ -1257,6 +1257,11 @@ public final class ArchitectureHttpServer implements AutoCloseable {
         headers.set("ETag", cached.etag());
         headers.set("Vary", "Accept-Encoding");
         headers.set("X-Content-Type-Options", "nosniff");
+        headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
+        if (isTrustedProxyPeer(exchange)
+                && "https".equalsIgnoreCase(firstForwardedProto(exchange.getRequestHeaders().get("X-Forwarded-Proto")))) {
+            headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
+        }
         boolean allowGitHubAvatars = api.auth() != null
                 && (api.auth().isMultiUserMode()
                         || api.auth().oauthService().config().oauthWebEnabled()

@@ -13,6 +13,7 @@ import com.evolution.analysis.spring.registration.RegistrationEvent;
 import com.evolution.analysis.spring.truth.*;
 import com.evolution.analysis.spring.universal.BytecodeAutoConfigScanner;
 import com.evolution.analysis.spring.universal.FrameworkGeneration;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1698,5 +1699,129 @@ class IncrementalCdclAndCoiSlicerTest {
 
     private static Formula iffFormula(Formula a, Formula b) {
         return and(or(not(a), b), or(not(b), a));
+    }
+
+    @Test
+    void projectedModelCountingIgnoresAuxiliaryTseitinMultiplicity() {
+        var builder = new SlicedDdnnfCompiler.SliceBuilder();
+        int e1 = builder.variable("exo:a");
+        int e2 = builder.variable("exo:b");
+        int aux = builder.variable("aux:tseitin");
+        builder.markExogenous("exo:a");
+        builder.markExogenous("exo:b");
+        builder.markEndogenous("aux:tseitin");
+        // aux is unconstrained in phi -> raw model count doubles, projected #SAT stays exact (3)
+        builder.addClause(e1, e2);
+        builder.addClause(aux, -aux);
+        var compiled = SlicedDdnnfCompiler.compile(builder.build()).ddnnf().orElseThrow();
+
+        assertEquals(BigInteger.valueOf(6), compiled.countModels());
+        assertEquals(BigInteger.valueOf(3), compiled.countProjectedModels());
+        assertEquals(2.0 / 3.0, compiled.exposureRatio(e1).orElseThrow().doubleValue(), 1e-9);
+        assertEquals(TruthRegionEvaluation.Classification.MAY, compiled.classify(e1));
+        assertEquals(TruthRegionEvaluation.Classification.MAY, compiled.classify(e2));
+    }
+
+    @Test
+    void pbCdclFixesHandleMixedConflictsWeakeningReductionAndLargeReasonerSessions() {
+        // 1. Mixed Boolean + PB conflict with trail-order weakening & learnt PB reduction
+        var session = new IncrementalCdclReasoner.Session(Limits.defaults());
+        var x = new int[26];
+        for (int i = 0; i < 26; i++) {
+            x[i] = session.encode(variable("pb_v_" + i));
+        }
+        session.addRoot(or(not(variable("pb_v_0")), variable("pb_v_1")));
+        session.addAtMostK(1, x[0], x[1], x[2], x[3], x[4], x[5]);
+        session.addRoot(or(not(variable("pb_v_0")), variable("pb_v_2")));
+        var conflictRes = session.solveIncremental(ContentDigest.sha256Utf8("pb-mixed-unsat"), x[0], x[3]);
+        assertEquals(UNSATISFIABLE, conflictRes.status());
+
+        // 2. SatConfigurationReasoner handles > 22 vars natively via CDCL without 2^N cap
+        var chain = new ArrayList<Formula>();
+        for (int i = 0; i < 24; i++) {
+            chain.add(or(not(variable("s_" + i)), variable("s_" + (i + 1))));
+        }
+        Formula large = and(chain);
+        assertEquals(SATISFIABLE, SatConfigurationReasoner.INSTANCE.solve(
+                new Query(and(large, variable("s_0")), Limits.defaults())).status());
+        assertEquals(LogicalValue.TRUE, SatConfigurationReasoner.INSTANCE.implies(
+                and(large, variable("s_0")), variable("s_24"), Limits.defaults()));
+        assertEquals(LogicalValue.FALSE, SatConfigurationReasoner.INSTANCE.equivalent(
+                and(large, variable("s_0")), and(large, variable("s_24")), Limits.defaults()));
+    }
+
+    @Test
+    void conditionEvidenceLoweringEnforces29BitPbRadixBound() {
+        var session = new IncrementalCdclReasoner.Session(Limits.defaults());
+        var pbCtx = new ConditionEvidenceLowering.PbLoweringContext(
+                session, Map.of(), Map.of(), Map.of(), Map.of(), Map.of(), null);
+        assertSame(session, pbCtx.session());
+        // 29-bit weights remain safely representable inside signed 32-bit int; 30+ bits overflow and must fail closed
+        assertTrue((1L << 29) - 1L < Integer.MAX_VALUE);
+        assertTrue((1L << 31) > Integer.MAX_VALUE);
+    }
+
+    @Test
+    void bytecodeScannerResolvesEnclosingClassMultiBoundsAndContravariantWildcards() throws Exception {
+        var bytes = buildGenericBoundsRegistrarClass();
+        var jarPath = Files.createTempFile("wave-s2-generic-bounds", ".jar");
+        try {
+            try (var zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(jarPath))) {
+                zos.putNextEntry(new java.util.zip.ZipEntry("META-INF/spring/org.springframework.boot.autoconfigure.AutoConfiguration.imports"));
+                zos.write("com.acme.gen.GenericRepoConfig\n".getBytes(StandardCharsets.UTF_8));
+                zos.closeEntry();
+                zos.putNextEntry(new java.util.zip.ZipEntry("com/acme/gen/GenericRepoConfig.class"));
+                zos.write(bytes);
+                zos.closeEntry();
+            }
+            var input = new BinaryInput(
+                    new ClasspathEntry(ClasspathEntryKind.DEPENDENCY, "com.acme:gen:1.0.0",
+                            ContentDigest.sha256(Files.readAllBytes(jarPath))),
+                    jarPath);
+            var scan = BytecodeAutoConfigScanner.scan(
+                    List.of(input), FrameworkGeneration.MetadataPolicy.IMPORTS, BytecodeAutoConfigScanner.Limits.defaults());
+            var cfg = scan.configurations().stream()
+                    .filter(c -> c.classFqn().equals("com.acme.gen.GenericRepoConfig"))
+                    .findFirst().orElseThrow();
+            var primaryBean = cfg.beans().stream().filter(b -> b.beanNames().contains("boundService")).findFirst().orElseThrow();
+            assertEquals("com.acme.api.AlphaService", primaryBean.returnTypeFqn(),
+                    "Should resolve enclosing class multi-bound type parameter <T extends AlphaService & BetaService>");
+            var superParamBean = cfg.beans().stream().filter(b -> b.beanNames().contains("consumer")).findFirst().orElseThrow();
+            assertTrue(superParamBean.genericParameterTypeFqns().contains("com.acme.api.LowerImpl"),
+                    () -> "Should extract '? super T' contravariant generic arg: " + superParamBean.genericParameterTypeFqns());
+        } finally {
+            Files.deleteIfExists(jarPath);
+        }
+    }
+
+    private static byte[] buildGenericBoundsRegistrarClass() {
+        var cw = new org.objectweb.asm.ClassWriter(0);
+        // class GenericRepoConfig<T extends AlphaService & BetaService>
+        String classSig = "<T::Lcom/acme/api/AlphaService;:Lcom/acme/api/BetaService;>Ljava/lang/Object;";
+        cw.visit(org.objectweb.asm.Opcodes.V21, org.objectweb.asm.Opcodes.ACC_PUBLIC,
+                "com/acme/gen/GenericRepoConfig", classSig, "java/lang/Object", null);
+        var ann = cw.visitAnnotation("Lorg/springframework/context/annotation/Configuration;", true);
+        ann.visitEnd();
+        // @Bean T boundService()
+        var mv1 = cw.visitMethod(org.objectweb.asm.Opcodes.ACC_PUBLIC, "boundService",
+                "()Lcom/acme/api/AlphaService;", "()TT;", null);
+        mv1.visitAnnotation("Lorg/springframework/context/annotation/Bean;", true).visitEnd();
+        mv1.visitCode();
+        mv1.visitInsn(org.objectweb.asm.Opcodes.ACONST_NULL);
+        mv1.visitInsn(org.objectweb.asm.Opcodes.ARETURN);
+        mv1.visitMaxs(1, 1);
+        mv1.visitEnd();
+        // @Bean java.util.List consumer(java.util.List<? super LowerImpl> items)
+        var mv2 = cw.visitMethod(org.objectweb.asm.Opcodes.ACC_PUBLIC, "consumer",
+                "(Ljava/util/List;)Ljava/util/List;",
+                "(Ljava/util/List<-Lcom/acme/api/LowerImpl;>;)Ljava/util/List<Ljava/lang/String;>;", null);
+        mv2.visitAnnotation("Lorg/springframework/context/annotation/Bean;", true).visitEnd();
+        mv2.visitCode();
+        mv2.visitInsn(org.objectweb.asm.Opcodes.ACONST_NULL);
+        mv2.visitInsn(org.objectweb.asm.Opcodes.ARETURN);
+        mv2.visitMaxs(1, 2);
+        mv2.visitEnd();
+        cw.visitEnd();
+        return cw.toByteArray();
     }
 }

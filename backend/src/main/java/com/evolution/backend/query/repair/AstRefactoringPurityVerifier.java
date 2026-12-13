@@ -799,6 +799,13 @@ public final class AstRefactoringPurityVerifier {
                         out.add(elseSt);
                     }
                 });
+            } else if (s instanceof IfStmt ifs && isStaticBooleanLiteral(ifs.getCondition(), true)) {
+                Statement thenSt = ifs.getThenStmt();
+                if (thenSt instanceof BlockStmt tb) {
+                    flattenLiveStatements(tb, out);
+                } else {
+                    out.add(thenSt);
+                }
             } else {
                 out.add(s);
             }
@@ -818,8 +825,15 @@ public final class AstRefactoringPurityVerifier {
         while (cur instanceof EnclosedExpr enc) {
             cur = enc.getInner();
         }
-        if (cur instanceof NullLiteralExpr) {
+        if (cur instanceof LiteralExpr) {
             return true;
+        }
+        if (cur instanceof UnaryExpr ue) {
+            return isTrivialOrInertLocalExpr(ue.getExpression(), inertLocals);
+        }
+        if (cur instanceof BinaryExpr be) {
+            return isTrivialOrInertLocalExpr(be.getLeft(), inertLocals)
+                    && isTrivialOrInertLocalExpr(be.getRight(), inertLocals);
         }
         if (cur instanceof NameExpr ne) {
             return Boolean.TRUE.equals(inertLocals.get(ne.getNameAsString()));

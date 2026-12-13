@@ -51,25 +51,61 @@ final class IncrementalPolyglotCache {
         static Slot sentinel(ProbeStatus status) { return new Slot(null, Objects.requireNonNull(status)); }
     }
 
+    private static final int MAX_SHARED_ROOTS = 16;
+    private static final Map<Path, Map<ContentDigest, Slot>> SHARED_MEM_BY_ROOT = Collections.synchronizedMap(
+            new LinkedHashMap<>(16, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<Path, Map<ContentDigest, Slot>> eldest) {
+                    return size() > MAX_SHARED_ROOTS;
+                }
+            });
+
     private final Path shardDir;
     private final Path legacyFile;
-    private final Map<ContentDigest, Slot> memCache = new LinkedHashMap<>(256, 0.75f, true) {
-        @Override protected boolean removeEldestEntry(Map.Entry<ContentDigest, Slot> eldest) {
-            return size() > MAX_MEM_ENTRIES;
-        }
-    };
+    private final Map<ContentDigest, Slot> memCache;
     private final AtomicLong hitCount = new AtomicLong();
     private final AtomicLong missCount = new AtomicLong();
 
-    private IncrementalPolyglotCache(Path shardDir, Path legacyFile) {
+    private IncrementalPolyglotCache(Path shardDir, Path legacyFile, Map<ContentDigest, Slot> memCache) {
         this.shardDir = shardDir;
         this.legacyFile = legacyFile;
+        this.memCache = memCache;
     }
 
     static IncrementalPolyglotCache open(Path cacheRoot) {
         Path norm = Objects.requireNonNull(cacheRoot).toAbsolutePath().normalize();
-        var cache = new IncrementalPolyglotCache(norm.resolve("polyglot-v3"), norm.resolve("polyglot-syntax.bin.gz"));
-        if (!Boolean.getBoolean("evo.incremental.disabled")) {
+        Path shardDir = norm.resolve("polyglot-v3");
+        Path legacyFile = norm.resolve("polyglot-syntax.bin.gz");
+        if (Boolean.getBoolean("evo.incremental.disabled")) {
+            SHARED_MEM_BY_ROOT.remove(norm);
+            return new IncrementalPolyglotCache(shardDir, legacyFile, new LinkedHashMap<>(256, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<ContentDigest, Slot> eldest) {
+                    return size() > MAX_MEM_ENTRIES;
+                }
+            });
+        }
+        Map<ContentDigest, Slot> sharedMem;
+        boolean newlyCreated;
+        synchronized (SHARED_MEM_BY_ROOT) {
+            Map<ContentDigest, Slot> existing = SHARED_MEM_BY_ROOT.get(norm);
+            if (existing != null) {
+                if (!Files.isDirectory(shardDir, LinkOption.NOFOLLOW_LINKS)
+                        && !Files.isRegularFile(legacyFile, LinkOption.NOFOLLOW_LINKS)) {
+                    existing.clear();
+                }
+                sharedMem = existing;
+                newlyCreated = false;
+            } else {
+                sharedMem = new LinkedHashMap<>(256, 0.75f, true) {
+                    @Override protected boolean removeEldestEntry(Map.Entry<ContentDigest, Slot> eldest) {
+                        return size() > MAX_MEM_ENTRIES;
+                    }
+                };
+                SHARED_MEM_BY_ROOT.put(norm, sharedMem);
+                newlyCreated = true;
+            }
+        }
+        var cache = new IncrementalPolyglotCache(shardDir, legacyFile, sharedMem);
+        if (newlyCreated) {
             cache.loadLegacyIfNeeded();
         }
         return cache;

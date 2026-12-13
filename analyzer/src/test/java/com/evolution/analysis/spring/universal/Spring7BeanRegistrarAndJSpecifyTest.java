@@ -15,6 +15,7 @@ import com.evolution.analysis.query.ArchitectureQueryService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.Label;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -257,7 +258,7 @@ class Spring7BeanRegistrarAndJSpecifyTest {
                 MetadataConsistencyRulePack.ClasspathTypeLookup.emptyComplete(),
                 MetadataConsistencyRulePack.EvaluationOptions.defaults());
 
-        assertEquals(7, report.rules().size(), "Rule pack must include all 7 built-in rules");
+        assertEquals(8, report.rules().size(), "Rule pack must include all 8 built-in rules");
         var rule7Findings = report.findingsForRule(MetadataConsistencyRulePack.RULE_JSPECIFY_DI_NULL_SAFETY);
         assertFalse(rule7Findings.isEmpty(), "Rule 7 should fire on captured @NullMarked + @Nullable @Bean sources");
         assertTrue(rule7Findings.stream().anyMatch(f ->
@@ -389,6 +390,194 @@ class Spring7BeanRegistrarAndJSpecifyTest {
         mv.visitInsn(Opcodes.RETURN);
         mv.visitMaxs(0, 0);
         mv.visitEnd();
+
+        cw.visitEnd();
+        return cw.toByteArray();
+    }
+
+    @Test
+    void multiBeanBytecodeLambdaAttributionAndFastArchitectureJSpecifySupertypeWorkCleanly() {
+        // 1. Multi-bean ASM INVOKEDYNAMIC lambda attribution: beanA has Clock dep in lambda, beanB has none
+        byte[] clsBytes = buildTwoBeanLambdaRegistrarClass();
+        var extracted = SpringBeanRegistrarExtractor.extractFromClassBytes(
+                clsBytes, "app.jar", ContentDigest.sha256Utf8("multi-lambda"));
+        assertEquals(2, extracted.beans().size());
+        var beanA = extracted.beans().stream().filter(b -> b.beanName().equals("beanA")).findFirst().orElseThrow();
+        var beanB = extracted.beans().stream().filter(b -> b.beanName().equals("beanB")).findFirst().orElseThrow();
+        assertEquals(List.of("java.time.Clock"), beanA.supplierDependencies());
+        assertTrue(beanB.supplierDependencies().isEmpty(),
+                () -> "beanA lambda dependencies must NOT leak onto beanB: " + beanB.supplierDependencies());
+
+        // 2. Hardened source walker: text blocks, multi-interface generics, multi-line fluent spec, ctx.bean(Type.class, "name")
+        String trickySource = """
+                package com.acme.reg;
+                import org.springframework.beans.factory.BeanRegistrar;
+                import org.springframework.beans.factory.BeanRegistry;
+                import org.springframework.core.env.Environment;
+                import java.time.Clock;
+                public class HardenedRegistrar implements GenericSupport<String, Integer>, BeanRegistrar {
+                    public void register(BeanRegistry registry, Environment env) {
+                        String doc = \"\"\"
+                                // not a comment; ; ;
+                                }
+                                \"\"\";
+                        registry
+                            .registerBean("namedSvc", LedgerService.class, spec -> spec
+                                .primary()
+                                .supplier(ctx -> new LedgerService(ctx.bean(Clock.class, "sysClock"))));
+                    }
+                }
+                """;
+        var srcRes = SpringBeanRegistrarExtractor.extractFromJavaSource("HardenedRegistrar.java", trickySource, SNAPSHOT);
+        assertEquals(1, srcRes.beans().size());
+        assertEquals("namedSvc", srcRes.beans().getFirst().beanName());
+        assertTrue(srcRes.beans().getFirst().primary());
+        assertEquals(List.of("java.time.Clock"), srcRes.beans().getFirst().supplierDependencies());
+
+        // 3. JSpecify: supertype BFS + honest UNKNOWN fallback + FAST_ARCHITECTURE graph-only mode (no bytesBase64!)
+        var producers = List.of(
+                new JSpecifyNullSafetyAnalyzer.BeanProducerNullability(
+                        "implClient", "com.acme.app.HttpPaymentClient", "com.acme.app.Config", "implClient",
+                        JSpecifyNullSafetyAnalyzer.Nullness.NULLABLE, Classification.MUST, Map.of(),
+                        Optional.of("implClient"), "Config.java", 10));
+        var sites = List.of(
+                new JSpecifyNullSafetyAnalyzer.InjectionSiteNullability(
+                        "Checkout#client", "com.acme.app.Checkout", "client",
+                        "com.acme.app.PaymentClient", JSpecifyNullSafetyAnalyzer.Nullness.NON_NULL,
+                        true, false, "Checkout.java", 8));
+        var superRes = JSpecifyNullSafetyAnalyzer.analyze(
+                producers, sites,
+                Map.of("com.acme.app.HttpPaymentClient", Set.of("com.acme.app.PaymentClient")),
+                EvidenceContext.forSnapshot(SNAPSHOT));
+        assertEquals(1, superRes.findings().size(),
+                "Transitive supertype HttpPaymentClient -> PaymentClient must match @Nullable producer to @NonNull site");
+
+        // FAST_ARCHITECTURE graph with NO source.bytes bytesBase64 and NO symbolic truth -> Rule 7 evaluates via graph + emits UNKNOWN!
+        var ctxEv = GraphEvidence.capture("analysis.manifest", Map.of("schema", "fast-arch"));
+        String ctxId = ContentDigest.sha256Utf8("ctx:fast-jspecify").value();
+        var evidence = new ArrayList<GraphEvidence>();
+        evidence.add(ctxEv);
+        var nodes = new ArrayList<KnowledgeGraph.Node>();
+        var edges = new ArrayList<KnowledgeGraph.Edge>();
+
+        String docPkgId = ContentDigest.sha256Utf8("doc:package-info.java").value();
+        String docCfgId = ContentDigest.sha256Utf8("doc:FastConfig.java").value();
+        String docSvcId = ContentDigest.sha256Utf8("doc:FastSvc.java").value();
+
+        String pkgInfoId = ContentDigest.sha256Utf8("t:pkg-info").value();
+        var pkgDecl = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.fast.package-info", "origin", "PROJECT", "stableScope", ctxId),
+                "spelling", "package-info", "typeKind", "INTERFACE"));
+        var pkgAnn = GraphEvidence.capture("java.annotation-use", Map.of(
+                "canonicalName", "java:v1:[\"annotation-use\",\"pkg\"]", "owner", pkgInfoId,
+                "spelling", "@org.jspecify.annotations.NullMarked",
+                "span", Map.of("document", docPkgId, "startLine", 1, "startColumn", 1, "endLine", 1, "endColumn", 15)));
+        evidence.addAll(List.of(pkgDecl, pkgAnn));
+        nodes.add(new KnowledgeGraph.Node(pkgInfoId, ctxId, "TYPE", List.of(pkgDecl.identity())));
+
+        String cfgId = ContentDigest.sha256Utf8("t:FastCfg").value();
+        var cfgDecl = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.fast.FastConfig", "origin", "PROJECT", "stableScope", ctxId),
+                "spelling", "FastConfig", "typeKind", "CLASS"));
+        String beanMId = ContentDigest.sha256Utf8("m:FastCfg#client").value();
+        var beanDecl = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.fast.FastConfig.client()", "origin", "PROJECT", "stableScope", ctxId),
+                "spelling", "client", "paramCount", 0, "paramTypes", List.of(), "returnType", "com.acme.fast.HttpPaymentClient"));
+        var declEdgeEv = GraphEvidence.capture("java.declares", Map.of("owner", cfgId, "member", beanMId));
+        var annBean = GraphEvidence.capture("java.annotation-use", Map.of(
+                "canonicalName", "java:v1:[\"annotation-use\",\"bean\"]", "owner", beanMId,
+                "spelling", "@org.springframework.context.annotation.Bean",
+                "span", Map.of("document", docCfgId, "startLine", 7, "startColumn", 1, "endLine", 7, "endColumn", 10)));
+        var annNull = GraphEvidence.capture("java.annotation-use", Map.of(
+                "canonicalName", "java:v1:[\"annotation-use\",\"null\"]", "owner", beanMId,
+                "spelling", "@org.jspecify.annotations.Nullable",
+                "span", Map.of("document", docCfgId, "startLine", 7, "startColumn", 1, "endLine", 7, "endColumn", 10)));
+        evidence.addAll(List.of(cfgDecl, beanDecl, declEdgeEv, annBean, annNull));
+        nodes.add(new KnowledgeGraph.Node(cfgId, ctxId, "TYPE", List.of(cfgDecl.identity())));
+        nodes.add(new KnowledgeGraph.Node(beanMId, ctxId, "METHOD", List.of(beanDecl.identity())));
+        edges.add(new KnowledgeGraph.Edge(ContentDigest.sha256Utf8("e:decl1").value(), ctxId, "graph.declares",
+                cfgId, new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED, List.of(beanMId), Optional.empty()),
+                List.of(declEdgeEv.identity()), Optional.empty()));
+
+        String svcId = ContentDigest.sha256Utf8("t:FastSvc").value();
+        var svcDecl = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.fast.FastSvc", "origin", "PROJECT", "stableScope", ctxId),
+                "spelling", "FastSvc", "typeKind", "CLASS"));
+        String fldId = ContentDigest.sha256Utf8("f:FastSvc#client").value();
+        var fldDecl = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.fast.FastSvc.client", "origin", "PROJECT", "stableScope", ctxId),
+                "spelling", "client", "fieldType", "com.acme.fast.HttpPaymentClient"));
+        var declEdgeEv2 = GraphEvidence.capture("java.declares", Map.of("owner", svcId, "member", fldId));
+        var annAuto = GraphEvidence.capture("java.annotation-use", Map.of(
+                "canonicalName", "java:v1:[\"annotation-use\",\"auto\"]", "owner", fldId,
+                "spelling", "@org.springframework.beans.factory.annotation.Autowired",
+                "span", Map.of("document", docSvcId, "startLine", 9, "startColumn", 1, "endLine", 9, "endColumn", 15)));
+        evidence.addAll(List.of(svcDecl, fldDecl, declEdgeEv2, annAuto));
+        nodes.add(new KnowledgeGraph.Node(svcId, ctxId, "TYPE", List.of(svcDecl.identity())));
+        nodes.add(new KnowledgeGraph.Node(fldId, ctxId, "FIELD", List.of(fldDecl.identity())));
+        edges.add(new KnowledgeGraph.Edge(ContentDigest.sha256Utf8("e:decl2").value(), ctxId, "graph.declares",
+                svcId, new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED, List.of(fldId), Optional.empty()),
+                List.of(declEdgeEv2.identity()), Optional.empty()));
+
+        var fastGraph = new KnowledgeGraph(
+                SNAPSHOT, List.of(new KnowledgeGraph.Context(ctxId, SNAPSHOT, Optional.empty(), ctxEv.identity())),
+                nodes, edges, evidence);
+        var fastReport = new MetadataConsistencyRulePack().evaluatePack(
+                new ArchitectureQueryService(fastGraph), ctxId,
+                MetadataConsistencyRulePack.ClasspathTypeLookup.emptyComplete(),
+                MetadataConsistencyRulePack.EvaluationOptions.defaults());
+        var fastR7 = fastReport.findingsForRule(MetadataConsistencyRulePack.RULE_JSPECIFY_DI_NULL_SAFETY);
+        assertEquals(1, fastR7.size(), () -> "Expected FAST_ARCHITECTURE Rule 7 finding without bytesBase64, got " + fastR7);
+        assertEquals(Classification.UNKNOWN, fastR7.getFirst().classification(),
+                "Absent SAT truth map must emit honest UNKNOWN (I4) rather than overclaiming MUST");
+    }
+
+    private static byte[] buildTwoBeanLambdaRegistrarClass() {
+        var cw = new ClassWriter(ClassWriter.COMPUTE_FRAMES | ClassWriter.COMPUTE_MAXS);
+        cw.visit(Opcodes.V21, Opcodes.ACC_PUBLIC, "com/acme/reg/TwoBeanRegistrar", null,
+                "java/lang/Object", new String[]{SpringBeanRegistrarExtractor.BEAN_REGISTRAR_INTERNAL});
+
+        String regDesc = "(L" + SpringBeanRegistrarExtractor.BEAN_REGISTRY_INTERNAL
+                + ";L" + SpringBeanRegistrarExtractor.ENVIRONMENT_INTERNAL + ";)V";
+        var mv = cw.visitMethod(Opcodes.ACC_PUBLIC, "register", regDesc, null, null);
+        mv.visitCode();
+        Handle bsm = new Handle(Opcodes.H_INVOKESTATIC, "java/lang/invoke/LambdaMetafactory", "metafactory",
+                "(Ljava/lang/invoke/MethodHandles$Lookup;Ljava/lang/String;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodType;Ljava/lang/invoke/MethodHandle;Ljava/lang/invoke/MethodType;)Ljava/lang/invoke/CallSite;",
+                false);
+        Handle hA = new Handle(Opcodes.H_INVOKESTATIC, "com/acme/reg/TwoBeanRegistrar", "lambda$register$0",
+                "(L" + SpringBeanRegistrarExtractor.BEAN_REGISTRY_INTERNAL + "$SupplierContext;)Ljava/lang/Object;", false);
+
+        // Call 1: beanA with INVOKEDYNAMIC lambda referencing Clock
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitLdcInsn("beanA");
+        mv.visitLdcInsn(Type.getObjectType("com/acme/BeanA"));
+        mv.visitInvokeDynamicInsn("apply", "()Ljava/util/function/Function;", bsm, hA);
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, SpringBeanRegistrarExtractor.BEAN_REGISTRY_INTERNAL,
+                "registerBean", "(Ljava/lang/String;Ljava/lang/Class;Ljava/util/function/Function;)Ljava/lang/String;", true);
+        mv.visitInsn(Opcodes.POP);
+
+        // Call 2: beanB with NO lambda dependencies
+        mv.visitVarInsn(Opcodes.ALOAD, 1);
+        mv.visitLdcInsn("beanB");
+        mv.visitLdcInsn(Type.getObjectType("com/acme/BeanB"));
+        mv.visitMethodInsn(Opcodes.INVOKEINTERFACE, SpringBeanRegistrarExtractor.BEAN_REGISTRY_INTERNAL,
+                "registerBean", "(Ljava/lang/String;Ljava/lang/Class;)Ljava/lang/String;", true);
+        mv.visitInsn(Opcodes.POP);
+        mv.visitInsn(Opcodes.RETURN);
+        mv.visitMaxs(0, 0);
+        mv.visitEnd();
+
+        // Synthetic lambda helper 0: ctx.bean(Clock.class)
+        var lm0 = cw.visitMethod(Opcodes.ACC_PRIVATE | Opcodes.ACC_STATIC | Opcodes.ACC_SYNTHETIC, "lambda$register$0",
+                "(L" + SpringBeanRegistrarExtractor.BEAN_REGISTRY_INTERNAL + "$SupplierContext;)Ljava/lang/Object;", null, null);
+        lm0.visitCode();
+        lm0.visitVarInsn(Opcodes.ALOAD, 0);
+        lm0.visitLdcInsn(Type.getObjectType("java/time/Clock"));
+        lm0.visitMethodInsn(Opcodes.INVOKEINTERFACE, SpringBeanRegistrarExtractor.BEAN_REGISTRY_INTERNAL + "$SupplierContext",
+                "bean", "(Ljava/lang/Class;)Ljava/lang/Object;", true);
+        lm0.visitInsn(Opcodes.ARETURN);
+        lm0.visitMaxs(0, 0);
+        lm0.visitEnd();
 
         cw.visitEnd();
         return cw.toByteArray();

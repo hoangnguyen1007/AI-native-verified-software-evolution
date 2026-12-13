@@ -536,28 +536,28 @@ public final class ArchitectureAssessmentV2Service {
         var subs = new ArrayList<ArchitectureAssessmentV2.SubMetricResult>();
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D1_PACKAGE_RC, m.packageRelativeCyclicity(),
                 m.cyclicPackageSccCount() > 0, insufficient,
-                m.packageRelativeCyclicity().map(v -> "Package Relative Cyclicity=" + CalibrationCurve.roundDisplay(v)
+                m.packageRelativeCyclicity().map(v -> "Package Relative Cyclicity=" + CalibrationCurve.formatDisplay(v)
                         + " (" + m.cyclicPackageSccCount() + " cyclic package SCCs across " + m.packageCount() + " packages)")
                         .orElse("Fewer than 2 packages in production scope."),
                 "Break package cycles by extracting shared interfaces/DTOs into a neutral contract package or inverting dependencies.",
                 m.packageCycleWitnesses()));
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D1_TYPE_RC, m.typeRelativeCyclicity(),
                 m.cyclicTypeSccCount() > 0, insufficient,
-                m.typeRelativeCyclicity().map(v -> "Type Relative Cyclicity=" + CalibrationCurve.roundDisplay(v)
+                m.typeRelativeCyclicity().map(v -> "Type Relative Cyclicity=" + CalibrationCurve.formatDisplay(v)
                         + " (" + m.cyclicTypeSccCount() + " cyclic type SCCs across " + m.typeCount() + " types)")
                         .orElse("Fewer than 2 types in production scope."),
                 "Decouple cyclic classes via Dependency Inversion (extract interface) or domain events.",
                 m.typeCycleWitnesses()));
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D1_MODULE_RC, m.moduleRelativeCyclicity(),
                 m.cyclicModuleSccCount() > 0, insufficient,
-                m.moduleRelativeCyclicity().map(v -> "Module Relative Cyclicity=" + CalibrationCurve.roundDisplay(v)
+                m.moduleRelativeCyclicity().map(v -> "Module Relative Cyclicity=" + CalibrationCurve.formatDisplay(v)
                         + " (" + m.cyclicModuleSccCount() + " cyclic module SCCs across " + m.moduleCount() + " modules)")
                         .orElse("Single-module context; module cyclicity not applicable."),
                 "Eliminate cross-module cycles immediately by introducing an API/SPI module.",
                 m.moduleCycleWitnesses()));
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D1_TANGLE_EDGE, m.tangleEdgeRatio(),
                 false, insufficient,
-                m.tangleEdgeRatio().map(v -> CalibrationCurve.roundDisplay(v.multiply(CalibrationCurve.HUNDRED))
+                m.tangleEdgeRatio().map(v -> CalibrationCurve.formatDisplay(v.multiply(CalibrationCurve.HUNDRED))
                         + "% of internal dependencies are trapped inside cyclic SCCs.")
                         .orElse("No internal dependency edges to assess tangle density."),
                 "Sever lowest-support feedback edges inside the largest cyclic SCCs first.",
@@ -572,21 +572,21 @@ public final class ArchitectureAssessmentV2Service {
         var subs = new ArrayList<ArchitectureAssessmentV2.SubMetricResult>();
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D2_DECOUPLING_LEVEL, m.decouplingLevel(),
                 false, insufficient,
-                m.decouplingLevel().map(v -> "DRH Decoupling Level=" + CalibrationCurve.roundDisplay(v.multiply(CalibrationCurve.HUNDRED))
+                m.decouplingLevel().map(v -> "DRH Decoupling Level=" + CalibrationCurve.formatDisplay(v.multiply(CalibrationCurve.HUNDRED))
                         + "% (OSS benchmark median ~59%, top-tier >=75%).")
                         .orElse("Fewer than 2 types in production scope."),
                 "Partition large interdependent clusters behind stable interfaces so leaf modules can evolve independently.",
                 m.decouplingWitnesses()));
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D2_ENCAPSULATION, m.encapsulationRatio(),
                 false, insufficient,
-                m.encapsulationRatio().map(v -> CalibrationCurve.roundDisplay(v.multiply(CalibrationCurve.HUNDRED))
+                m.encapsulationRatio().map(v -> CalibrationCurve.formatDisplay(v.multiply(CalibrationCurve.HUNDRED))
                         + "% of implementation-package types are encapsulated from external package references.")
                         .orElse("No multi-type implementation packages to measure encapsulation."),
                 "Restrict implementation helpers to package-private visibility or internal subpackages behind facade APIs.",
                 m.encapsulationWitnesses()));
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D2_TURBOMQ, m.packageTurboMq(),
                 false, insufficient,
-                m.packageTurboMq().map(v -> "Normalized Package TurboMQ=" + CalibrationCurve.roundDisplay(v)
+                m.packageTurboMq().map(v -> "Normalized Package TurboMQ=" + CalibrationCurve.formatDisplay(v)
                         + " (cohesion vs inter-package coupling ratio).")
                         .orElse("No active intermediate packages with both intra- and cross-package edges."),
                 "Co-locate tightly collaborating types into cohesive feature modules and reduce cross-package chatter.",
@@ -611,8 +611,8 @@ public final class ArchitectureAssessmentV2Service {
             BigDecimal finalScore = m.packageNccd().isPresent()
                     ? CalibrationCurve.divide(tScore.add(nccdSpec.curve().evaluate(m.packageNccd().orElseThrow())), BigDecimal.valueOf(2))
                     : tScore;
-            String expl = "Type NCCD=" + CalibrationCurve.roundDisplay(m.typeNccd().orElseThrow())
-                    + m.packageNccd().map(p -> ", Package NCCD=" + CalibrationCurve.roundDisplay(p)).orElse("")
+            String expl = "Type NCCD=" + CalibrationCurve.formatDisplay(m.typeNccd().orElseThrow())
+                    + m.packageNccd().map(p -> ", Package NCCD=" + CalibrationCurve.formatDisplay(p)).orElse("")
                     + " (1.0 = balanced binary tree; <=2.5 healthy; >5.0 eroded).";
             nccdSub = new ArchitectureAssessmentV2.SubMetricResult(
                     nccdSpec.id(), nccdSpec.displayName(), nccdSpec.unit(), nccdSpec.subWeight(),
@@ -626,14 +626,14 @@ public final class ArchitectureAssessmentV2Service {
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D3_PROPAGATION_COST, m.normalizedPropagationCost(),
                 false, insufficient,
                 m.normalizedPropagationCost().map(v -> "Size-normalized Excess Propagation Cost="
-                        + CalibrationCurve.roundDisplay(v.multiply(CalibrationCurve.HUNDRED)) + "%"
-                        + m.rawPropagationCost().map(r -> " (raw PC=" + CalibrationCurve.roundDisplay(r.multiply(CalibrationCurve.HUNDRED)) + "%)").orElse(""))
+                        + CalibrationCurve.formatDisplay(v.multiply(CalibrationCurve.HUNDRED)) + "%"
+                        + m.rawPropagationCost().map(r -> " (raw PC=" + CalibrationCurve.formatDisplay(r.multiply(CalibrationCurve.HUNDRED)) + "%)").orElse(""))
                         .orElse("Fewer than 2 types in production scope."),
                 "Reduce transitive fan-out and cyclic core size so changes stay localized.",
                 List.of()));
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D3_EFF_COUPLING, m.excessInternalFanOut(),
                 false, insufficient,
-                m.excessInternalFanOut().map(v -> "Excess internal fan-out index=" + CalibrationCurve.roundDisplay(v)
+                m.excessInternalFanOut().map(v -> "Excess internal fan-out index=" + CalibrationCurve.formatDisplay(v)
                         + " (types exceeding 10 direct project dependencies: " + m.highFanOutWitnesses().size() + "+).")
                         .orElse("Fewer than 2 types in production scope."),
                 "Decompose orchestrator classes with >10 direct project dependencies into focused collaborators.",
@@ -651,21 +651,21 @@ public final class ArchitectureAssessmentV2Service {
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D4_SDP, m.sdpViolationRatio(),
                 false, insufficient,
                 m.sdpViolationRatio().map(v -> m.sdpViolationCount() + " Stable Dependencies Principle violations ("
-                        + CalibrationCurve.roundDisplay(v.multiply(CalibrationCurve.HUNDRED)) + "% of edges point from stable to unstable).")
+                        + CalibrationCurve.formatDisplay(v.multiply(CalibrationCurve.HUNDRED)) + "% of edges point from stable to unstable).")
                         .orElse("No inter-component edges to assess SDP."),
                 "Apply Dependency Inversion so stable packages depend on interfaces rather than volatile implementations.",
                 m.sdpWitnesses()));
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D4_MAIN_SEQUENCE, m.mainSequenceExcessDistance(),
                 false, insufficient,
                 m.mainSequenceExcessDistance().map(v -> "Size-weighted excess distance from Main Sequence="
-                        + CalibrationCurve.roundDisplay(v) + " (tolerance band D<=0.35).")
+                        + CalibrationCurve.formatDisplay(v) + " (tolerance band D<=0.35).")
                         .orElse("No eligible non-value packages to evaluate Main Sequence distance."),
                 "Introduce abstractions in rigid concrete Zone-of-Pain hubs or prune unused Zone-of-Uselessness interfaces.",
                 m.mainSequenceWitnesses()));
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D4_DSM_BACK_EDGES, m.dsmBackEdgeRatio(),
                 false, insufficient,
                 m.dsmBackEdgeRatio().map(v -> m.dsmBackEdgeCount() + " DSM levelization back-edges ("
-                        + CalibrationCurve.roundDisplay(v.multiply(CalibrationCurve.HUNDRED)) + "% of inter-package edges).")
+                        + CalibrationCurve.formatDisplay(v.multiply(CalibrationCurve.HUNDRED)) + "% of inter-package edges).")
                         .orElse("No inter-package edges to construct DSM levelization."),
                 "Eliminate upward DSM back-edges so package dependencies form a strict top-down hierarchy.",
                 m.dsmBackEdgeWitnesses()));
@@ -704,20 +704,20 @@ public final class ArchitectureAssessmentV2Service {
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D5_CROSSING_HUBS, m.crossingHubDensity(),
                 false, insufficient,
                 m.crossingHubDensity().map(v -> m.crossingHubCount() + " Crossing Hubs detected (high fan-in AND high fan-out; density="
-                        + CalibrationCurve.roundDisplay(v) + ").")
+                        + CalibrationCurve.formatDisplay(v) + ").")
                         .orElse("Fewer than 2 types in production scope."),
                 "Split Crossing hub classes that accumulate both heavy incoming callers and heavy outgoing dependencies.",
                 m.crossingHubWitnesses()));
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D5_FAT_COMPONENTS, m.fatComponentRatio(),
                 false, insufficient,
-                m.fatComponentRatio().map(v -> "Fat component excess ratio=" + CalibrationCurve.roundDisplay(v)
+                m.fatComponentRatio().map(v -> "Fat component excess ratio=" + CalibrationCurve.formatDisplay(v)
                         + " (types >30 members / packages >35 types).")
                         .orElse("Fewer than 2 types in production scope."),
                 "Extract cohesive sub-services from oversized classes and split fat packages along bounded-context lines.",
                 m.fatComponentWitnesses()));
         subs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D5_GINI, m.couplingGini(),
                 false, insufficient,
-                m.couplingGini().map(v -> "Coupling Gini coefficient=" + CalibrationCurve.roundDisplay(v)
+                m.couplingGini().map(v -> "Coupling Gini coefficient=" + CalibrationCurve.formatDisplay(v)
                         + " (<=0.55 normal OO Pareto skew; >0.75 centralized bottleneck).")
                         .orElse("Fewer than 8 connected types for statistically meaningful Gini skew."),
                 "Distribute orchestration responsibilities away from monolithic hub classes.",
@@ -749,13 +749,13 @@ public final class ArchitectureAssessmentV2Service {
             springSubs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D6_SPRING_FIELD_INJ, spring.fieldInjectionRatio(),
                     false, insufficient,
                     spring.fieldInjectionRatio().map(v -> spring.fieldInjectionCount() + " of " + spring.totalDiSiteCount()
-                            + " DI sites use field injection (" + CalibrationCurve.roundDisplay(v.multiply(CalibrationCurve.HUNDRED)) + "%).")
+                            + " DI sites use field injection (" + CalibrationCurve.formatDisplay(v.multiply(CalibrationCurve.HUNDRED)) + "%).")
                             .orElse("No DI sites observed."),
                     "Convert @Autowired/@Inject fields to constructor injection with final fields for immutability and testability.",
                     spring.fieldInjectionWitnesses()));
             springSubs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D6_SPRING_BEAN_CYCLES, spring.beanRelativeCyclicity(),
                     (spring.mustCyclicBeanCount() + spring.feasibleMayOnlyCyclicBeanCount()) > 0, insufficient,
-                    spring.beanRelativeCyclicity().map(v -> "Spring bean RC=" + CalibrationCurve.roundDisplay(v)
+                    spring.beanRelativeCyclicity().map(v -> "Spring bean RC=" + CalibrationCurve.formatDisplay(v)
                             + " (" + spring.mustCyclicBeanCount() + " MUST cyclic beans, "
                             + spring.feasibleMayOnlyCyclicBeanCount() + " jointly feasible MAY-only cyclic beans).")
                             .orElse("No Spring bean binding graph available in this context."),
@@ -788,7 +788,7 @@ public final class ArchitectureAssessmentV2Service {
                     poly.cycleWitnesses()));
             polySubs.add(evalSub(spec, ArchitectureScoreModelV2.SUB_D6_POLYGLOT_COUPLING, poly.syncCouplingExcess(),
                     false, insufficient,
-                    poly.syncCouplingExcess().map(v -> "Sync coupling excess=" + CalibrationCurve.roundDisplay(v)
+                    poly.syncCouplingExcess().map(v -> "Sync coupling excess=" + CalibrationCurve.formatDisplay(v)
                             + " (" + poly.syncEdgeCount() + " sync edges, " + poly.asyncEdgeCount() + " async event edges) [STATIC_CANDIDATE].")
                             .orElse("No cross-service edges."),
                     "Reduce synchronous fan-out (>3 downstream services) via event choreography or BFF aggregation.",

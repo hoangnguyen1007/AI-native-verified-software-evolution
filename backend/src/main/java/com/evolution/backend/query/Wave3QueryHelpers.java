@@ -945,6 +945,9 @@ public final class Wave3QueryHelpers {
         var index = CapturedFileIndex.forGraph(graph);
         var beanClasses = new ArrayList<SpringProxyTrapDetector.BeanClassInfo>();
         var intraCalls = new ArrayList<SpringProxyTrapDetector.IntraClassCall>();
+        var aopAdvices = new ArrayList<SpringAopMetadataExtractor.AdviceDeclaration>();
+        var aopPointcuts = new ArrayList<SpringAopMetadataExtractor.PointcutDefinition>();
+        var aopTargets = new ArrayList<SpringAopMetadataExtractor.TargetMethodDescriptor>();
         var failedPaths = new ArrayList<String>();
         var parser = new JavaParser(new ParserConfiguration().setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_21));
 
@@ -963,7 +966,9 @@ public final class Wave3QueryHelpers {
                     failedPaths.add(entry.path());
                     continue;
                 }
-                collectProxyCandidates(parsed.getResult().orElseThrow(), entry.path(), beanClasses, intraCalls);
+                collectProxyCandidates(
+                        parsed.getResult().orElseThrow(), entry.path(),
+                        beanClasses, intraCalls, aopAdvices, aopPointcuts, aopTargets);
             } catch (RuntimeException ex) {
                 failedPaths.add(entry.path() + ":" + ex.getClass().getSimpleName());
             }
@@ -972,11 +977,13 @@ public final class Wave3QueryHelpers {
             return new PassiveScanResult<>(List.of(), scanned, totalCandidates,
                     totalCandidates > scanned, List.copyOf(failedPaths));
         }
+        var aopResult = reconstructAopResultFromGraphOrSource(
+                graph, aopAdvices, aopPointcuts, aopTargets);
         var result = SpringProxyTrapDetector.detectVariabilityAware(
                 graph.snapshot(),
                 beanClasses,
                 intraCalls,
-                SpringAopMetadataExtractor.Result.empty(),
+                aopResult,
                 proxyModeTruth);
         var list = new ArrayList<Map<String, Object>>(result.findings().size());
         for (var finding : result.findings()) {
@@ -988,20 +995,86 @@ public final class Wave3QueryHelpers {
                 totalCandidates > scanned, List.copyOf(failedPaths));
     }
 
+    private static SpringAopMetadataExtractor.Result reconstructAopResultFromGraphOrSource(
+            KnowledgeGraph graph,
+            List<SpringAopMetadataExtractor.AdviceDeclaration> advices,
+            List<SpringAopMetadataExtractor.PointcutDefinition> pointcuts,
+            List<SpringAopMetadataExtractor.TargetMethodDescriptor> targets) {
+        var adviceEdges = new ArrayList<SpringAopMetadataExtractor.AdviceEdge>();
+        var proxiedEdges = new ArrayList<SpringAopMetadataExtractor.ProxiedBeanEdge>();
+        for (var ev : graph.evidence()) {
+            if (!SpringAopMetadataExtractor.EVIDENCE_FAMILY_AOP_ADVICE.equals(ev.family())) continue;
+            var m = parseObj(ev.canonicalJson());
+            String edgeType = str(m.get("edgeType"));
+            if (SpringAopMetadataExtractor.EDGE_ADVISES_METHOD.equals(edgeType)) {
+                try {
+                    var kind = SpringAopMetadataExtractor.AdviceKind.valueOf(str(m.get("adviceKind")));
+                    int order = m.get("order") instanceof Number n ? n.intValue() : Integer.MAX_VALUE;
+                    int line = m.get("line") instanceof Number n ? n.intValue() : 1;
+                    adviceEdges.add(new SpringAopMetadataExtractor.AdviceEdge(
+                            str(m.get("aspectClass")), str(m.get("adviceMethod")), kind, order,
+                            str(m.get("pointcut")), str(m.get("targetClass")), str(m.get("targetMethod")),
+                            str(m.get("sourceFile")), line,
+                            com.evolution.analysis.contract.semantic.TrustTier.SOURCE_SYNTAX));
+                } catch (IllegalArgumentException ignored) {}
+            } else if (SpringAopMetadataExtractor.EDGE_PROXIED_BY_ASPECT.equals(edgeType)) {
+                int order = m.get("order") instanceof Number n ? n.intValue() : Integer.MAX_VALUE;
+                var kinds = new ArrayList<SpringAopMetadataExtractor.AdviceKind>();
+                if (m.get("adviceKinds") instanceof List<?> rawKinds) {
+                    for (Object k : rawKinds) {
+                        try {
+                            kinds.add(SpringAopMetadataExtractor.AdviceKind.valueOf(String.valueOf(k)));
+                        } catch (IllegalArgumentException ignored) {}
+                    }
+                }
+                proxiedEdges.add(new SpringAopMetadataExtractor.ProxiedBeanEdge(
+                        str(m.get("targetClass")), str(m.get("aspectClass")), order, kinds,
+                        com.evolution.analysis.contract.semantic.TrustTier.SOURCE_SYNTAX));
+            }
+        }
+        if (!adviceEdges.isEmpty() || !proxiedEdges.isEmpty()) {
+            return new SpringAopMetadataExtractor.Result(
+                    graph.identity(), List.copyOf(advices), List.copyOf(pointcuts),
+                    adviceEdges, proxiedEdges, List.of());
+        }
+        if (!advices.isEmpty() || !pointcuts.isEmpty()) {
+            return SpringAopMetadataExtractor.match(graph.snapshot(), advices, pointcuts, targets);
+        }
+        return SpringAopMetadataExtractor.Result.empty();
+    }
+
     private static void collectProxyCandidates(
             CompilationUnit cu,
             String path,
             List<SpringProxyTrapDetector.BeanClassInfo> beanClasses,
-            List<SpringProxyTrapDetector.IntraClassCall> intraCalls) {
+            List<SpringProxyTrapDetector.IntraClassCall> intraCalls,
+            List<SpringAopMetadataExtractor.AdviceDeclaration> aopAdvices,
+            List<SpringAopMetadataExtractor.PointcutDefinition> aopPointcuts,
+            List<SpringAopMetadataExtractor.TargetMethodDescriptor> aopTargets) {
         String pkg = cu.getPackageDeclaration().map(p -> p.getNameAsString()).orElse("");
         for (var cls : cu.findAll(ClassOrInterfaceDeclaration.class)) {
             if (cls.isInterface()) continue;
             String fqn = pkg.isEmpty() ? cls.getNameAsString() : pkg + "." + cls.getNameAsString();
             var clsAnns = annotationNames(cls.getAnnotations());
             var clsMods = modifierNames(cls.getModifiers());
+            boolean isAspect = clsAnns.contains("Aspect") || clsAnns.contains("org.aspectj.lang.annotation.Aspect");
+            int aspectOrder = Integer.MAX_VALUE;
+            for (var ann : cls.getAnnotations()) {
+                if ("Order".equals(ann.getNameAsString()) || "org.springframework.core.annotation.Order".equals(ann.getNameAsString())) {
+                    String raw = ann.toString();
+                    var matcher = java.util.regex.Pattern.compile("(-?\\d+)").matcher(raw);
+                    if (matcher.find()) {
+                        try { aspectOrder = Integer.parseInt(matcher.group(1)); } catch (NumberFormatException ignored) {}
+                    }
+                }
+            }
             var interfaces = new TreeSet<String>();
             for (var impl : cls.getImplementedTypes()) {
                 interfaces.add(impl.getNameAsString());
+            }
+            var superTypes = new TreeSet<String>(interfaces);
+            for (var ext : cls.getExtendedTypes()) {
+                superTypes.add(ext.getNameAsString());
             }
             var injectedSelfNames = new HashSet<String>();
             var concreteInjections = new TreeSet<String>();
@@ -1027,6 +1100,38 @@ public final class Wave3QueryHelpers {
                 int line = m.getBegin().map(p -> p.line).orElse(1);
                 String sig = m.getDeclarationAsString(false, false, false);
                 methods.add(new SpringProxyTrapDetector.MethodInfo(fqn, m.getNameAsString(), mMods, mAnns, path, line, sig));
+                var paramTypes = new ArrayList<String>(m.getParameters().size());
+                for (var param : m.getParameters()) {
+                    paramTypes.add(param.getType().asString());
+                }
+                aopTargets.add(new SpringAopMetadataExtractor.TargetMethodDescriptor(
+                        fqn, m.getNameAsString(), m.getType().asString(), paramTypes,
+                        mMods, clsAnns, mAnns, superTypes, path, line));
+                if (isAspect) {
+                    for (var ann : m.getAnnotations()) {
+                        String aName = ann.getNameAsString();
+                        String aSimple = aName.contains(".") ? aName.substring(aName.lastIndexOf('.') + 1) : aName;
+                        String expr = extractAnnotationExprValue(ann);
+                        if ("Pointcut".equals(aSimple) && !expr.isBlank()) {
+                            aopPointcuts.add(new SpringAopMetadataExtractor.PointcutDefinition(
+                                    fqn, m.getNameAsString(), expr, path, line));
+                        } else {
+                            SpringAopMetadataExtractor.AdviceKind advKind = switch (aSimple) {
+                                case "Around" -> SpringAopMetadataExtractor.AdviceKind.AROUND;
+                                case "Before" -> SpringAopMetadataExtractor.AdviceKind.BEFORE;
+                                case "AfterReturning" -> SpringAopMetadataExtractor.AdviceKind.AFTER_RETURNING;
+                                case "AfterThrowing" -> SpringAopMetadataExtractor.AdviceKind.AFTER_THROWING;
+                                case "After" -> SpringAopMetadataExtractor.AdviceKind.AFTER;
+                                default -> null;
+                            };
+                            if (advKind != null) {
+                                aopAdvices.add(new SpringAopMetadataExtractor.AdviceDeclaration(
+                                        fqn, m.getNameAsString(), advKind, aspectOrder, expr, path, line,
+                                        com.evolution.analysis.contract.semantic.TrustTier.SOURCE_SYNTAX));
+                            }
+                        }
+                    }
+                }
                 m.findAll(MethodCallExpr.class).forEach(call -> {
                     String targetName = call.getNameAsString();
                     if (!methodNames.contains(targetName)) return;
@@ -1052,6 +1157,34 @@ public final class Wave3QueryHelpers {
             beanClasses.add(new SpringProxyTrapDetector.BeanClassInfo(
                     fqn, clsMods, clsAnns, isBean, methods, path, clsLine, interfaces, concreteInjections));
         }
+    }
+
+    private static String extractAnnotationExprValue(AnnotationExpr ann) {
+        if (ann.isSingleMemberAnnotationExpr()) {
+            return stripQuotes(ann.asSingleMemberAnnotationExpr().getMemberValue().toString());
+        }
+        if (ann.isNormalAnnotationExpr()) {
+            String fallback = "";
+            for (var pair : ann.asNormalAnnotationExpr().getPairs()) {
+                String k = pair.getNameAsString();
+                if ("pointcut".equals(k)) {
+                    return stripQuotes(pair.getValue().toString());
+                }
+                if ("value".equals(k)) {
+                    fallback = stripQuotes(pair.getValue().toString());
+                }
+            }
+            return fallback;
+        }
+        return "";
+    }
+
+    private static String stripQuotes(String s) {
+        String t = s == null ? "" : s.trim();
+        if (t.length() >= 2 && t.startsWith("\"") && t.endsWith("\"")) {
+            return t.substring(1, t.length() - 1);
+        }
+        return t;
     }
 
     private static PassiveScanResult<Map<String, List<FailCloseResilienceAnalyzer.MethodErrorSummary>>> collectCapturedErrorSummaries(

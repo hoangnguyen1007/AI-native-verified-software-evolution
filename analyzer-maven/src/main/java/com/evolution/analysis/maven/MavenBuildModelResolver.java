@@ -191,6 +191,53 @@ public final class MavenBuildModelResolver {
                         continue;
                     }
                 }
+                if (!acquiredCoordinate && policy.remoteRepositories().isEmpty()
+                        && Boolean.parseBoolean(System.getProperty("evo.maven.offlineParentFallback", "true"))
+                        && !cacheUnavailable && cache != null
+                        && isCompatibleParentOrBom(coordinate)) {
+                    Optional<MavenCoordinate> fallback = cache.findClosestCachedSameMajorPom(coordinate);
+                    if (fallback.isPresent()) {
+                        MavenCoordinate fallbackCoord = fallback.orElseThrow();
+                        if (!supplied.containsKey(fallbackCoord.notation())) {
+                            try {
+                                LocalArtifactCache.Material material = cache.pom(fallbackCoord);
+                                PomInput input = new PomInput(material.bytes());
+                                String fbPath = material.record().repositoryPath().orElseThrow();
+                                supplied.put(fallbackCoord.notation(), Map.entry(fallbackCoord, input));
+                                acquired.add(new MavenBuildModelResolution.AcquiredPom(
+                                        fallbackCoord,
+                                        MavenBuildModelResolution.Origin.LOCAL_CACHE,
+                                        fbPath,
+                                        material.record().contentDigest(),
+                                        material.record().size()));
+                                attempts.add(new MavenBuildModelResolution.Attempt(
+                                        fallbackCoord,
+                                        MavenBuildModelResolution.Origin.LOCAL_CACHE,
+                                        fbPath,
+                                        MavenBuildModelResolution.AttemptOutcome.SUCCEEDED,
+                                        Optional.of(material.record().contentDigest())));
+                                problems.add(new MavenBuildModelResolution.Problem(
+                                        MavenBuildModelResolution.ProblemReason.MISSING_POM,
+                                        "offline-parent-fallback:" + coordinate.notation() + "->" + fallbackCoord.notation()));
+                                acquiredBytes += material.record().size();
+                                acquiredCoordinate = true;
+                            } catch (LocalArtifactCache.Failure fbFailure) {
+                                attempts.add(new MavenBuildModelResolution.Attempt(
+                                        fallbackCoord,
+                                        MavenBuildModelResolution.Origin.LOCAL_CACHE,
+                                        coordinatePath(fallbackCoord),
+                                        map(fbFailure),
+                                        Optional.empty()));
+                            }
+                        } else {
+                            // Already supplied in an earlier pass; record transparent provenance and advance.
+                            problems.add(new MavenBuildModelResolution.Problem(
+                                    MavenBuildModelResolution.ProblemReason.MISSING_POM,
+                                    "offline-parent-fallback:" + coordinate.notation() + "->" + fallbackCoord.notation()));
+                            acquiredCoordinate = true;
+                        }
+                    }
+                }
                 RemoteAcquisition remote = new RemoteAcquisition(
                         Optional.empty(), Optional.empty(), List.of(), List.of(), false);
                 if (!acquiredCoordinate && !policy.remoteRepositories().isEmpty()) {
@@ -420,6 +467,14 @@ public final class MavenBuildModelResolver {
         return new RemoteAcquisition(Optional.empty(),Optional.empty(),attempts,List.of(new MavenBuildModelResolution.Problem(
                 coordinate.version().endsWith("-SNAPSHOT")?MavenBuildModelResolution.ProblemReason.REMOTE_SNAPSHOT_UNSUPPORTED:
                         MavenBuildModelResolution.ProblemReason.REMOTE_REQUEST_FAILED,coordinate.notation())));
+    }
+
+    static boolean isCompatibleParentOrBom(MavenCoordinate coordinate) {
+        if (coordinate == null) return false;
+        String artifact = coordinate.artifactId();
+        return artifact.endsWith("-parent")
+                || artifact.endsWith("-dependencies")
+                || artifact.endsWith("-bom");
     }
 
     private static MavenBuildModelResolution.Attempt remoteAttempt(

@@ -286,16 +286,16 @@ class PolicyEvaluatorTest {
                 MetadataConsistencyRulePack.EvaluationOptions.defaults());
 
         assertEquals(AssessmentStatus.COMPLETE, report.status());
-        assertEquals(8, report.rules().size());
+        assertEquals(9, report.rules().size());
         assertEquals(1, report.findingsForRule("custom.forbid-prototype-xml-scope").size());
         assertEquals(Classification.MUST, report.findingsForRule("custom.forbid-prototype-xml-scope").getFirst().classification());
 
-        // Built-in pack shortcut runs all 7 rules cleanly
+        // Built-in pack shortcut runs all 8 rules cleanly
         var packOnly = evaluator.evaluateMetadataConsistencyPack(
                 service, f.context,
                 MetadataConsistencyRulePack.ClasspathTypeLookup.emptyComplete(),
                 MetadataConsistencyRulePack.EvaluationOptions.defaults());
-        assertEquals(7, packOnly.rules().size());
+        assertEquals(8, packOnly.rules().size());
         assertEquals(Classification.NEVER, packOnly.classification());
 
         // Invalid metadata YAML stays WITHHELD + UNKNOWN with compilation gaps
@@ -345,7 +345,7 @@ class PolicyEvaluatorTest {
 
         assertEquals(AssessmentStatus.COMPLETE, report.status());
         assertEquals(Classification.MUST, report.classification());
-        assertEquals(2, report.rules().size());
+        assertEquals(3, report.rules().size());
         assertEquals(1, report.findingsForRule(com.evolution.analysis.spring.universal.SpringProxyTrapDetector.RULE_SELF_INVOCATION_BYPASS).size());
         assertEquals(2, report.findingsForRule(com.evolution.analysis.spring.universal.SpringProxyTrapDetector.RULE_CGLIB_PRIVATE_FINAL_TRAP).size());
         assertEquals(report.identity(), evaluator.evaluateSpringProxyTraps(
@@ -361,5 +361,123 @@ class PolicyEvaluatorTest {
         assertEquals(1, selfOnly.rules().size());
         assertEquals(1, selfOnly.findings().size());
         assertTrue(selfOnly.findingsForRule(com.evolution.analysis.spring.universal.SpringProxyTrapDetector.RULE_CGLIB_PRIVATE_FINAL_TRAP).isEmpty());
+
+        // 3. JDK dynamic proxy type trap maps WARNING -> Classification.MAY in PolicyEvaluator
+        var ifaceService = new com.evolution.analysis.spring.universal.SpringProxyTrapDetector.BeanClassInfo(
+                "com.acme.BillingServiceImpl",
+                Set.of("public"),
+                Set.of("org.springframework.stereotype.Service"),
+                false,
+                List.of(new com.evolution.analysis.spring.universal.SpringProxyTrapDetector.MethodInfo(
+                        "com.acme.BillingServiceImpl", "charge", Set.of("public"),
+                        Set.of("org.springframework.transaction.annotation.Transactional"),
+                        "BillingServiceImpl.java", 14, "charge()")),
+                "BillingServiceImpl.java",
+                8,
+                Set.of("com.acme.BillingService"),
+                Set.of("com.acme.BillingServiceImpl"));
+        var jdkReport = evaluator.evaluateSpringProxyTraps(
+                snap, List.of(ifaceService), List.of(),
+                com.evolution.analysis.spring.universal.SpringAopMetadataExtractor.Result.empty(),
+                com.evolution.analysis.spring.universal.SpringProxyTrapDetector.ProxyModeTruth.MUST_JDK_PROXY,
+                Set.of(com.evolution.analysis.spring.universal.SpringProxyTrapDetector.RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP));
+        assertEquals(1, jdkReport.findings().size());
+        assertEquals(Classification.MUST, jdkReport.findings().getFirst().classification());
+
+        var mayReport = evaluator.evaluateSpringProxyTraps(
+                snap, List.of(ifaceService), List.of(),
+                com.evolution.analysis.spring.universal.SpringAopMetadataExtractor.Result.empty(),
+                com.evolution.analysis.spring.universal.SpringProxyTrapDetector.ProxyModeTruth.MAY_BOTH_MODES,
+                Set.of(com.evolution.analysis.spring.universal.SpringProxyTrapDetector.RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP));
+        assertEquals(1, mayReport.findings().size());
+        assertEquals(Classification.MAY, mayReport.findings().getFirst().classification());
+    }
+
+    @Test void callableScopeWeavesSpringDiAndAopWovenCallEdgesDeterministically() {
+        var repo = RepositoryIdentity.fromCanonicalCoordinate("https://example.test/callable-weave");
+        var snap = SnapshotIdentity.from(repo, ContentDigest.sha256Utf8("callable-snap"));
+        String ctx = ContentDigest.sha256Utf8("ctx:callable").value();
+        String sCtx = ContentDigest.sha256Utf8("ctx:spring-callable").value();
+        var ctxEv = GraphEvidence.capture("analysis.manifest", Map.of("schema", "test"));
+        var sCtxEv = GraphEvidence.capture("spring.context", Map.of("role", "spring"));
+
+        String tCaller = ContentDigest.sha256Utf8("t:Caller").value();
+        String tApi = ContentDigest.sha256Utf8("t:Api").value();
+        String tImpl = ContentDigest.sha256Utf8("t:Impl").value();
+        String mCallerGo = ContentDigest.sha256Utf8("m:Caller#go").value();
+        String mApiRun = ContentDigest.sha256Utf8("m:Api#run").value();
+        String mImplRun = ContentDigest.sha256Utf8("m:Impl#run").value();
+        String mAdvice = ContentDigest.sha256Utf8("m:AuditAspect#around").value();
+        String springInj = ContentDigest.sha256Utf8("inj:Impl").value();
+        String springBean = ContentDigest.sha256Utf8("b:Impl").value();
+
+        var evCaller = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.Caller", "origin", "PROJECT"), "spelling", "Caller", "typeKind", "CLASS"));
+        var evApi = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.Api", "origin", "PROJECT"), "spelling", "Api", "typeKind", "INTERFACE"));
+        var evImpl = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.Impl", "origin", "PROJECT"), "spelling", "Impl", "typeKind", "CLASS",
+                "superTypes", List.of("com.acme.Api")));
+        var evGo = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.Caller.go()", "origin", "PROJECT"), "spelling", "go"));
+        var evApiRun = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.Api.run()", "origin", "PROJECT"), "spelling", "run"));
+        var evImplRun = GraphEvidence.capture("java.declaration", Map.of(
+                "entity", Map.of("canonicalName", "com.acme.Impl.run()", "origin", "PROJECT"), "spelling", "run"));
+        var evDecl = GraphEvidence.capture("java.declares", Map.of("role", "member"));
+        var evCall = GraphEvidence.capture("java.calls", Map.of("role", "call"));
+        var evBean = GraphEvidence.capture("spring.candidate", Map.of("exposedTypes", List.of("com.acme.Impl", "com.acme.Api")));
+        var evBind = GraphEvidence.capture("spring.selected-binding", Map.of("bean", "impl"));
+        var evImplEdge = GraphEvidence.capture("java.implements", Map.of("role", "implements"));
+        var evAdv = GraphEvidence.capture("spring.aop-advice", Map.of("kind", "AROUND"));
+        var evAdvNoProps = GraphEvidence.capture("spring.aop-advice", Map.of());
+
+        var graph = new KnowledgeGraph(
+                snap,
+                List.of(
+                        new KnowledgeGraph.Context(ctx, snap, Optional.empty(), ctxEv.identity()),
+                        new KnowledgeGraph.Context(sCtx, snap, Optional.empty(), sCtxEv.identity())),
+                List.of(
+                        new KnowledgeGraph.Node(tCaller, ctx, "TYPE", List.of(evCaller.identity())),
+                        new KnowledgeGraph.Node(tApi, ctx, "TYPE", List.of(evApi.identity())),
+                        new KnowledgeGraph.Node(tImpl, ctx, "TYPE", List.of(evImpl.identity())),
+                        new KnowledgeGraph.Node(mCallerGo, ctx, "METHOD", List.of(evGo.identity())),
+                        new KnowledgeGraph.Node(mApiRun, ctx, "METHOD", List.of(evApiRun.identity())),
+                        new KnowledgeGraph.Node(mImplRun, ctx, "METHOD", List.of(evImplRun.identity())),
+                        new KnowledgeGraph.Node(mAdvice, ctx, "ADVICE", List.of(evAdv.identity())),
+                        new KnowledgeGraph.Node(springInj, sCtx, "SPRING_INJECTION", List.of(evBind.identity())),
+                        new KnowledgeGraph.Node(springBean, sCtx, "BEAN_DEFINITION_CANDIDATE", List.of(evBean.identity()))),
+                List.of(
+                        new KnowledgeGraph.Edge(ContentDigest.sha256Utf8("e:impl").value(), ctx, "java.implements",
+                                tImpl, new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED, List.of(tApi), Optional.empty()),
+                                List.of(evImplEdge.identity()), Optional.empty()),
+                        new KnowledgeGraph.Edge(ContentDigest.sha256Utf8("e:d1").value(), ctx, "graph.declares",
+                                tCaller, new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED, List.of(mCallerGo), Optional.empty()),
+                                List.of(evDecl.identity()), Optional.empty()),
+                        new KnowledgeGraph.Edge(ContentDigest.sha256Utf8("e:d2").value(), ctx, "graph.declares",
+                                tApi, new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED, List.of(mApiRun), Optional.empty()),
+                                List.of(evDecl.identity()), Optional.empty()),
+                        new KnowledgeGraph.Edge(ContentDigest.sha256Utf8("e:d3").value(), ctx, "graph.declares",
+                                tImpl, new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED, List.of(mImplRun), Optional.empty()),
+                                List.of(evDecl.identity()), Optional.empty()),
+                        new KnowledgeGraph.Edge(ContentDigest.sha256Utf8("e:call").value(), ctx, "java.calls",
+                                mCallerGo, new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED, List.of(mApiRun), Optional.empty()),
+                                List.of(evCall.identity()), Optional.empty()),
+                        new KnowledgeGraph.Edge(ContentDigest.sha256Utf8("e:bind").value(), sCtx, "spring.selected-binding",
+                                springInj, new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED, List.of(springBean), Optional.empty()),
+                                List.of(evBind.identity()), Optional.empty()),
+                        new KnowledgeGraph.Edge(ContentDigest.sha256Utf8("e:aop").value(), ctx, "ADVISES_METHOD",
+                                mAdvice, new KnowledgeGraph.Target(KnowledgeGraph.TargetState.RESOLVED, List.of(mImplRun), Optional.empty()),
+                                List.of(evAdvNoProps.identity()), Optional.empty())),
+                List.of(ctxEv, sCtxEv, evCaller, evApi, evImpl, evGo, evApiRun, evImplRun, evDecl, evCall, evBean, evBind, evImplEdge, evAdv, evAdvNoProps));
+
+        var service = new ArchitectureQueryService(graph);
+        var result = service.edges(Request.callableCallGraph(graph.identity(), ctx), Page.first());
+        assertTrue(result.items().stream().anyMatch(e -> e.kinds().contains("spring.di-woven-call")
+                && e.source().equals(mCallerGo) && e.target().equals(mImplRun)),
+                () -> "Expected spring.di-woven-call in Scope.CALLABLE, got " + result.items());
+        assertTrue(result.items().stream().anyMatch(e -> e.kinds().contains("spring.aop-woven-call")
+                && e.source().equals(mAdvice) && e.target().equals(mImplRun)),
+                () -> "Expected spring.aop-woven-call in Scope.CALLABLE, got " + result.items());
     }
 }

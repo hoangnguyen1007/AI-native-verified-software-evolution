@@ -1090,13 +1090,9 @@ final class Extraction {
             return assembled;
         }
 
-        if (prevEntry.hasPassiveStubs()) {
-            incrementalStats = ModuleIncrementalCache.IncrementalStats.cold(0, "previous-passive-stubs");
-            return Optional.empty();
-        }
-
         // 4. CASE A (Early Cutoff) & CASE B (Unbounded Fixpoint +
         // LazySkeletonTypeSolver)
+        // Passive stubs are checked selectively at touchesPassiveStubs(...) below so unaffected edits keep ABI early cutoff.
         // Parse ONLY changedOrAddedInputs first!
         int parsePermits = IncrementalAndParallelSupport.acquireExtraPermits(changedOrAddedInputs.size());
         IncrementalAndParallelSupport.RawParsedSource[] rawChanged;

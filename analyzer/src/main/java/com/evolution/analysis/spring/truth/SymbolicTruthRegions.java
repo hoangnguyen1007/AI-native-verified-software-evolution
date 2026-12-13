@@ -425,6 +425,7 @@ public final class SymbolicTruthRegions {
         if (complete && compatible && !traces.isEmpty()) {
             try {
                 var sliceBuilder = new SlicedDdnnfCompiler.SliceBuilder();
+                markExogenousChoices(c, sliceBuilder);
                 encodeChoiceGroupsIntoSlice(c.domainChoiceGroups, sliceBuilder);
                 if (feasibility.yes() != TRUE) {
                     sliceBuilder.addFormulaRoot(feasibility.yes());
@@ -441,13 +442,13 @@ public final class SymbolicTruthRegions {
                 var compiled = SlicedDdnnfCompiler.compile(sliceBuilder.build(), ddnnfLimits);
                 if (compiled.isComplete()) {
                     stagedDdnnf = compiled.ddnnf().orElseThrow();
-                    BigInteger total = stagedDdnnf.countModels();
+                    BigInteger total = stagedDdnnf.countProjectedModels();
                     if (total.signum() > 0) {
                         validWorldCount = Optional.of(total);
                         BigInteger[] counts = new BigInteger[traces.size()];
                         BigInteger sum = BigInteger.ZERO;
                         for (int t = 0; t < traces.size(); t++) {
-                            counts[t] = stagedDdnnf.countModelsUnder(traceCubeLits[t]);
+                            counts[t] = stagedDdnnf.countProjectedModelsUnder(traceCubeLits[t]);
                             sum = sum.add(counts[t]);
                         }
                         if (sum.equals(total)) {
@@ -524,6 +525,7 @@ public final class SymbolicTruthRegions {
                             }
                         }
                         var factSlice = new SlicedDdnnfCompiler.SliceBuilder();
+                        markExogenousChoices(c, factSlice);
                         encodeChoiceGroupsIntoSlice(c.domainChoiceGroups, factSlice);
                         if (feasibility.yes() != TRUE) {
                             factSlice.addFormulaRoot(feasibility.yes());
@@ -531,7 +533,7 @@ public final class SymbolicTruthRegions {
                         int yesLit = factSlice.encodeFormula(or(yesCubes));
                         var factCompiled = SlicedDdnnfCompiler.compile(factSlice.build(), ddnnfLimits);
                         if (factCompiled.isComplete()) {
-                            BigInteger trueWorlds = factCompiled.ddnnf().orElseThrow().countModelsUnder(yesLit);
+                            BigInteger trueWorlds = factCompiled.ddnnf().orElseThrow().countProjectedModelsUnder(yesLit);
                             mayRatio = Optional.of(SlicedDdnnfCompiler.computeExposureRatio(trueWorlds, total));
                         } else {
                             ddnnfBounded = true;
@@ -555,6 +557,14 @@ public final class SymbolicTruthRegions {
         }
         return new StagedResult(input, complete, traces, regions, List.copyOf(c.formulas.values()), c.queries, issues,
                 List.copyOf(gaps), validWorldCount);
+    }
+
+    private static void markExogenousChoices(
+            Compilation c,
+            SlicedDdnnfCompiler.SliceBuilder builder) {
+        for (String choiceVar : c.choices.keySet()) {
+            builder.markExogenous(choiceVar);
+        }
     }
 
     private static void encodeChoiceGroupsIntoSlice(
@@ -776,6 +786,7 @@ public final class SymbolicTruthRegions {
             if (feasibilityStatus == SATISFIABLE) {
                 try {
                     var sliceBuilder = new SlicedDdnnfCompiler.SliceBuilder();
+                    markExogenousChoices(this, sliceBuilder);
                     encodeChoiceGroupsIntoSlice(domainChoiceGroups, sliceBuilder);
                     if (feasible.yes() != TRUE) {
                         sliceBuilder.addFormulaRoot(feasible.yes());
@@ -787,7 +798,7 @@ public final class SymbolicTruthRegions {
                     var compileRes = SlicedDdnnfCompiler.compile(sliceBuilder.build(), ddnnfLimits);
                     if (compileRes.isComplete()) {
                         sliceDdnnf = compileRes.ddnnf().orElseThrow();
-                        BigInteger total = sliceDdnnf.countModels();
+                        BigInteger total = sliceDdnnf.countProjectedModels();
                         if (total.signum() > 0) {
                             validWorldCount = Optional.of(total);
                         }
@@ -828,7 +839,7 @@ public final class SymbolicTruthRegions {
                     } else if (classification == TruthRegionEvaluation.Classification.NEVER) {
                         mayRatio = Optional.of(BigDecimal.ZERO);
                     } else if (classification == TruthRegionEvaluation.Classification.MAY) {
-                        BigInteger trueWorlds = sliceDdnnf.countModelsUnder(occYesLits[i]);
+                        BigInteger trueWorlds = sliceDdnnf.countProjectedModelsUnder(occYesLits[i]);
                         mayRatio = Optional.of(SlicedDdnnfCompiler.computeExposureRatio(trueWorlds, total));
                     }
                 }

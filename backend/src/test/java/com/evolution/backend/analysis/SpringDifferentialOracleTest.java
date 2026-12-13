@@ -478,6 +478,9 @@ class SpringDifferentialOracleTest {
                 () -> "Expected warm computeDetailedSlices median < 50 ms on Boot 3.4 JAR, got " + detailedStats[0] + " ms");
         assertTrue(coiStats[0] < 120.0,
                 () -> "Expected warm sliceStarterGraph median < 120 ms on Boot 3.4 JAR, got " + coiStats[0] + " ms");
+        final int exceeding64 = lastCoi.slicesExceedingBudget();
+        assertTrue(exceeding64 < 15,
+                () -> "Expected < 15 Boot 3.4 slices exceeding 64 vars after type-filtered COI, got " + exceeding64);
 
         Set<String> basePassiveClasspath = passiveRuntimeClasspathIndex();
         Set<String> basePassiveResources = passiveRuntimeResourcesIndex();
@@ -614,8 +617,78 @@ class SpringDifferentialOracleTest {
         final int finalTestedConfigs = testedConfigs;
         assertTrue(finalTestedConfigs >= 100,
                 () -> "Expected >= 100 real Spring Boot AutoConfigurations verified against runtime, got " + finalTestedConfigs);
+        final int finalStartupFailed = startupFailedConfigs;
+        assertEquals(0, finalStartupFailed,
+                () -> "Expected 0 startup failures across real Spring Boot AutoConfigurations, got " + finalStartupFailed);
         assertEquals(0, falseMust, () -> "Unsound False-MUST in broad Boot 3.4 oracle: " + soundnessFailures);
         assertEquals(0, falseNever, () -> "Unsound False-NEVER in broad Boot 3.4 oracle: " + soundnessFailures);
+    }
+
+    @Test
+    void multiWorldPropertyAndProfileDifferentialOracleZeroFalseMustFalseNever() throws Exception {
+        Path bootJar = locateRuntimeBootAutoconfigureJar();
+        var dep = new BinaryInput(
+                new ClasspathEntry(ClasspathEntryKind.DEPENDENCY,
+                        "org.springframework.boot:spring-boot-autoconfigure:runtime",
+                        ContentDigest.sha256(Files.readAllBytes(bootJar))),
+                bootJar);
+        var scan = BytecodeAutoConfigScanner.scan(
+                List.of(dep), FrameworkGeneration.MetadataPolicy.IMPORTS, BytecodeAutoConfigScanner.Limits.defaults());
+        Set<String> basePassiveClasspath = passiveRuntimeClasspathIndex();
+
+        var multiWorldCases = List.of(
+                new RealAutoConfigCase(
+                        "MW_Jmx_ProfileAndProperty", "MultiWorldPropertyProfile",
+                        List.of(JmxAutoConfiguration.class), List.of(), Set.of(),
+                        List.of(
+                                Dimension.property("spring.jmx.enabled", List.of(Optional.empty(), Optional.of("false"), Optional.of("true"))),
+                                Dimension.profile("ops")),
+                        List.of("mbeanExporter", "objectNamingStrategy")),
+                new RealAutoConfigCase(
+                        "MW_Aop_PropertyAndCglib", "MultiWorldPropertyMatrix",
+                        List.of(AopAutoConfiguration.class), List.of(), Set.of(),
+                        List.of(
+                                Dimension.property("spring.aop.auto", List.of(Optional.empty(), Optional.of("false"), Optional.of("true"))),
+                                Dimension.property("spring.aop.proxy-target-class", List.of(Optional.empty(), Optional.of("false"), Optional.of("true")))),
+                        List.of("forceAutoProxyCreatorToUseClassProxying")),
+                new RealAutoConfigCase(
+                        "MW_TaskAndLifecycle", "MultiWorldScheduling",
+                        List.of(TaskExecutionAutoConfiguration.class, TaskSchedulingAutoConfiguration.class, LifecycleAutoConfiguration.class),
+                        List.of(), Set.of(),
+                        List.of(
+                                Dimension.property("spring.task.scheduling.shutdown.await-termination", List.of(Optional.empty(), Optional.of("true"))),
+                                Dimension.profile("worker")),
+                        List.of("applicationTaskExecutor", "taskScheduler", "lifecycleProcessor")));
+
+        int falseMust = 0;
+        int falseNever = 0;
+        boolean sawMayFlip = false;
+        var failures = new ArrayList<String>();
+
+        for (var c : multiWorldCases) {
+            var oracle = evaluateRealBootApplicationContextRunner(c);
+            var rootFqns = c.autoConfigs().stream().map(Class::getName).toList();
+            var sat = StarterAutoConfigSatReasoner.evaluateAutoConfigCohort(
+                    scan, rootFqns, c.dimensions(), basePassiveClasspath,
+                    StarterAutoConfigSatReasoner.UserBeanInventory.empty(), Map.of(), c.beansToCheck());
+            for (String bean : c.beansToCheck()) {
+                String cls = sat.beanClassifications().get(bean);
+                assertNotNull(cls, () -> "Missing SAT classification for " + c.name() + "#" + bean);
+                RuntimeModality actual = oracle.modalities().get(bean);
+                if ("MUST".equals(cls) && actual != RuntimeModality.MUST) {
+                    falseMust++;
+                    failures.add(c.name() + "#" + bean + " evo=MUST runtime=" + actual);
+                } else if ("NEVER".equals(cls) && actual != RuntimeModality.NEVER) {
+                    falseNever++;
+                    failures.add(c.name() + "#" + bean + " evo=NEVER runtime=" + actual);
+                } else if ("MAY".equals(cls) && actual == RuntimeModality.MAY) {
+                    sawMayFlip = true;
+                }
+            }
+        }
+        assertEquals(0, falseMust, () -> "Multi-world False-MUST failures: " + failures);
+        assertEquals(0, falseNever, () -> "Multi-world False-NEVER failures: " + failures);
+        assertTrue(sawMayFlip, "Expected at least one MAY bean toggling presence across property/profile worlds");
     }
 
     @Test

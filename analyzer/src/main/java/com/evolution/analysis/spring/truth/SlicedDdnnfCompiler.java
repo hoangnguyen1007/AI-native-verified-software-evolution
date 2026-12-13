@@ -562,6 +562,14 @@ public final class SlicedDdnnfCompiler {
 
         /** Computes exact {@code mayExposureRatio = count(slice && phiLit) / count(slice)}. */
         public Optional<BigDecimal> exposureRatio(int phiLit) {
+            if (hasStrictDefaultProjection()) {
+                BigInteger total = countProjectedModels();
+                if (total.signum() == 0) {
+                    return Optional.empty();
+                }
+                BigInteger yes = countProjectedModelsUnder(phiLit);
+                return Optional.of(computeExposureRatio(yes, total));
+            }
             BigInteger total = countModels();
             if (total.signum() == 0) {
                 return Optional.empty();
@@ -711,6 +719,24 @@ public final class SlicedDdnnfCompiler {
 
         /**
          * Linear-time {@code O(|G|)} projected model count {@code #∃Y. Φ(E, Y) ∧ assumptions}
+         * over the slice's compiled default exogenous projection mask.
+         */
+        public BigInteger countProjectedModelsUnder(int... assumptionLits) {
+            boolean[] mask = buildProjectedMask(null);
+            CompiledDdnnf ordered = resolveOrderedForProjection(null, mask);
+            boolean[] orderedMask = ordered == this ? mask : ordered.buildProjectedMask(null);
+            if (assumptionLits == null || assumptionLits.length == 0) {
+                return ordered.computeProjectedCounts(null, orderedMask)[ordered.rootNodeId];
+            }
+            byte[] assumed = ordered.parseAssumptions(assumptionLits);
+            if (assumed == null) {
+                return BigInteger.ZERO;
+            }
+            return ordered.computeProjectedCounts(assumed, orderedMask)[ordered.rootNodeId];
+        }
+
+        /**
+         * Linear-time {@code O(|G|)} projected model count {@code #∃Y. Φ(E, Y) ∧ assumptions}
          * over the supplied exogenous environment variable set {@code exogenousVarNames}.
          */
         public BigInteger countProjectedModelsUnder(Set<String> exogenousVarNames, int... assumptionLits) {
@@ -834,11 +860,12 @@ public final class SlicedDdnnfCompiler {
 
         /** Classifies {@code phiLit} over the compiled slice into {@code MUST}/{@code MAY}/{@code NEVER}/{@code UNKNOWN}. */
         public TruthRegionEvaluation.Classification classify(int phiLit) {
-            BigInteger total = countModels();
+            boolean projected = hasStrictDefaultProjection();
+            BigInteger total = projected ? countProjectedModels() : countModels();
             if (total.signum() == 0) {
                 return TruthRegionEvaluation.Classification.UNKNOWN;
             }
-            BigInteger yes = countModelsUnder(phiLit);
+            BigInteger yes = projected ? countProjectedModelsUnder(phiLit) : countModelsUnder(phiLit);
             if (yes.signum() == 0) {
                 return TruthRegionEvaluation.Classification.NEVER;
             }

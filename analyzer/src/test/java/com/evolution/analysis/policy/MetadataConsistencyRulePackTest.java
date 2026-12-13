@@ -611,16 +611,16 @@ class MetadataConsistencyRulePackTest {
         var uncachedReport = evaluator.evaluateMetadataPolicy(
                 yamlBytes, uncachedService, f.context, ClasspathTypeLookup.emptyComplete(), EvaluationOptions.defaults());
 
-        assertEquals(27, cachedReport.rules().size());
+        assertEquals(28, cachedReport.rules().size());
         // Bit-identical report & SHA-256 identity with vs without memoization cache!
         assertEquals(uncachedReport, cachedReport);
         assertEquals(uncachedReport.identity(), cachedReport.identity());
         assertEquals(CanonicalJson.write(uncachedReport.toView()), CanonicalJson.write(cachedReport.toView()));
 
-        // Single underlying graph scan across all 27 rules + high memoization cache hit count!
+        // Single underlying graph scan across all 28 rules + high memoization cache hit count!
         var stats = cachedService.cacheStats();
-        assertEquals(1L, stats.graphScans(), () -> "Expected single graph scan across 27 rules, got: " + stats);
-        assertTrue(stats.hits() >= 20, () -> "Expected >= 20 memoized hits across 27 rules, got: " + stats);
+        assertEquals(1L, stats.graphScans(), () -> "Expected single graph scan across 28 rules, got: " + stats);
+        assertTrue(stats.hits() >= 20, () -> "Expected >= 20 memoized hits across 28 rules, got: " + stats);
         assertTrue(uncachedService.cacheStats().graphScans() > 1, "Uncached service should scan repeatedly");
 
         // Concurrent thread-safety verification on shared cachedService
@@ -760,5 +760,118 @@ class MetadataConsistencyRulePackTest {
                 .findFirst().orElseThrow();
         assertEquals(3, dedupOutcome.checkedCount(),
                 () -> "Expected exactly 3 deduplicated SPRING_BEANS (alpha, beta, customPool), got: " + dedupOutcome.checkedCount());
+    }
+
+    @Test
+    void meCheckR1R4R5AndR8ToR13ValidateXmlContextLoadsPropertyRefsAndJUnit4ConstraintsWithoutJUnit5Fp() {
+        var f = new GraphFixture();
+        f.addDocument("src/main/resources/present-ctx.xml");
+        f.addJavaClass("com.acme.Repo", "CLASS", false, Set.of(), List.of());
+        f.addJavaClass("com.acme.OtherService", "CLASS", false, Set.of(), List.of());
+        String svc = f.addJavaClass("com.acme.TargetSvc", "CLASS", false, Set.of(), List.of());
+        f.addJavaMethod(svc, "com.acme.TargetSvc", "setRepo", List.of("com.acme.Repo"), "void", List.of());
+        f.addJavaMethod(svc, "com.acme.TargetSvc", "setBackup", List.of("com.acme.Repo"), "void", List.of());
+
+        // r1 + r8..r13 captured sources
+        String bootSrc = """
+                package com.acme;
+                import org.springframework.context.support.ClassPathXmlApplicationContext;
+                public class XmlBootstrap {
+                    void load() {
+                        new ClassPathXmlApplicationContext("present-ctx.xml", "missing-ctx.xml");
+                    }
+                }
+                """;
+        String junit4Src = """
+                package com.acme;
+                import org.junit.Test;
+                import org.junit.BeforeClass;
+                import org.junit.After;
+                public class LegacyJUnit4Test {
+                    @Test
+                    void notPublicTest() {}
+                    @Test
+                    public int nonVoidTest() { return 1; }
+                    @Test
+                    public void paramTest(String x) {}
+                    @BeforeClass
+                    public void nonStaticBeforeClass() {}
+                    @After
+                    public static void staticAfter() {}
+                    @Test(expected = String.class)
+                    public void badExpected() {}
+                    @Test(expected = IllegalStateException.class)
+                    public void validTest() {}
+                }
+                """;
+        String junit5Src = """
+                package com.acme;
+                import org.junit.jupiter.api.Test;
+                import org.junit.jupiter.params.ParameterizedTest;
+                class ModernJUnit5Test {
+                    @Test
+                    void packagePrivateJUnit5Ok() {}
+                }
+                """;
+        f.addEvidenceOnly("source.bytes", Map.of(
+                "document", Map.of("path", "src/main/java/com/acme/XmlBootstrap.java"),
+                "bytesBase64", java.util.Base64.getEncoder().encodeToString(bootSrc.getBytes(StandardCharsets.UTF_8))));
+        f.addEvidenceOnly("source.bytes", Map.of(
+                "document", Map.of("path", "src/test/java/com/acme/LegacyJUnit4Test.java"),
+                "bytesBase64", java.util.Base64.getEncoder().encodeToString(junit4Src.getBytes(StandardCharsets.UTF_8))));
+        f.addEvidenceOnly("source.bytes", Map.of(
+                "document", Map.of("path", "src/test/java/com/acme/ModernJUnit5Test.java"),
+                "bytesBase64", java.util.Base64.getEncoder().encodeToString(junit5Src.getBytes(StandardCharsets.UTF_8))));
+
+        // r4 / r5 XML beans: missing ref & wrong type ref & ctor ref
+        f.addEvidenceOnly(FAMILY_XML_BEAN, Map.of(
+                "beanId", "otherBean", "className", "com.acme.OtherService",
+                "sourceFile", "src/main/resources/present-ctx.xml", "line", 3));
+        f.addEvidenceOnly(FAMILY_XML_BEAN, Map.of(
+                "beanId", "targetSvc", "className", "com.acme.TargetSvc",
+                "constructorArgs", List.of(Map.of("index", 0, "ref", "absentCtorBean")),
+                "properties", List.of(
+                        Map.of("name", "repo", "ref", "otherBean"),
+                        Map.of("name", "backup", "ref", "absentPropBean")),
+                "sourceFile", "src/main/resources/present-ctx.xml", "line", 8));
+
+        var lookup = ClasspathTypeLookup.ofExactTypes(Map.of(
+                "com.acme.TargetSvc", new TypeDescriptor(
+                        "com.acme.TargetSvc", false, false, false, TrustTier.COMPILER, Set.of("java.lang.Object"),
+                        List.of(ConstructorSignature.of(1, "com.acme.Repo")),
+                        List.of(
+                                MethodSignature.setter("setRepo", "com.acme.Repo"),
+                                MethodSignature.setter("setBackup", "com.acme.Repo")),
+                        List.of(), List.of()),
+                "com.acme.Repo", new TypeDescriptor(
+                        "com.acme.Repo", false, false, false, TrustTier.COMPILER, Set.of("java.lang.Object"),
+                        List.of(), List.of(), List.of(), List.of()),
+                "com.acme.OtherService", new TypeDescriptor(
+                        "com.acme.OtherService", false, false, false, TrustTier.COMPILER, Set.of("java.lang.Object"),
+                        List.of(), List.of(), List.of(), List.of()),
+                "java.lang.String", new TypeDescriptor(
+                        "java.lang.String", false, false, false, TrustTier.COMPILER, Set.of("java.lang.Object"),
+                        List.of(), List.of(), List.of(), List.of())), true);
+
+        var report = new MetadataConsistencyRulePack().evaluatePack(
+                new ArchitectureQueryService(f.build()), f.context, lookup, EvaluationOptions.defaults());
+
+        var r1Findings = report.findingsForRule(RULE_XML_BEAN_CLASS_AND_PROPS);
+        assertTrue(r1Findings.stream().anyMatch(x -> x.subCode().equals("IMPORT_RESOURCE_NOT_FOUND")
+                && x.subject().contains("missing-ctx.xml")), () -> "Expected r1 missing-ctx.xml, got " + r1Findings);
+        assertFalse(r1Findings.stream().anyMatch(x -> x.subCode().equals("IMPORT_RESOURCE_NOT_FOUND")
+                && x.subject().contains("present-ctx.xml")));
+        assertTrue(r1Findings.stream().anyMatch(x -> x.subCode().equals("XML_CONSTRUCTOR_ARG_REF_NOT_FOUND")));
+        assertTrue(r1Findings.stream().anyMatch(x -> x.subCode().equals("XML_PROPERTY_REF_NOT_FOUND")));
+        assertTrue(r1Findings.stream().anyMatch(x -> x.subCode().equals("XML_PROPERTY_REF_TYPE_MISMATCH")));
+
+        var r8 = report.findingsForRule(RULE_JUNIT4_METADATA_CONSISTENCY);
+        assertTrue(r8.stream().anyMatch(x -> x.subCode().equals("JUNIT4_METHOD_NOT_PUBLIC") && x.subject().endsWith("#notPublicTest")));
+        assertTrue(r8.stream().anyMatch(x -> x.subCode().equals("JUNIT4_METHOD_NOT_VOID") && x.subject().endsWith("#nonVoidTest")));
+        assertTrue(r8.stream().anyMatch(x -> x.subCode().equals("JUNIT4_METHOD_HAS_PARAMETERS") && x.subject().endsWith("#paramTest")));
+        assertTrue(r8.stream().anyMatch(x -> x.subCode().equals("JUNIT4_CLASS_FIXTURE_NOT_STATIC") && x.subject().endsWith("#nonStaticBeforeClass")));
+        assertTrue(r8.stream().anyMatch(x -> x.subCode().equals("JUNIT4_TEST_OR_FIXTURE_IS_STATIC") && x.subject().endsWith("#staticAfter")));
+        assertTrue(r8.stream().anyMatch(x -> x.subCode().equals("JUNIT4_EXPECTED_NOT_THROWABLE") && x.subject().endsWith("#badExpected")));
+        assertFalse(r8.stream().anyMatch(x -> x.subject().contains("validTest") || x.subject().contains("ModernJUnit5Test")));
     }
 }

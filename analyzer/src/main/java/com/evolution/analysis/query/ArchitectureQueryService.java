@@ -42,6 +42,7 @@ public final class ArchitectureQueryService {
     private final java.util.concurrent.atomic.AtomicLong memoEvictions = new java.util.concurrent.atomic.AtomicLong();
     private final java.util.concurrent.atomic.AtomicLong graphScanCount = new java.util.concurrent.atomic.AtomicLong();
     private volatile SessionMetadataIndex sessionMetadataIndex;
+    private volatile Map<String, String> springDeclLabelIndex;
 
     private record MemoKey(String queryOp, String canonicalArgsDigest) {}
 
@@ -482,6 +483,9 @@ public final class ArchitectureQueryService {
                         previous.evidence.addAll(edge.evidence());
                     }
                 }
+            if (request.scope() == Scope.CALLABLE) {
+                weaveCallableSpringEdges(owners, parent, grouped);
+            }
             for (var edge : grouped.values()) {
                 if (!budget.scan())
                     break;
@@ -512,11 +516,332 @@ public final class ArchitectureQueryService {
             }
         }
 
+        private static final Set<String> CALLABLE_NODE_KINDS = Set.of(
+                "METHOD", "CONSTRUCTOR", "ADVICE", "FUNCTION");
+
+        private void weaveCallableSpringEdges(
+                Map<String, String> owners,
+                Map<String, String> parent,
+                Map<String, LogicalEdge> grouped) {
+            boolean wantDi = request.relationshipKinds().contains("spring.di-woven-call");
+            boolean wantAop = request.relationshipKinds().contains("spring.aop-woven-call")
+                    || request.relationshipKinds().contains("ADVISES_METHOD");
+            if (!wantDi && !wantAop) {
+                return;
+            }
+            var currentCtx = graph.contexts().stream()
+                    .filter(c -> c.identity().equals(request.context()))
+                    .findFirst().orElse(null);
+            if (currentCtx == null) {
+                return;
+            }
+            // Collect matching Spring contexts for the same analysis (or same snapshot when analysis absent)
+            var springContexts = new ArrayList<KnowledgeGraph.Context>();
+            for (var ctx : graph.contexts()) {
+                var ev = graph.evidence(ctx.evidence()).orElse(null);
+                if (ev != null && "spring.context".equals(ev.family())) {
+                    if (currentCtx.analysis().isEmpty() || ctx.analysis().isEmpty()
+                            || currentCtx.analysis().equals(ctx.analysis())) {
+                        springContexts.add(ctx);
+                    }
+                }
+            }
+
+            // Index callable nodes in request.context() by "ClassFqn#methodName" and simple "SimpleClass#methodName"
+            var callableByClassAndMethod = new LinkedHashMap<String, List<String>>();
+            var typeFqnById = new HashMap<String, String>();
+            var callableClassById = new HashMap<String, String>();
+            var callableMethodById = new HashMap<String, String>();
+            for (var entry : descriptions.entrySet()) {
+                var ev = entry.getValue();
+                String qn = ev.qualifiedName().orElse("");
+                if ("TYPE".equals(ev.kind()) && !qn.isBlank()) {
+                    typeFqnById.put(ev.identity(), qn);
+                }
+                if (CALLABLE_NODE_KINDS.contains(ev.kind()) && !qn.isBlank()) {
+                    String ownerType = typeFqnById.getOrDefault(parent.getOrDefault(ev.identity(), ""), "");
+                    int hash = qn.lastIndexOf('#');
+                    String clsPart = hash > 0 ? qn.substring(0, hash) : ownerType;
+                    String methPart = hash >= 0 && hash + 1 < qn.length() ? qn.substring(hash + 1) : ev.spelling().orElse("");
+                    int paren = methPart.indexOf('(');
+                    String simpleMeth = paren > 0 ? methPart.substring(0, paren) : methPart;
+                    if (!clsPart.isBlank() && !simpleMeth.isBlank()) {
+                        callableByClassAndMethod.computeIfAbsent(clsPart + "#" + simpleMeth, k -> new ArrayList<>())
+                                .add(ev.identity());
+                        callableClassById.put(ev.identity(), clsPart);
+                        callableMethodById.put(ev.identity(), simpleMeth);
+                    }
+                }
+            }
+            // Second pass in case TYPE appeared after METHOD in descriptions
+            for (var entry : descriptions.entrySet()) {
+                var ev = entry.getValue();
+                if (!CALLABLE_NODE_KINDS.contains(ev.kind()) || callableClassById.containsKey(ev.identity())) {
+                    continue;
+                }
+                String ownerType = typeFqnById.getOrDefault(parent.getOrDefault(ev.identity(), ""), "");
+                String simpleMeth = ev.spelling().orElse("");
+                int paren = simpleMeth.indexOf('(');
+                if (paren > 0) simpleMeth = simpleMeth.substring(0, paren);
+                int hash = simpleMeth.lastIndexOf('#');
+                if (hash >= 0 && hash + 1 < simpleMeth.length()) simpleMeth = simpleMeth.substring(hash + 1);
+                if (!ownerType.isBlank() && !simpleMeth.isBlank()) {
+                    callableByClassAndMethod.computeIfAbsent(ownerType + "#" + simpleMeth, k -> new ArrayList<>())
+                            .add(ev.identity());
+                    callableClassById.put(ev.identity(), ownerType);
+                    callableMethodById.put(ev.identity(), simpleMeth);
+                }
+            }
+
+            // Index interface/supertype -> concrete implementing types from java.implements / java.extends
+            var implTypesBySuper = new HashMap<String, Set<String>>();
+            for (var edge : graph.edges(request.context())) {
+                if (("java.implements".equals(edge.kind()) || "java.extends".equals(edge.kind()))
+                        && edge.target().state() == KnowledgeGraph.TargetState.RESOLVED) {
+                    String subType = typeFqnById.get(edge.source());
+                    String supType = typeFqnById.get(edge.target().identities().getFirst());
+                    if (subType != null && supType != null) {
+                        implTypesBySuper.computeIfAbsent(supType, k -> new LinkedHashSet<>()).add(subType);
+                    }
+                }
+            }
+
+            // Helper structures for DI bindings and AOP advice edges across Spring contexts
+            record DiBindingTarget(String implFqn, String supportId, QueryRegion region, List<ContentDigest> evidence) {}
+            var diBindingsByInterface = new HashMap<String, List<DiBindingTarget>>();
+            var aopEdges = new ArrayList<KnowledgeGraph.Edge>();
+
+            for (var sCtx : springContexts) {
+                var sNodes = new HashMap<String, KnowledgeGraph.Node>();
+                for (var n : graph.nodes(sCtx.identity())) {
+                    sNodes.put(n.identity(), n);
+                }
+                var sCatalog = new GraphRegionCatalog(graph,
+                        new Request(request.graph(), sCtx.identity(), Scope.SPRING_COMPONENT,
+                                request.projection(), request.direction(), Set.of("spring.selected-binding"),
+                                Population.all(), request.includeMust(), request.realization(), request.limits()),
+                        budget, sNodes);
+
+                // Collect candidate exposed types -> impl FQN from spring.candidate
+                var candExposedTypes = new HashMap<String, Set<String>>();
+                var candImplType = new HashMap<String, String>();
+                for (var n : sNodes.values()) {
+                    if ("BEAN_DEFINITION_CANDIDATE".equals(n.kind())) {
+                        for (var ref : n.evidence()) {
+                            var ev = graph.evidence(ref).orElse(null);
+                            if (ev == null || !"spring.candidate".equals(ev.family())) continue;
+                            var m = read(ev, budget);
+                            if (m.get("exposedTypes") instanceof List<?> et && !et.isEmpty()) {
+                                var typeNames = new LinkedHashSet<String>();
+                                String primaryImpl = null;
+                                for (Object item : et) {
+                                    String rawId = item instanceof String s ? s : (item instanceof Map<?, ?> mp && mp.get("value") instanceof String v ? v : "");
+                                    String fqn = typeFqnById.getOrDefault(rawId, rawId);
+                                    if (!fqn.isBlank()) {
+                                        if (primaryImpl == null) primaryImpl = fqn;
+                                        typeNames.add(fqn);
+                                        for (var sub : implTypesBySuper.entrySet()) {
+                                            if (sub.getValue().contains(fqn)) {
+                                                typeNames.add(sub.getKey());
+                                            }
+                                        }
+                                    }
+                                }
+                                if (primaryImpl != null) {
+                                    candImplType.put(n.identity(), primaryImpl);
+                                    candExposedTypes.put(n.identity(), typeNames);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for (var edge : graph.edges(sCtx.identity())) {
+                    if (wantAop && (edge.kind().equals("ADVISES_METHOD") || edge.kind().equals("spring.advises-method"))) {
+                        aopEdges.add(edge);
+                    }
+                    if (wantDi && ("spring.selected-binding".equals(edge.kind())
+                            || "spring.injection-candidate".equals(edge.kind())
+                            || "spring.conditional-binding".equals(edge.kind()))
+                            && edge.target().state() == KnowledgeGraph.TargetState.RESOLVED) {
+                        String targetId = edge.target().identities().getFirst();
+                        String implFqn = candImplType.getOrDefault(targetId, typeFqnById.getOrDefault(targetId, ""));
+                        if (!implFqn.isBlank()) {
+                            var region = sCatalog.region(edge);
+                            var exposed = new LinkedHashSet<String>(candExposedTypes.getOrDefault(targetId, Set.of()));
+                            exposed.add(implFqn);
+                            for (var entry : implTypesBySuper.entrySet()) {
+                                if (entry.getValue().contains(implFqn)) {
+                                    exposed.add(entry.getKey());
+                                }
+                            }
+                            for (String iface : exposed) {
+                                if (!iface.equals(implFqn)) {
+                                    diBindingsByInterface.computeIfAbsent(iface, k -> new ArrayList<>())
+                                            .add(new DiBindingTarget(implFqn, edge.identity(), region, edge.evidence()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Collect direct java.calls in request.context() for DI & AOP weaving
+            var callsToTarget = new HashMap<String, List<KnowledgeGraph.Edge>>();
+            for (var edge : graph.edges(request.context())) {
+                if ("java.calls".equals(edge.kind()) && edge.target().state() == KnowledgeGraph.TargetState.RESOLVED) {
+                    String caller = scope(edge.source(), Scope.CALLABLE, owners, parent);
+                    String callee = scope(edge.target().identities().getFirst(), Scope.CALLABLE, owners, parent);
+                    if (caller == null || callee == null) continue;
+                    callsToTarget.computeIfAbsent(callee, k -> new ArrayList<>()).add(edge);
+
+                    if (wantDi) {
+                        String calleeCls = callableClassById.get(callee);
+                        String calleeMeth = callableMethodById.get(callee);
+                        if (calleeCls != null && calleeMeth != null) {
+                            for (var binding : diBindingsByInterface.getOrDefault(calleeCls, List.of())) {
+                                for (String implCallable : callableByClassAndMethod
+                                        .getOrDefault(binding.implFqn() + "#" + calleeMeth, List.of())) {
+                                    if (implCallable.equals(caller) || !entities.containsKey(caller)
+                                            || !entities.containsKey(implCallable)) {
+                                        continue;
+                                    }
+                                    addWovenLogicalEdge(grouped, caller, implCallable, "spring.di-woven-call",
+                                            edge.identity() + "+" + binding.supportId(),
+                                            binding.region(), binding.evidence());
+                                    callsToTarget.computeIfAbsent(implCallable, k -> new ArrayList<>()).add(edge);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (wantAop) {
+                if (aopEdges.isEmpty()) {
+                    for (var edge : graph.edges(request.context())) {
+                        if ("ADVISES_METHOD".equals(edge.kind()) || "spring.advises-method".equals(edge.kind())) {
+                            aopEdges.add(edge);
+                        }
+                    }
+                }
+                for (var edge : aopEdges) {
+                    if (edge.target().state() != KnowledgeGraph.TargetState.RESOLVED) continue;
+                    String aspectClass = "";
+                    String adviceMethod = "";
+                    String targetClass = "";
+                    String targetMethod = "";
+                    for (var ref : edge.evidence()) {
+                        var ev = graph.evidence(ref).orElse(null);
+                        if (ev == null) continue;
+                        var m = read(ev, budget);
+                        if (aspectClass.isBlank()) {
+                            String v = optionalText(m, "aspectClass");
+                            if (v != null && !v.isBlank()) aspectClass = v;
+                        }
+                        if (adviceMethod.isBlank()) {
+                            String v = optionalText(m, "adviceMethod");
+                            if (v != null && !v.isBlank()) adviceMethod = v;
+                        }
+                        if (targetClass.isBlank()) {
+                            String v = optionalText(m, "targetClass");
+                            if (v != null && !v.isBlank()) targetClass = v;
+                        }
+                        if (targetMethod.isBlank()) {
+                            String v = optionalText(m, "targetMethod");
+                            if (v != null && !v.isBlank()) targetMethod = v;
+                        }
+                    }
+                    var aspectCallables = (!aspectClass.isBlank() && !adviceMethod.isBlank())
+                            ? callableByClassAndMethod.getOrDefault(aspectClass + "#" + adviceMethod, List.of())
+                            : List.<String>of();
+                    var targetCallables = (!targetClass.isBlank() && !targetMethod.isBlank())
+                            ? callableByClassAndMethod.getOrDefault(targetClass + "#" + targetMethod, List.of())
+                            : List.<String>of();
+                    String aspectId = aspectCallables.isEmpty() ? edge.source() : aspectCallables.getFirst();
+                    String targetId = targetCallables.isEmpty() ? edge.target().identities().getFirst() : targetCallables.getFirst();
+
+                    if (!entities.containsKey(aspectId)) {
+                        String advName = aspectClass.isBlank() ? aspectId : aspectClass + "#" + adviceMethod;
+                        var view = new EntityView(aspectId, request.context(), "ADVICE", Optional.of(advName),
+                                Optional.of(advName), Optional.of(advName), Optional.empty(), Optional.of("PROJECT"),
+                                Optional.empty(), bounded(edge.evidence(), budget));
+                        entities.put(aspectId, view);
+                        descriptions.put(aspectId, view);
+                    }
+                    if (!entities.containsKey(targetId)) {
+                        String tgtName = targetClass.isBlank() ? targetId : targetClass + "#" + targetMethod;
+                        var view = new EntityView(targetId, request.context(), "METHOD", Optional.of(tgtName),
+                                Optional.of(tgtName), Optional.of(tgtName), Optional.empty(), Optional.of("PROJECT"),
+                                Optional.empty(), bounded(edge.evidence(), budget));
+                        entities.put(targetId, view);
+                        descriptions.put(targetId, view);
+                    }
+
+                    String edgeKind = request.relationshipKinds().contains("spring.aop-woven-call")
+                            ? "spring.aop-woven-call" : "ADVISES_METHOD";
+                    addWovenLogicalEdge(grouped, aspectId, targetId, edgeKind,
+                            edge.identity(), QueryRegion.universal(), edge.evidence());
+                    if (request.relationshipKinds().contains("spring.aop-woven-call")) {
+                        for (var callEdge : callsToTarget.getOrDefault(targetId, List.of())) {
+                            String caller = scope(callEdge.source(), Scope.CALLABLE, owners, parent);
+                            if (caller == null || caller.equals(aspectId) || !entities.containsKey(caller)) {
+                                continue;
+                            }
+                            String callerCls = callableClassById.getOrDefault(caller, "");
+                            if (!targetClass.isBlank() && targetClass.equals(callerCls)) {
+                                continue; // Respect Spring proxy boundary: intra-class self-invocation bypasses advice
+                            }
+                            addWovenLogicalEdge(grouped, caller, aspectId, "spring.aop-woven-call",
+                                    callEdge.identity() + "+" + edge.identity(), QueryRegion.universal(), edge.evidence());
+                        }
+                    }
+                }
+            }
+        }
+
+        private void addWovenLogicalEdge(
+                Map<String, LogicalEdge> grouped,
+                String sourceId,
+                String targetId,
+                String kind,
+                String supportId,
+                QueryRegion region,
+                List<ContentDigest> evRefs) {
+            String a = request.direction() == Direction.OUTGOING ? sourceId : targetId;
+            String b = request.direction() == Direction.OUTGOING ? targetId : sourceId;
+            String key = a + "|" + b;
+            var previous = grouped.get(key);
+            if (previous == null) {
+                previous = new LogicalEdge(a, b, region);
+                grouped.put(key, previous);
+            } else {
+                previous.region = previous.region.combine(region, false, budget);
+            }
+            previous.supports.add(supportId);
+            previous.kinds.add(kind);
+            previous.evidence.addAll(evRefs);
+        }
+
         private String scope(String identity, Scope scope, Map<String, String> owners, Map<String, String> parent) {
             if (scope == Scope.ENTITY)
                 return identity;
             if (scope == Scope.SPRING_COMPONENT)
                 return owners.getOrDefault(identity, identity);
+            if (scope == Scope.CALLABLE) {
+                var seen = new HashSet<String>();
+                String cursor = identity;
+                while (cursor != null && seen.add(cursor) && seen.size() <= request.limits().maxVertices()) {
+                    if (!budget.scan())
+                        return null;
+                    var node = nodes.get(cursor);
+                    if (node != null && CALLABLE_NODE_KINDS.contains(node.kind()))
+                        return cursor;
+                    cursor = parent.get(cursor);
+                }
+                budget.qualify("SCOPE_OWNER_UNAVAILABLE");
+                return null;
+            }
             String kind = scope.name();
             var seen = new HashSet<String>();
             String cursor = identity;
@@ -1092,8 +1417,9 @@ public final class ArchitectureQueryService {
             if (!meta.fqn().isEmpty()) {
                 fqnGroups.computeIfAbsent(meta.fqn().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(meta);
             }
-            if (!meta.simpleName().isEmpty()) {
-                simpleGroups.computeIfAbsent(meta.simpleName().toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(meta);
+            String indexedName = meta.simpleName().isEmpty() ? meta.fqn() : meta.simpleName();
+            if (!indexedName.isEmpty()) {
+                simpleGroups.computeIfAbsent(indexedName.toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(meta);
             }
             meta.sourcePath().ifPresent(p ->
                     pathGroups.computeIfAbsent(p.toLowerCase(Locale.ROOT), k -> new ArrayList<>()).add(meta));
@@ -1160,6 +1486,7 @@ public final class ArchitectureQueryService {
                     yield single == null ? IndexedBucket.EMPTY : IndexedBucket.of(List.of(single));
                 }
                 case "fqn" -> idx.byExactFqnLower().getOrDefault(val.toLowerCase(Locale.ROOT), IndexedBucket.EMPTY);
+                case "name" -> idx.byExactSimpleNameLower().getOrDefault(val.toLowerCase(Locale.ROOT), IndexedBucket.EMPTY);
                 case "path", "sourcePath" ->
                         idx.bySourcePathLower().getOrDefault(val.toLowerCase(Locale.ROOT), IndexedBucket.EMPTY);
                 case "kind" -> idx.byKindUpper().getOrDefault(val.toUpperCase(Locale.ROOT), IndexedBucket.EMPTY);
@@ -1197,16 +1524,6 @@ public final class ArchitectureQueryService {
                 best = tierBucket;
                 if (noOtherPredicates && exactKindCovered) {
                     return new CandidateSelection(best, true);
-                }
-            }
-        }
-        if (np.namePattern().isPresent()) {
-            String pat = np.namePattern().orElseThrow();
-            if (pat.indexOf('*') < 0 && pat.indexOf('?') < 0) {
-                IndexedBucket fqnHit = idx.byExactFqnLower().get(pat.toLowerCase(Locale.ROOT));
-                if (fqnHit != null && fqnHit.nodes().size() < best.nodes().size()) {
-                    // Only narrow if we know it can't miss substring matches (exact FQN match only narrows safely
-                    // if simpleName doesn't match other nodes; so keep substring scan on `best` unless exact).
                 }
             }
         }
@@ -3269,6 +3586,70 @@ public final class ArchitectureQueryService {
                 bounded(node.evidence(), budget));
     }
 
+    private Map<String, String> springDeclLabels() {
+        var cached = springDeclLabelIndex;
+        if (cached != null) return cached;
+        var map = new HashMap<String, String>();
+        for (var node : graph.nodes()) {
+            for (var ref : node.evidence()) {
+                var ev = graph.evidence(ref).orElse(null);
+                if (ev == null || !"java.declaration".equals(ev.family())) continue;
+                try {
+                    var payload = parsedEvidenceCache.computeIfAbsent(ev.identity(),
+                            k -> GraphJson.object(GraphJson.read(ev.canonicalJson(), GraphJson.Limits.defaults())));
+                    String spelling = payload.get("spelling") instanceof String s && safeSpelling(s) ? s.strip() : null;
+                    String canonical = payload.get("entity") instanceof Map<?, ?> rawEnt
+                            ? optionalText(GraphJson.object(rawEnt), "canonicalName")
+                            : null;
+                    String readable = spelling != null ? spelling : (canonical != null ? qualifiedName(canonical) : null);
+                    if (readable != null && !readable.isBlank()) {
+                        map.putIfAbsent(node.identity(), readable.strip());
+                    }
+                } catch (RuntimeException ignored) {}
+            }
+        }
+        var unmod = Collections.unmodifiableMap(map);
+        springDeclLabelIndex = unmod;
+        return unmod;
+    }
+
+    private static String resolveSpringDeclName(String raw, Map<String, String> declMap, boolean ownerSide) {
+        if (raw == null || raw.isBlank()) return "";
+        String s = raw.strip();
+        String mapped = declMap.get(s);
+        if (mapped != null && !mapped.isBlank()) {
+            s = mapped;
+        } else if (s.contains("sha256:")) {
+            return "";
+        }
+        if (s.startsWith("java:v1:")) s = qualifiedName(s);
+        if (ownerSide) {
+            int hash = s.indexOf('#');
+            if (hash > 0) s = s.substring(0, hash);
+            int paren = s.indexOf('(');
+            if (paren > 0) s = s.substring(0, paren);
+        } else {
+            int hash = s.lastIndexOf('#');
+            if (hash >= 0 && hash + 1 < s.length()) s = s.substring(hash + 1);
+            int paren = s.indexOf('(');
+            if (paren > 0) s = s.substring(0, paren);
+        }
+        return shortTypeSpelling(s);
+    }
+
+    private static String shortTypeSpelling(String raw) {
+        if (raw == null || raw.isBlank()) return "";
+        String s = raw.strip();
+        if (s.startsWith("java:v1:")) s = qualifiedName(s);
+        int lt = s.indexOf('<');
+        if (lt < 0) {
+            int dot = s.lastIndexOf('.');
+            return dot >= 0 && dot + 1 < s.length() ? s.substring(dot + 1) : s;
+        }
+        String head = shortTypeSpelling(s.substring(0, lt));
+        return head + s.substring(lt);
+    }
+
     private record DescribedFields(Optional<String> name, Optional<String> spelling, Optional<String> module,
             Optional<String> origin, Optional<String> sourceSet) {
     }
@@ -3354,6 +3735,87 @@ public final class ArchitectureQueryService {
                     spelling = name;
                 }
             }
+        }
+        if (evidence.family().equals("spring.producer") && name.isEmpty()) {
+            var payload = read(evidence, budget);
+            String kindRaw = optionalText(payload, "producerKind");
+            String declSlot = optionalText(payload, "declarationSlot");
+            String containerKey = optionalText(payload, "containerKey");
+            var declMap = springDeclLabels();
+            String slotLabel = resolveSpringDeclName(declSlot, declMap, false);
+            String containerLabel = resolveSpringDeclName(containerKey, declMap, true);
+            String kindTag = switch (kindRaw == null ? "" : kindRaw) {
+                case "CONFIGURATION_CLASS" -> "@Configuration";
+                case "COMPONENT_CLASS" -> "component";
+                case "BEAN_METHOD" -> "@Bean";
+                case "SUPPLIED_DEFINITION" -> "supplied";
+                case "XML_DEFINITION" -> "XML";
+                default -> "";
+            };
+            String base = !slotLabel.isEmpty()
+                    ? (!containerLabel.isEmpty() && "BEAN_METHOD".equals(kindRaw) && !slotLabel.startsWith(containerLabel + ".")
+                            ? containerLabel + "." + slotLabel
+                            : slotLabel)
+                    : containerLabel;
+            if (!base.isEmpty()) {
+                String label = kindTag.isEmpty() ? base : base + " (" + kindTag + ")";
+                name = Optional.of(label);
+                spelling = Optional.of(label);
+            }
+            if (origin.isEmpty())
+                origin = Optional.of("PROJECT");
+        }
+        if (evidence.family().equals("spring.injection-dependency") && name.isEmpty()) {
+            var payload = read(evidence, budget);
+            var declMap = springDeclLabels();
+            String ownerRaw = null;
+            String slotRaw = null;
+            String siteKind = null;
+            if (payload.get("point") instanceof Map<?, ?> rawPt) {
+                var pt = GraphJson.object(rawPt);
+                ownerRaw = optionalText(pt, "ownerDeclarationKey");
+                slotRaw = optionalText(pt, "siteSlot");
+                siteKind = optionalText(pt, "siteKind");
+            }
+            String depName = null;
+            if (payload.get("dependencyName") instanceof Map<?, ?> rawDn) {
+                depName = optionalText(GraphJson.object(rawDn), "value");
+            }
+            String reqType = null;
+            if (payload.get("requestedType") instanceof Map<?, ?> rawRt) {
+                reqType = shortTypeSpelling(optionalText(GraphJson.object(rawRt), "spelling"));
+            }
+            String ownerLabel = resolveSpringDeclName(ownerRaw, declMap, true);
+            String slotLabel = depName != null && !depName.isBlank()
+                    ? depName.strip()
+                    : resolveSpringDeclName(slotRaw, declMap, false);
+            boolean numericSlot = !slotLabel.isEmpty() && slotLabel.chars().allMatch(Character::isDigit);
+            String label;
+            if (!ownerLabel.isEmpty() && !slotLabel.isEmpty() && !numericSlot) {
+                label = reqType != null && !reqType.isEmpty()
+                        ? ownerLabel + "." + slotLabel + " : " + reqType
+                        : ownerLabel + "." + slotLabel;
+            } else if (!ownerLabel.isEmpty() && reqType != null && !reqType.isEmpty()) {
+                label = numericSlot
+                        ? ownerLabel + " #" + slotLabel + " ← " + reqType
+                        : ownerLabel + " ← " + reqType;
+            } else if (!ownerLabel.isEmpty()) {
+                label = !slotLabel.isEmpty() ? ownerLabel + " #" + slotLabel : ownerLabel;
+            } else if (reqType != null && !reqType.isEmpty()) {
+                label = !slotLabel.isEmpty() ? slotLabel + " : " + reqType : reqType;
+            } else {
+                label = !slotLabel.isEmpty() ? slotLabel : "";
+            }
+            if (!label.isEmpty()) {
+                name = Optional.of(label);
+                spelling = Optional.of(label);
+            } else if (siteKind != null && !siteKind.isBlank()) {
+                String fallback = siteKind.toLowerCase(Locale.ROOT).replace('_', ' ');
+                name = Optional.of(fallback);
+                spelling = Optional.of(fallback);
+            }
+            if (origin.isEmpty())
+                origin = Optional.of("PROJECT");
         }
         if (ENDPOINT_DECLARATION_FAMILIES.contains(evidence.family())) {
             var payload = read(evidence, budget);

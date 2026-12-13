@@ -629,14 +629,46 @@ public final class ConeOfInfluenceSlicer {
             }
         }
 
+        // Precompute per-configuration & per-bean production footprints for sound type-filtered COI ordering
+        var prodByCfg = new HashMap<String, ProductionFootprint>(scan.configurations().size() * 2);
+        for (var cfg : scan.configurations()) {
+            String cfgFqn = cfg.classFqn();
+            var prod = new ProductionFootprint();
+            collectSupertypesInto(cfgFqn, mergedSupertypes, queriedConditionTypes, prod.cfgTypes);
+            prod.cfgTypes.add(cfgFqn);
+            prod.cfgTypes.addAll(cfg.enabledConfigProperties());
+            prod.cfgAnnotations.addAll(scan.annotationsByType().getOrDefault(cfgFqn, Set.of()));
+            var cfgMissingBeanTypes = extractExplicitMissingBeanTypes(cfg.conditions());
+            for (var bean : cfg.beans()) {
+                String bId = beanNodeId(bean);
+                var bTypes = new HashSet<String>();
+                if (!PRIMITIVE_OR_OBJECT.contains(bean.returnTypeFqn())) {
+                    collectSupertypesInto(bean.returnTypeFqn(), mergedSupertypes, queriedConditionTypes, bTypes);
+                }
+                for (String missingTarget : extractExplicitMissingBeanTypes(bean.conditions())) {
+                    collectSupertypesInto(missingTarget, mergedSupertypes, queriedConditionTypes, bTypes);
+                }
+                for (String missingTarget : cfgMissingBeanTypes) {
+                    collectSupertypesInto(missingTarget, mergedSupertypes, queriedConditionTypes, bTypes);
+                }
+                prod.beanTypes.put(bId, bTypes);
+                prod.beanNames.put(bId, new HashSet<>(bean.beanNames()));
+                var bAnns = new HashSet<String>(bean.methodAnnotations());
+                collectTypeAnnotationsInto(bean.returnTypeFqn(), mergedSupertypes, scan.annotationsByType(), bAnns);
+                prod.beanAnnotations.put(bId, bAnns);
+            }
+            prodByCfg.put(cfgFqn, prod);
+        }
+
         // Precompute directed edges per config node
-        var orderingPredNodesByCfg = new HashMap<String, List<String>>();
+        var orderingPredConfigsByCfg = new HashMap<String, List<OrderingPredecessor>>();
         var cfgVars = new HashMap<String, Set<String>>(scan.configurations().size() * 2);
         var cfgDeps = new HashMap<String, Set<String>>(scan.configurations().size() * 2);
         for (var cfg : scan.configurations()) {
             String cfgFqn = cfg.classFqn();
             var vars = new TreeSet<String>();
             var deps = new LinkedHashSet<String>();
+            var footprint = new QueryFootprint();
             boolean hasBeanStateCond = false;
             for (var cond : cfg.conditions()) {
                 collectDirectedCondition(
@@ -644,6 +676,7 @@ public final class ConeOfInfluenceSlicer {
                         producersByType, producersByName, producersByAnnotation, beanDeclaringClass, vars, deps);
                 if (isBeanStateCondition(cond)) {
                     hasBeanStateCond = true;
+                    footprint.addFromCondition(cond, null);
                 }
             }
             for (String parentCfg : importedByConfig.getOrDefault(cfgFqn, Set.of())) {
@@ -653,7 +686,8 @@ public final class ConeOfInfluenceSlicer {
             }
             if (hasBeanStateCond) {
                 addDirectedOrderingPredecessors(
-                        cfgFqn, null, orderedBefore, importedByConfig, childConfigsByParent, configByFqn, orderingPredNodesByCfg, deps);
+                        cfgFqn, null, footprint, knownClasses, orderedBefore, importedByConfig, childConfigsByParent,
+                        configByFqn, prodByCfg, orderingPredConfigsByCfg, deps);
             }
             String cNode = "cfg:" + cfgFqn;
             cfgVars.put(cNode, vars);
@@ -671,6 +705,7 @@ public final class ConeOfInfluenceSlicer {
             var deps = new LinkedHashSet<String>();
             deps.add("cfg:" + bean.declaringClassFqn());
 
+            var footprint = new QueryFootprint();
             boolean hasBeanStateOrParamDep = false;
             for (var cond : bean.conditions()) {
                 collectDirectedCondition(
@@ -678,6 +713,7 @@ public final class ConeOfInfluenceSlicer {
                         producersByType, producersByName, producersByAnnotation, beanDeclaringClass, vars, deps);
                 if (isBeanStateCondition(cond)) {
                     hasBeanStateOrParamDep = true;
+                    footprint.addFromCondition(cond, bean.returnTypeFqn());
                 }
             }
 
@@ -703,9 +739,11 @@ public final class ConeOfInfluenceSlicer {
                         if (!enabledPropTypes.contains(genericElem)) {
                             vars.add("bean:" + genericElem);
                         }
+                        footprint.types.add(genericElem);
                     } else {
                         // Unresolved generic ObjectProvider<T>/List<T>/Optional<T>: record explicit marker (no silent omission)
                         vars.add("erased-param:" + bId + ":" + baseType);
+                        footprint.wildcardOrOpaque = true;
                     }
                     hasBeanStateOrParamDep = true;
                     continue;
@@ -717,13 +755,15 @@ public final class ConeOfInfluenceSlicer {
                 }
                 if (!enabledPropTypes.contains(baseType)) {
                     vars.add("bean:" + baseType);
+                    footprint.types.add(baseType);
                     hasBeanStateOrParamDep = true;
                 }
             }
 
             if (hasBeanStateOrParamDep) {
                 addDirectedOrderingPredecessors(
-                        bean.declaringClassFqn(), bId, orderedBefore, importedByConfig, childConfigsByParent, configByFqn, orderingPredNodesByCfg, deps);
+                        bean.declaringClassFqn(), bId, footprint, knownClasses, orderedBefore, importedByConfig, childConfigsByParent,
+                        configByFqn, prodByCfg, orderingPredConfigsByCfg, deps);
             }
 
             beanVars.put(bId, vars);
@@ -1008,17 +1048,139 @@ public final class ConeOfInfluenceSlicer {
         return targets;
     }
 
+    private static final class ProductionFootprint {
+        final Set<String> cfgTypes = new HashSet<>();
+        final Set<String> cfgAnnotations = new HashSet<>();
+        final Map<String, Set<String>> beanTypes = new HashMap<>();
+        final Map<String, Set<String>> beanNames = new HashMap<>();
+        final Map<String, Set<String>> beanAnnotations = new HashMap<>();
+    }
+
+    private static final class QueryFootprint {
+        final Set<String> types = new HashSet<>();
+        final Set<String> names = new HashSet<>();
+        final Set<String> annotations = new HashSet<>();
+        boolean wildcardOrOpaque;
+
+        void addFromCondition(BytecodeAutoConfigScanner.ConditionAnnotation cond, String beanReturnType) {
+            if (cond.opaque()) {
+                wildcardOrOpaque = true;
+            }
+            var explicitTypes = new ArrayList<String>();
+            explicitTypes.addAll(cond.attributes().getOrDefault("value", List.of()));
+            explicitTypes.addAll(cond.attributes().getOrDefault("type", List.of()));
+            explicitTypes.addAll(cond.attributes().getOrDefault("parameterizedContainer", List.of()));
+            var explicitNames = cond.attributes().getOrDefault("name", List.of());
+            var explicitAnns = cond.attributes().getOrDefault("annotation", List.of());
+            for (String t : explicitTypes) {
+                if ("java.lang.Object".equals(t)) {
+                    wildcardOrOpaque = true;
+                }
+                if (t != null && !t.isBlank()) {
+                    types.add(t);
+                }
+            }
+            for (String n : explicitNames) {
+                if (n != null && !n.isBlank()) {
+                    names.add(n);
+                }
+            }
+            for (String a : explicitAnns) {
+                if (a != null && !a.isBlank()) {
+                    annotations.add(a);
+                }
+            }
+            if (explicitTypes.isEmpty() && explicitNames.isEmpty() && explicitAnns.isEmpty()) {
+                if (beanReturnType != null && !PRIMITIVE_OR_OBJECT.contains(beanReturnType)) {
+                    types.add(beanReturnType);
+                } else {
+                    wildcardOrOpaque = true;
+                }
+            }
+        }
+    }
+
+    private static void collectSupertypesInto(
+            String typeFqn,
+            Map<String, Set<String>> supertypesByType,
+            Set<String> queriedConditionTypes,
+            Set<String> out) {
+        if (typeFqn == null || typeFqn.isBlank() || PRIMITIVE_OR_OBJECT.contains(typeFqn)) {
+            return;
+        }
+        var queue = new ArrayDeque<String>();
+        var seen = new HashSet<String>();
+        queue.add(typeFqn);
+        seen.add(typeFqn);
+        while (!queue.isEmpty()) {
+            String cur = queue.poll();
+            if (PRIMITIVE_OR_OBJECT.contains(cur)) {
+                continue;
+            }
+            if (!NON_COMPETING_MARKER_INTERFACES.contains(cur) || queriedConditionTypes.contains(cur)) {
+                out.add(cur);
+            }
+            for (String sup : supertypesByType.getOrDefault(cur, Set.of())) {
+                if (sup != null && !sup.isBlank() && !PRIMITIVE_OR_OBJECT.contains(sup) && seen.add(sup)) {
+                    queue.add(sup);
+                }
+            }
+        }
+    }
+
+    private static void collectTypeAnnotationsInto(
+            String typeFqn,
+            Map<String, Set<String>> supertypesByType,
+            Map<String, Set<String>> annotationsByType,
+            Set<String> out) {
+        if (typeFqn == null || typeFqn.isBlank() || PRIMITIVE_OR_OBJECT.contains(typeFqn)) {
+            return;
+        }
+        var queue = new ArrayDeque<String>();
+        var seen = new HashSet<String>();
+        queue.add(typeFqn);
+        seen.add(typeFqn);
+        while (!queue.isEmpty()) {
+            String cur = queue.poll();
+            out.addAll(annotationsByType.getOrDefault(cur, Set.of()));
+            for (String sup : supertypesByType.getOrDefault(cur, Set.of())) {
+                if (sup != null && !sup.isBlank() && !PRIMITIVE_OR_OBJECT.contains(sup) && seen.add(sup)) {
+                    queue.add(sup);
+                }
+            }
+        }
+    }
+
+    private static boolean intersects(Set<String> a, Set<String> b) {
+        if (a == null || b == null || a.isEmpty() || b.isEmpty()) {
+            return false;
+        }
+        Set<String> small = a.size() <= b.size() ? a : b;
+        Set<String> large = a.size() <= b.size() ? b : a;
+        for (String item : small) {
+            if (large.contains(item)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private record OrderingPredecessor(BytecodeAutoConfigScanner.StarterConfiguration cfg, boolean direct) {}
+
     private static void addDirectedOrderingPredecessors(
             String cfgFqn,
             String selfBeanId,
+            QueryFootprint footprint,
+            Set<String> knownClasses,
             Map<String, Set<String>> orderedBefore,
             Map<String, Set<String>> importedByConfig,
             Map<String, Set<String>> childConfigsByParent,
             Map<String, BytecodeAutoConfigScanner.StarterConfiguration> configByFqn,
-            Map<String, List<String>> orderingPredNodesByCfg,
+            Map<String, ProductionFootprint> prodByCfg,
+            Map<String, List<OrderingPredecessor>> orderingPredConfigsByCfg,
             Set<String> depsOut) {
-        List<String> cached = orderingPredNodesByCfg.get(cfgFqn);
-        if (cached == null) {
+        List<OrderingPredecessor> predConfigs = orderingPredConfigsByCfg.get(cfgFqn);
+        if (predConfigs == null) {
             // Collect this config and its enclosing/importing ancestor configs (since @AutoConfiguration(after=...) lives on the outer config)
             var ancestorQueue = new ArrayDeque<String>();
             var ancestors = new LinkedHashSet<String>();
@@ -1033,27 +1195,26 @@ public final class ConeOfInfluenceSlicer {
                 }
             }
 
-            // Collect all strictly upstream configurations (orderedBefore) and their nested/imported sub-configurations + beans
+            // Collect strictly upstream configurations, tracking direct (depth-1) vs transitive (depth >= 2)
             var predQueue = new ArrayDeque<String>();
+            var directSet = new HashSet<String>();
             var visitedPred = new HashSet<String>();
             for (String anc : ancestors) {
                 for (String prev : orderedBefore.getOrDefault(anc, Set.of())) {
                     if (!ancestors.contains(prev) && visitedPred.add(prev)) {
+                        directSet.add(prev);
                         predQueue.add(prev);
                     }
                 }
             }
-            var predNodes = new ArrayList<String>();
+            var collected = new ArrayList<OrderingPredecessor>();
             while (!predQueue.isEmpty()) {
                 String prevCfg = predQueue.poll();
                 var cfgObj = configByFqn.get(prevCfg);
                 if (cfgObj == null) {
                     continue;
                 }
-                predNodes.add("cfg:" + prevCfg);
-                for (var b : cfgObj.beans()) {
-                    predNodes.add(beanNodeId(b));
-                }
+                collected.add(new OrderingPredecessor(cfgObj, directSet.contains(prevCfg)));
                 for (String child : childConfigsByParent.getOrDefault(prevCfg, Set.of())) {
                     if (!ancestors.contains(child) && visitedPred.add(child)) {
                         predQueue.add(child);
@@ -1066,12 +1227,70 @@ public final class ConeOfInfluenceSlicer {
                     }
                 }
             }
-            cached = List.copyOf(predNodes);
-            orderingPredNodesByCfg.put(cfgFqn, cached);
+            predConfigs = List.copyOf(collected);
+            orderingPredConfigsByCfg.put(cfgFqn, predConfigs);
         }
-        for (String nodeId : cached) {
-            if (!nodeId.equals(selfBeanId)) {
-                depsOut.add(nodeId);
+
+        // Theorem-1 sound type/name/annotation filtering:
+        // - Direct @AutoConfigureAfter/@AutoConfigureBefore predecessors (and wildcard/opaque queries)
+        //   are preserved so explicit configuration ordering edges remain sound even when supertype
+        //   hierarchies are partial/empty.
+        // - Transitive upstream configurations/beans are included only when their producible footprint
+        //   intersects the querying footprint, preventing unrelated chain blow-up.
+        for (var pred : predConfigs) {
+            var prevCfg = pred.cfg();
+            if (footprint.wildcardOrOpaque) {
+                depsOut.add("cfg:" + prevCfg.classFqn());
+                for (var b : prevCfg.beans()) {
+                    String bId = beanNodeId(b);
+                    if (!bId.equals(selfBeanId)) {
+                        depsOut.add(bId);
+                    }
+                }
+                continue;
+            }
+            var prod = prodByCfg.get(prevCfg.classFqn());
+            if (pred.direct()) {
+                for (var b : prevCfg.beans()) {
+                    String bId = beanNodeId(b);
+                    if (bId.equals(selfBeanId)) {
+                        continue;
+                    }
+                    boolean bMatch = prod != null && (intersects(prod.beanTypes.get(bId), footprint.types)
+                            || intersects(prod.beanNames.get(bId), footprint.names)
+                            || intersects(prod.beanAnnotations.get(bId), footprint.annotations));
+                    if (bMatch || !knownClasses.contains(b.returnTypeFqn())) {
+                        depsOut.add(bId);
+                    }
+                }
+                depsOut.add("cfg:" + prevCfg.classFqn());
+                continue;
+            }
+            if (prod == null) {
+                continue;
+            }
+            boolean cfgMatched = intersects(prod.cfgTypes, footprint.types)
+                    || intersects(prod.cfgAnnotations, footprint.annotations);
+            List<String> matchedBeanIds = null;
+            for (var b : prevCfg.beans()) {
+                String bId = beanNodeId(b);
+                if (bId.equals(selfBeanId)) {
+                    continue;
+                }
+                if (intersects(prod.beanTypes.get(bId), footprint.types)
+                        || intersects(prod.beanNames.get(bId), footprint.names)
+                        || intersects(prod.beanAnnotations.get(bId), footprint.annotations)) {
+                    if (matchedBeanIds == null) {
+                        matchedBeanIds = new ArrayList<>(4);
+                    }
+                    matchedBeanIds.add(bId);
+                }
+            }
+            if (cfgMatched || matchedBeanIds != null) {
+                depsOut.add("cfg:" + prevCfg.classFqn());
+                if (matchedBeanIds != null) {
+                    depsOut.addAll(matchedBeanIds);
+                }
             }
         }
     }

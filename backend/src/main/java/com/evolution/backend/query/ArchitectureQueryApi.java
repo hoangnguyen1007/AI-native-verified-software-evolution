@@ -135,6 +135,8 @@ public final class ArchitectureQueryApi {
     private AnalysisJobApi jobs;
     private GitHubHttpApi github;
     private com.evolution.backend.auth.AuthHttpApi auth;
+    private volatile boolean protectConnectedRepositories =
+            Boolean.parseBoolean(System.getenv("EVO_PUBLIC_DEMO_PROTECT_REPOS"));
     private SemanticQueryApi semantics;
     private BridgeQueryApi bridges;
     private EvolutionHttpApi evolution;
@@ -313,6 +315,7 @@ public final class ArchitectureQueryApi {
         jobs = existing.jobs;
         github = existing.github;
         auth = existing.auth;
+        protectConnectedRepositories = existing.protectConnectedRepositories;
         connections = existing.connections;
         executions = existing.executions;
         semantics = existing.semantics;
@@ -595,6 +598,17 @@ public final class ArchitectureQueryApi {
 
     public boolean isOnlineMode() {
         return connections != null && connections.isOnlineOnly();
+    }
+
+    public static ArchitectureQueryApi withProtectConnectedRepositories(ArchitectureQueryApi existing, boolean protect) {
+        Objects.requireNonNull(existing);
+        var api = new ArchitectureQueryApi(existing);
+        api.protectConnectedRepositories = protect;
+        return api;
+    }
+
+    public boolean isProtectConnectedRepositories() {
+        return protectConnectedRepositories && isOnlineMode();
     }
 
     public GitHubHttpApi github() {
@@ -895,6 +909,18 @@ public final class ArchitectureQueryApi {
             }
             if (isAnalysisJobSarifRoute(rawPath)) {
                 return handleAnalysisJobSarif(method, rawPath, rawQuery, body);
+            }
+            if (rawPath.startsWith("/api/v1/analysis/connections/")
+                    && ("DELETE".equals(method) || "POST".equals(method))
+                    && isProtectConnectedRepositories()) {
+                boolean realAdmin = com.evolution.backend.auth.RequestContext.current()
+                        .filter(req -> req.user().isAuthenticated()
+                                && req.user().authMethod() != com.evolution.backend.auth.AuthenticatedUser.AuthMethod.LOCAL_CLI_OPERATOR
+                                && req.user().isAdmin())
+                        .isPresent();
+                if (!realAdmin) {
+                    return error(403, "DEMO_REPO_PROTECTED");
+                }
             }
             if (rawPath.equals("/api/v1/analysis") || rawPath.startsWith("/api/v1/analysis/"))
                 return jobs == null ? error(503, "JOBS_UNAVAILABLE")
@@ -2029,6 +2055,8 @@ public final class ArchitectureQueryApi {
     private static String message(String code) {
         return switch (code) {
             case "INVALID_REQUEST" -> "The request does not satisfy the API contract.";
+            case "DEMO_REPO_PROTECTED" ->
+                "Disconnecting pre-loaded demo repositories is disabled on this public server.";
             case "GRAPH_NOT_FOUND" -> "The requested graph is unavailable.";
             case "CONTEXT_NOT_FOUND" -> "This analysis context is unavailable.";
             case "SOURCE_NOT_FOUND" -> "The requested captured source file is unavailable in this snapshot.";
@@ -2221,6 +2249,7 @@ public final class ArchitectureQueryApi {
             capabilities.put("multiUserAuthEnabled", auth != null);
             capabilities.put("multiUserMode", auth != null && auth.isMultiUserMode());
             capabilities.put("onlineMode", connections != null && connections.isOnlineOnly());
+            capabilities.put("protectConnectedRepositories", isProtectConnectedRepositories());
             capabilities.put("localCheckoutAllowed", connections == null || !connections.isOnlineOnly());
             capabilities.put("localAccountsEnabled", auth != null && auth.accountStore() != null);
             capabilities.put("oauthWebEnabled", auth != null && auth.oauthService().config().oauthWebEnabled());
@@ -2437,7 +2466,7 @@ public final class ArchitectureQueryApi {
                 requireMethod(method, "POST");
                 input = body.length == 0
                         ? Map.of()
-                        : QueryJson.object(decode(body, contentType), "context", "seeds", "maxFiles", "maxTokens");
+                        : QueryJson.object(decode(body, contentType), "context", "seeds", "maxFiles", "maxTokens", "compactHints");
             }
             var graph = load(graphId);
             Optional<String> preferredCtx = QueryJson.optionalText(input, "context");
@@ -2452,9 +2481,13 @@ public final class ArchitectureQueryApi {
             }
             int maxFiles = optionalInt(input, "maxFiles", 30, 1, 100);
             int maxTokens = optionalInt(input, "maxTokens", 6000, 500, 24_000);
+            boolean compactHints = Boolean.TRUE.equals(input.get("compactHints"));
             var guard = ArchitectureQueryService.operationalGuard(cancelled,
                     System.nanoTime() + limits.queryTimeoutMillis() * 1_000_000, 8_000_000);
-            return RepoMapBuilder.build(graph, preferredCtx, seeds, maxFiles, maxTokens, guard, searchIndex);
+            return compactHints
+                    ? RepoMapBuilder.buildCompressed(graph, preferredCtx, seeds, maxFiles, maxTokens,
+                            RepoMapBuilder.SaltCompressionOptions.defaults(), guard, searchIndex)
+                    : RepoMapBuilder.build(graph, preferredCtx, seeds, maxFiles, maxTokens, guard, searchIndex);
         }
         if (parts.length == 6 && parts[5].equals("repository-score")) {
             Map<String, String> paths;
@@ -5062,6 +5095,40 @@ public final class ArchitectureQueryApi {
                         currentProposalRef.set(winProposal);
                     }
                 }
+                boolean fourGateCertified = campaign.succeeded()
+                        && campaign.winningCandidate().map(ClosedLoopRepairOrchestrator.FourGateEvaluation::allFourGatesPassed).orElse(false);
+                if (finalVerification.verdict() == CapturedRepairVerification.Verdict.VERIFIED && !fourGateCertified) {
+                    var gateReasons = new ArrayList<String>();
+                    if (!campaign.rankedPlausibleCandidates().isEmpty()) {
+                        gateReasons.addAll(campaign.rankedPlausibleCandidates().getFirst().gateFailures());
+                    }
+                    if (gateReasons.isEmpty()) {
+                        gateReasons.add(ClosedLoopRepairOrchestrator.GAP_REPAIR_BUDGET_EXHAUSTED);
+                    }
+                    boolean rejectVerdict = gateReasons.stream().anyMatch(r ->
+                            r.contains("AST_PURITY") || r.contains("HOLLOW_STUB")
+                                    || r.contains("BEHAVIORAL_REGRESSION") || r.contains("SPRING_PRESERVATION_DRIFT"));
+                    var downgradedVerdict = rejectVerdict
+                            ? CapturedRepairVerification.Verdict.REJECTED
+                            : CapturedRepairVerification.Verdict.UNVERIFIED;
+                    var augmentedChecks = new ArrayList<>(finalVerification.checks());
+                    augmentedChecks.add(new CapturedRepairVerification.Check(
+                            "four-gate-certification",
+                            CapturedRepairVerification.Status.FAILED,
+                            String.join("; ", gateReasons),
+                            Optional.empty()));
+                    finalVerification = new CapturedRepairVerification.Result(
+                            finalVerification.version(),
+                            downgradedVerdict,
+                            finalVerification.proposal(),
+                            finalVerification.planIdentity(),
+                            finalVerification.plan(),
+                            List.copyOf(augmentedChecks),
+                            finalVerification.candidateComparison(),
+                            finalVerification.controlComparison(),
+                            finalVerification.isolatedProof(),
+                            finalVerification.patch());
+                }
                 var finalProposal = currentProposalRef.get();
                 var finalCandGraphId = finalCandGraphIdRef.get();
                 var finalCandReportId = finalCandReportIdRef.get();
@@ -5684,6 +5751,9 @@ public final class ArchitectureQueryApi {
                         confidence = n.doubleValue();
                     }
                     String sourceKind = QueryJson.optionalText(input, "sourceKind").orElse("PASSIVE_GIT_ADR");
+                    if ("SANDBOX_DIFF_VERIFIED".equalsIgnoreCase(sourceKind.strip())) {
+                        throw new IllegalArgumentException("SANDBOX_VERIFICATION_RECEIPT_REQUIRED");
+                    }
                     String commit = QueryJson.optionalText(input, "lastVerifiedCommit").orElse("");
                     var spans = new ArrayList<com.evolution.backend.query.advisory.TacitMemoryStore.EvidenceSpan>();
                     if (input.containsKey("evidenceSpans") && input.get("evidenceSpans") != null) {
@@ -5712,6 +5782,16 @@ public final class ArchitectureQueryApi {
                     return okEnvelope(201, com.evolution.backend.query.llm.LlmTransport.neutralizeMapForLlm(out));
                 }
                 case "verify" -> {
+                    if (isOnlineMode()) {
+                        boolean realAdmin = com.evolution.backend.auth.RequestContext.current()
+                                .filter(req -> req.user().isAuthenticated()
+                                        && req.user().authMethod() != com.evolution.backend.auth.AuthenticatedUser.AuthMethod.LOCAL_CLI_OPERATOR
+                                        && req.user().isAdmin())
+                                .isPresent();
+                        if (!realAdmin) {
+                            throw new Failure(403, "SANDBOX_VERIFICATION_RECEIPT_REQUIRED");
+                        }
+                    }
                     var input = QueryJson.object(rawInput, "action", "unitId", "resolved", "commitSha");
                     String unitId = QueryJson.text(input, "unitId");
                     boolean resolved = !input.containsKey("resolved") || !Boolean.FALSE.equals(input.get("resolved"));

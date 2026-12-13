@@ -10,7 +10,7 @@ import java.util.*;
 public final class ArchitectureQuery {
     public static final VersionedIdentifier VERSION = new VersionedIdentifier("architecture.query", "m8.3-v1");
     public enum Projection { REALIZED, MUST, MAY, BOUNDED_UNION, UNKNOWN_OVERLAY }
-    public enum Scope { ENTITY, TYPE, PACKAGE, MODULE, SPRING_COMPONENT }
+    public enum Scope { ENTITY, CALLABLE, TYPE, PACKAGE, MODULE, SPRING_COMPONENT }
     public enum Direction { OUTGOING, INCOMING }
     public enum Operation { COMPLETED, CANCELLED, RESOURCE_LIMIT }
     public enum Truth { SAT, UNSAT, UNKNOWN }
@@ -49,6 +49,8 @@ public final class ArchitectureQuery {
         }
         public static Request dependencies(ContentDigest graph,String context) {return new Request(graph,context,Scope.TYPE,
                 Projection.BOUNDED_UNION,Direction.OUTGOING,Set.of("graph.depends-on"),Population.all(),false,Optional.empty(),Limits.defaults());}
+        public static Request callableCallGraph(ContentDigest graph,String context) {return new Request(graph,context,Scope.CALLABLE,
+                Projection.BOUNDED_UNION,Direction.OUTGOING,Set.of("java.calls","java.constructor-calls","spring.di-woven-call","spring.aop-woven-call","ADVISES_METHOD"),Population.all(),false,Optional.empty(),Limits.defaults());}
         public ContentDigest identity() { return ContentDigest.sha256Utf8(CanonicalJson.write(List.of(VERSION,this))); }
     }
     public record Page(int size, Optional<String> cursor) {

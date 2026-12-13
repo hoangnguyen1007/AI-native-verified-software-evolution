@@ -74,6 +74,17 @@ public final class SpringArchitectureAnalyzer {
         }
 
         // 1. Field Injection Ratio (from SAT INJECTION_POINT or fallback SOURCE_INJECTION_SITE)
+        Optional<String> effectiveJavaCtx = javaContextId.isPresent()
+                ? javaContextId
+                : springContextId.flatMap(sId -> graph.contexts().stream()
+                        .filter(c -> c.identity().equals(sId))
+                        .findFirst()
+                        .flatMap(KnowledgeGraph.Context::analysis)
+                        .map(c -> c.value()));
+        Map<String, String> javaDeclLabels = effectiveJavaCtx.isPresent()
+                ? buildJavaDeclLabels(graph, effectiveJavaCtx.orElseThrow())
+                : Map.of();
+
         int fieldSites = 0;
         int totalDiSites = 0;
         var fieldWitnesses = new ArrayList<ArchitectureAssessmentV2.EvidenceWitness>();
@@ -89,7 +100,7 @@ public final class SpringArchitectureAnalyzer {
                     if (fieldWitnesses.size() < limit) {
                         fieldWitnesses.add(new ArchitectureAssessmentV2.EvidenceWitness(
                                 "SPRING_FIELD_INJECTION", node.identity(),
-                                info.ownerLabel + "." + info.slot,
+                                formatInjectionWitnessLabel(info.ownerLabel, info.slot, javaDeclLabels),
                                 "Field injection (@Autowired/@Inject on field); prefer constructor injection",
                                 node.evidence()));
                     }
@@ -108,7 +119,7 @@ public final class SpringArchitectureAnalyzer {
                     if (fieldWitnesses.size() < limit) {
                         fieldWitnesses.add(new ArchitectureAssessmentV2.EvidenceWitness(
                                 "SPRING_FIELD_INJECTION", node.identity(),
-                                info.ownerLabel + "." + info.slot,
+                                formatInjectionWitnessLabel(info.ownerLabel, info.slot, javaDeclLabels),
                                 "Field injection detected from source wiring; prefer constructor injection",
                                 node.evidence()));
                     }
@@ -409,6 +420,115 @@ public final class SpringArchitectureAnalyzer {
 
     private record SiteInfo(String siteKind, String ownerLabel, String slot) {}
 
+    private static Map<String, String> buildJavaDeclLabels(KnowledgeGraph graph, String javaContextId) {
+        var labels = new HashMap<String, String>();
+        for (var node : graph.nodes(javaContextId)) {
+            for (var ref : node.evidence()) {
+                var ev = graph.evidence(ref).orElse(null);
+                if (ev == null || !"java.declaration".equals(ev.family())) continue;
+                try {
+                    var obj = GraphJson.object(GraphJson.read(ev.canonicalJson(), READ_LIMITS));
+                    String spelling = obj.get("spelling") instanceof String s && !s.isBlank() ? s.strip() : null;
+                    String canonical = null;
+                    if (obj.get("entity") instanceof Map<?, ?> rawEnt) {
+                        var ent = GraphJson.object(rawEnt);
+                        if (ent.get("canonicalName") instanceof String c && !c.isBlank()) canonical = c.strip();
+                    }
+                    boolean cleanSpelling = spelling != null
+                            && !spelling.contains("{")
+                            && !spelling.contains("\n")
+                            && !spelling.contains("@")
+                            && !spelling.contains(" ");
+                    String readable = cleanSpelling ? spelling : cleanJavaCanonical(canonical);
+                    if (readable == null || readable.isBlank()) {
+                        readable = cleanJavaSpelling(spelling);
+                    }
+                    if (readable != null && !readable.isBlank()) {
+                        labels.putIfAbsent(node.identity(), readable);
+                    }
+                } catch (RuntimeException ignored) {}
+            }
+        }
+        return labels;
+    }
+
+    private static String cleanJavaSpelling(String spelling) {
+        if (spelling == null || spelling.isBlank()) return null;
+        String s = spelling.strip();
+        for (String kw : List.of("class ", "interface ", "enum ", "record ")) {
+            int idx = s.indexOf(kw);
+            if (idx >= 0) {
+                String rest = s.substring(idx + kw.length()).stripLeading();
+                int end = 0;
+                while (end < rest.length() && (Character.isJavaIdentifierPart(rest.charAt(end)))) end++;
+                if (end > 0) return rest.substring(0, end);
+            }
+        }
+        return s.length() <= 64 && !s.contains("{") ? s : null;
+    }
+
+    private static String cleanJavaCanonical(String canonical) {
+        if (canonical == null || canonical.isBlank()) return null;
+        String s = canonical.strip();
+        if (s.startsWith("[")) {
+            int lastQuoteEnd = s.lastIndexOf('"');
+            if (lastQuoteEnd > 0) {
+                int lastQuoteStart = s.lastIndexOf('"', lastQuoteEnd - 1);
+                if (lastQuoteStart >= 0 && lastQuoteStart + 1 < lastQuoteEnd) {
+                    return s.substring(lastQuoteStart + 1, lastQuoteEnd);
+                }
+            }
+        }
+        if (s.startsWith("java:v1:")) {
+            int hash = s.lastIndexOf('#');
+            if (hash >= 0 && hash + 1 < s.length()) return s.substring(hash + 1);
+            int colon = s.lastIndexOf(':');
+            if (colon >= 0 && colon + 1 < s.length()) s = s.substring(colon + 1);
+        }
+        int dot = s.lastIndexOf('.');
+        return dot >= 0 && dot + 1 < s.length() ? s.substring(dot + 1) : s;
+    }
+
+    private static String formatInjectionWitnessLabel(String owner, String slot, Map<String, String> javaDeclLabels) {
+        String resolvedOwner = resolveDeclPiece(owner, javaDeclLabels, true);
+        String resolvedSlot = resolveDeclPiece(slot, javaDeclLabels, false);
+        if (resolvedOwner.isEmpty()) return resolvedSlot.isEmpty() ? "Injection site" : resolvedSlot;
+        if (resolvedSlot.isEmpty() || resolvedSlot.equals(resolvedOwner) || resolvedSlot.startsWith(resolvedOwner + ".")) {
+            return resolvedOwner;
+        }
+        return resolvedOwner + "." + resolvedSlot;
+    }
+
+    private static String resolveDeclPiece(String raw, Map<String, String> javaDeclLabels, boolean ownerSide) {
+        if (raw == null || raw.isBlank()) return "";
+        String s = raw.strip();
+        String mapped = javaDeclLabels.get(s);
+        if (mapped != null && !mapped.isBlank()) {
+            s = mapped;
+        } else if (s.contains("sha256:")) {
+            int idx = s.indexOf("sha256:");
+            String hex = s.substring(idx + 7);
+            return "#" + hex.substring(0, Math.min(8, hex.length()));
+        }
+        if (s.startsWith("[")) {
+            String cleaned = cleanJavaCanonical(s);
+            if (cleaned != null && !cleaned.isBlank()) s = cleaned;
+        }
+        if (ownerSide) {
+            int hash = s.indexOf('#');
+            if (hash > 0) s = s.substring(0, hash);
+            int paren = s.indexOf('(');
+            if (paren > 0) s = s.substring(0, paren);
+            int dot = s.lastIndexOf('.');
+            if (dot >= 0 && dot + 1 < s.length()) s = s.substring(dot + 1);
+            return s;
+        }
+        int hash = s.lastIndexOf('#');
+        if (hash >= 0 && hash + 1 < s.length()) return s.substring(hash + 1);
+        int dot = s.lastIndexOf('.');
+        return dot >= 0 && dot + 1 < s.length() ? s.substring(dot + 1) : s;
+    }
+
     private static SiteInfo readInjectionPoint(KnowledgeGraph graph, KnowledgeGraph.Node node) {
         for (var ref : node.evidence()) {
             var ev = graph.evidence(ref).orElse(null);
@@ -420,6 +540,11 @@ public final class SpringArchitectureAnalyzer {
                     String kind = pt.get("siteKind") instanceof String s ? s : "";
                     String owner = pt.get("ownerDeclarationKey") instanceof String s ? s : node.identity();
                     String slot = pt.get("siteSlot") instanceof String s ? s : "";
+                    if ((slot.isBlank() || slot.contains("sha256:"))
+                            && obj.get("dependencyName") instanceof Map<?, ?> depName
+                            && depName.get("value") instanceof String dn && !dn.isBlank()) {
+                        slot = dn;
+                    }
                     return new SiteInfo(kind, owner, slot);
                 }
             } catch (RuntimeException ignored) {}

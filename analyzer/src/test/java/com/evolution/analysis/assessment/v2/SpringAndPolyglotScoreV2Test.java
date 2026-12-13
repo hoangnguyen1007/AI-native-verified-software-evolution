@@ -213,6 +213,85 @@ class SpringAndPolyglotScoreV2Test {
                 "External HTTP_URI_NO_CANDIDATE must never penalize internal contract hygiene");
     }
 
+    @Test void springFieldInjection100PercentAvoidsScientificNotationAndResolvesWitnessLabels() {
+        assertEquals("100", CalibrationCurve.formatDisplay(new BigDecimal("100.00")));
+
+        var repo = RepositoryIdentity.fromCanonicalCoordinate("https://example.test/spring-100pct.git");
+        var snap = SnapshotIdentity.from(repo, ContentDigest.sha256Utf8("spring-100-snap"));
+        String javaCtx = KnowledgeGraph.derivedIdentity("analysis", List.of("java-100"));
+        String sCtx = KnowledgeGraph.derivedIdentity("spring-context", List.of("spring-100"));
+        var mod = ModuleIdentity.from(repo, ".");
+
+        var snapEv = GraphEvidence.capture("repository.snapshot", Map.of("snapshot", snap));
+        var manEv = GraphEvidence.capture("analysis.manifest", Map.of("modules", List.of(Map.of("identity", mod, "path", "."))));
+        var sCtxEv = GraphEvidence.capture("spring.context", Map.of("space", "space:100"));
+        var modEv = GraphEvidence.capture("module.descriptor", Map.of("identity", mod, "path", "."));
+
+        var evidence = new ArrayList<GraphEvidence>(List.of(snapEv, manEv, sCtxEv, modEv));
+        var nodes = new ArrayList<KnowledgeGraph.Node>();
+        var edges = new ArrayList<KnowledgeGraph.Edge>();
+        nodes.add(new KnowledgeGraph.Node(mod.value(), javaCtx, "MODULE", List.of(modEv.identity())));
+
+        String ctrlId = addAnnotatedType(javaCtx, mod, "com.app.web", "VisitController", "Controller", nodes, edges, evidence);
+        var fieldEntity = Entity.create(EntityOrigin.PROJECT, EntityScope.project(mod), EntityKind.FIELD,
+                "java:v1:com.app.web.VisitController#visitRepo", Optional.empty());
+        var fieldDeclEv = GraphEvidence.capture("java.declaration", Map.of("entity", fieldEntity, "spelling", "visitRepo", "status", "RESOLVED"));
+        evidence.add(fieldDeclEv);
+        String fieldId = fieldEntity.identity().value();
+        nodes.add(new KnowledgeGraph.Node(fieldId, javaCtx, "FIELD", List.of(fieldDeclEv.identity())));
+
+        // 100% field injection (1 of 1) with entity:sha256 ownerDeclarationKey & siteSlot
+        String ipId = KnowledgeGraph.derivedIdentity("ip", List.of("visitRepo"));
+        var ipEv = GraphEvidence.capture("spring.injection-dependency", Map.of(
+                "required", true,
+                "requestedType", Map.of("spelling", "com.app.repository.VisitRepository"),
+                "point", Map.of("siteKind", "FIELD", "ownerDeclarationKey", ctrlId, "siteSlot", fieldId)));
+        evidence.add(ipEv);
+        nodes.add(new KnowledgeGraph.Node(ipId, sCtx, "INJECTION_POINT", List.of(ipEv.identity())));
+
+        String prodId = KnowledgeGraph.derivedIdentity("prod", List.of("visitCtrl"));
+        var prodEv = GraphEvidence.capture("spring.producer", Map.of(
+                "producerKind", "COMPONENT_CLASS",
+                "containerKey", "component-scan",
+                "declarationSlot", ctrlId));
+        evidence.add(prodEv);
+        nodes.add(new KnowledgeGraph.Node(prodId, sCtx, "BEAN_PRODUCER", List.of(prodEv.identity())));
+
+        var graph = new KnowledgeGraph(snap, List.of(
+                new KnowledgeGraph.Context(snap.value(), snap, Optional.empty(), snapEv.identity()),
+                new KnowledgeGraph.Context(javaCtx, snap, Optional.empty(), manEv.identity()),
+                new KnowledgeGraph.Context(sCtx, snap, Optional.of(new AnalysisIdentity(javaCtx)), sCtxEv.identity())),
+                nodes, edges, evidence);
+
+        var queries = new ArchitectureQueryService(graph);
+        var res = new ArchitectureAssessmentV2Service().assess(queries, sCtx);
+        var d6 = res.dimension(ArchitectureScoreModelV2.DIM_FRAMEWORK_POLYGLOT).orElseThrow();
+        var fieldSub = d6.subMetrics().stream()
+                .filter(s -> s.id().equals(ArchitectureScoreModelV2.SUB_D6_SPRING_FIELD_INJ))
+                .findFirst().orElseThrow();
+        assertTrue(fieldSub.explanation().contains("(100%)."), fieldSub.explanation());
+        assertFalse(fieldSub.explanation().contains("1E+2"), fieldSub.explanation());
+        assertFalse(fieldSub.witnesses().isEmpty());
+        assertEquals("VisitController.visitRepo", fieldSub.witnesses().getFirst().label());
+
+        // Spring inventory query resolves human-readable labels for BEAN_PRODUCER & INJECTION_POINT
+        var springReq = new com.evolution.analysis.query.ArchitectureQuery.Request(
+                queries.graphIdentity(), sCtx,
+                com.evolution.analysis.query.ArchitectureQuery.Scope.SPRING_COMPONENT,
+                com.evolution.analysis.query.ArchitectureQuery.Projection.BOUNDED_UNION,
+                com.evolution.analysis.query.ArchitectureQuery.Direction.OUTGOING,
+                Set.of("spring.selected-binding"),
+                com.evolution.analysis.query.ArchitectureQuery.Population.all(),
+                false, Optional.empty(),
+                com.evolution.analysis.query.ArchitectureQuery.Limits.defaults());
+        var springItems = queries.spring(springReq, Set.of("BEAN_PRODUCER", "INJECTION_POINT"),
+                new com.evolution.analysis.query.ArchitectureQuery.Page(20, Optional.empty())).items();
+        var prodView = springItems.stream().filter(i -> "BEAN_PRODUCER".equals(i.kind())).findFirst().orElseThrow();
+        var ipView = springItems.stream().filter(i -> "INJECTION_POINT".equals(i.kind())).findFirst().orElseThrow();
+        assertEquals("VisitController (component)", prodView.spelling().orElse(""));
+        assertEquals("VisitController.visitRepo : VisitRepository", ipView.spelling().orElse(""));
+    }
+
     private static String addAnnotatedType(String ctx, ModuleIdentity mod, String pkg, String name, String stereotype,
                                            List<KnowledgeGraph.Node> nodes, List<KnowledgeGraph.Edge> edges, List<GraphEvidence> evidence) {
         var entity = Entity.create(EntityOrigin.PROJECT, EntityScope.project(mod), EntityKind.TYPE,

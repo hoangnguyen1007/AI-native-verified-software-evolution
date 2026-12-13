@@ -735,8 +735,8 @@ public final class SpringProxyTrapDetector {
             }
         }
 
-        var explicitTrueGuards = new ArrayList<SymbolicConfiguration.Formula>();
-        var explicitFalseGuards = new ArrayList<SymbolicConfiguration.Formula>();
+        var unconditionalOverrides = new ArrayList<Boolean>();
+        var conditionalOverrides = new ArrayList<Map.Entry<SymbolicConfiguration.Formula, Boolean>>();
         var aspectJWeavedConcerns = new TreeSet<String>();
         boolean sawEnableProxy = false;
 
@@ -777,10 +777,12 @@ public final class SpringProxyTrapDetector {
                 if (aspectJMode && classUnguarded && !"ASPECTJ_AUTO_PROXY".equals(concern)) {
                     aspectJWeavedConcerns.add(concern);
                 }
-                if (Boolean.TRUE.equals(ptc)) {
-                    explicitTrueGuards.add(classGuard);
-                } else if (Boolean.FALSE.equals(ptc)) {
-                    explicitFalseGuards.add(classGuard);
+                if (ptc != null) {
+                    if (classUnguarded) {
+                        unconditionalOverrides.add(ptc);
+                    } else {
+                        conditionalOverrides.add(Map.entry(classGuard, ptc));
+                    }
                 }
             }
         }
@@ -797,11 +799,12 @@ public final class SpringProxyTrapDetector {
                     continue;
                 }
                 sawDocProp = true;
+                boolean val = "true".equals(norm);
                 SymbolicConfiguration.Formula docGuard = buildConfigDocGuardFormula(doc);
-                if ("true".equals(norm)) {
-                    explicitTrueGuards.add(docGuard);
+                if (docGuard == SymbolicConfiguration.TRUE) {
+                    unconditionalOverrides.add(val);
                 } else {
-                    explicitFalseGuards.add(docGuard);
+                    conditionalOverrides.add(Map.entry(docGuard, val));
                 }
             }
             if (!sawDocProp) {
@@ -809,27 +812,29 @@ public final class SpringProxyTrapDetector {
                 if (rawVal != null) {
                     String norm = rawVal.trim().toLowerCase(Locale.ROOT);
                     if ("true".equals(norm)) {
-                        explicitTrueGuards.add(SymbolicConfiguration.TRUE);
+                        unconditionalOverrides.add(true);
                     } else if ("false".equals(norm)) {
-                        explicitFalseGuards.add(SymbolicConfiguration.TRUE);
+                        unconditionalOverrides.add(false);
                     }
                 }
             }
         }
 
         SymbolicConfiguration.Formula cglibActive;
-        if (!hasSpringBoot && !sawEnableProxy && explicitTrueGuards.isEmpty() && explicitFalseGuards.isEmpty()) {
+        if (!hasSpringBoot && !sawEnableProxy && unconditionalOverrides.isEmpty() && conditionalOverrides.isEmpty()) {
             // Unconstrained proxy mode (no Boot & no @Enable* / config): preserve MAY_BOTH_MODES
             cglibActive = SymbolicConfiguration.variable("aop:proxy-target-class");
-        } else if (hasSpringBoot) {
-            SymbolicConfiguration.Formula expTrue = explicitTrueGuards.isEmpty()
-                    ? SymbolicConfiguration.FALSE : SymbolicConfiguration.or(explicitTrueGuards);
-            SymbolicConfiguration.Formula expFalse = explicitFalseGuards.isEmpty()
-                    ? SymbolicConfiguration.FALSE : SymbolicConfiguration.or(explicitFalseGuards);
-            cglibActive = SymbolicConfiguration.or(expTrue, SymbolicConfiguration.not(expFalse));
         } else {
-            cglibActive = explicitTrueGuards.isEmpty()
-                    ? SymbolicConfiguration.FALSE : SymbolicConfiguration.or(explicitTrueGuards);
+            cglibActive = hasSpringBoot ? SymbolicConfiguration.TRUE : SymbolicConfiguration.FALSE;
+            for (boolean val : unconditionalOverrides) {
+                cglibActive = val ? SymbolicConfiguration.TRUE : SymbolicConfiguration.FALSE;
+            }
+            for (var entry : conditionalOverrides) {
+                SymbolicConfiguration.Formula guard = entry.getKey();
+                cglibActive = entry.getValue()
+                        ? SymbolicConfiguration.or(guard, cglibActive)
+                        : SymbolicConfiguration.and(SymbolicConfiguration.not(guard), cglibActive);
+            }
         }
 
         var limits = SymbolicConfiguration.Limits.defaults();

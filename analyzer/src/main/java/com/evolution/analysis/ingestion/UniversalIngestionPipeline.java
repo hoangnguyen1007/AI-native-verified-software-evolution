@@ -440,16 +440,20 @@ public final class UniversalIngestionPipeline {
         var source = new SpringSourceEvidence(request, unit.frontend().orElseThrow(), framework(request),
                 validationMode);
         var build = SpringBuildContext.fromExactRequest(request, pipeline.sourceIngestion().identity());
+        var beanRegistrars = extractSourceBeanRegistrars(request);
         var normalized = SourceToSpringPlan.normalize(build, source, unit.components().orElseThrow(),
                 unit.constructors().orElseThrow(), scope, limit, validationMode,
-                SourceToSpringPlan.SupplementalInputs.ofConfig(input.configuration()));
+                SourceToSpringPlan.SupplementalInputs.of(
+                        input.configuration().xmlBeans(), null, input.configuration(), beanRegistrars));
         var inherited = workspace.gaps(pipeline.gaps());
         inherited.addAll(normalized.gaps());
         var gapRows = workspace.<CapabilityGapRecord>list();
         gapRows.addAll(inherited);
         return new SourceToSpringPlan.Result(normalized.inputIdentity(), normalized.inventory(),
                 normalized.conditions(),
-                normalized.binding(), workspace.freeze(gapRows), normalized.methodSelections());
+                normalized.binding(), workspace.freeze(gapRows), normalized.methodSelections(),
+                normalized.beanMetadata(), normalized.xmlBeans(), normalized.aopMetadata(),
+                normalized.proxyTraps(), normalized.starterBeans());
     }
 
     public SourceToSpringPlan.Result prepareSpringAutoScoped(Result pipeline,
@@ -466,17 +470,52 @@ public final class UniversalIngestionPipeline {
         var source = new SpringSourceEvidence(request, unit.frontend().orElseThrow(), framework(request),
                 validationMode);
         var build = SpringBuildContext.fromExactRequest(request, pipeline.sourceIngestion().identity());
+        var beanRegistrars = extractSourceBeanRegistrars(request);
         var normalized = SourceToSpringPlan.normalizeAutoScoped(build, source, unit.components().orElseThrow(),
                 unit.constructors().orElseThrow(),
                 container, scopeEvidence, validationMode, limit,
-                SourceToSpringPlan.SupplementalInputs.ofConfig(input.configuration()));
+                SourceToSpringPlan.SupplementalInputs.of(
+                        input.configuration().xmlBeans(), null, input.configuration(), beanRegistrars));
         var inherited = workspace.gaps(pipeline.gaps());
         inherited.addAll(normalized.gaps());
         var gapRows = workspace.<CapabilityGapRecord>list();
         gapRows.addAll(inherited);
         return new SourceToSpringPlan.Result(normalized.inputIdentity(), normalized.inventory(),
                 normalized.conditions(),
-                normalized.binding(), workspace.freeze(gapRows), normalized.methodSelections());
+                normalized.binding(), workspace.freeze(gapRows), normalized.methodSelections(),
+                normalized.beanMetadata(), normalized.xmlBeans(), normalized.aopMetadata(),
+                normalized.proxyTraps(), normalized.starterBeans());
+    }
+
+    private static SpringBeanRegistrarExtractor.ExtractionResult extractSourceBeanRegistrars(FrontendRequest request) {
+        var snapshot = request.manifest().snapshot().identity();
+        var beans = new ArrayList<SpringBeanRegistrarExtractor.RegisteredBean>();
+        var aliases = new ArrayList<SpringBeanRegistrarExtractor.BeanAlias>();
+        var delegated = new LinkedHashSet<String>();
+        var gaps = new ArrayList<CapabilityGapRecord>();
+        for (var src : request.sources()) {
+            String text = src.text();
+            if (text == null || !text.contains("BeanRegistrar")) {
+                continue;
+            }
+            var res = SpringBeanRegistrarExtractor.extractFromJavaSource(
+                    src.document().path(), text, snapshot);
+            beans.addAll(res.beans());
+            aliases.addAll(res.aliases());
+            delegated.addAll(res.delegatedRegistrars());
+            gaps.addAll(res.gaps());
+        }
+        if (beans.isEmpty() && aliases.isEmpty() && delegated.isEmpty() && gaps.isEmpty()) {
+            return SpringBeanRegistrarExtractor.ExtractionResult.empty();
+        }
+        ContentDigest digest = IngestionEvidence.digest(List.of(
+                SpringBeanRegistrarExtractor.PROVIDER,
+                snapshot,
+                beans.size(),
+                aliases.size(),
+                List.copyOf(delegated)));
+        return new SpringBeanRegistrarExtractor.ExtractionResult(
+                digest, beans, aliases, List.copyOf(delegated), gaps);
     }
 
     private static SpringFrameworkEvidence framework(FrontendRequest request) {

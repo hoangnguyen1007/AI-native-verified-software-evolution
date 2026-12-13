@@ -988,10 +988,12 @@
         who.appendChild(cnt);
       }
 
-      tr.title = cur.sub ? `${cur.label} — ${cur.sub}` : cur.label;
-      tr.setAttribute('aria-label', total > 1
-        ? `Context: ${cur.label} (${total} available)`
-        : `Context: ${cur.label}`);
+      tr.title = total > 1
+        ? `${cur.label} (${total} scopes available)`
+        : (cur.sub ? `${cur.label} — ${cur.sub}` : cur.label);
+      tr.removeAttribute('aria-label');
+      if (total > 1) tr.setAttribute('aria-description', `${total} scopes available`);
+      else tr.removeAttribute('aria-description');
       if (anim && !reducedMotion()) {
         tr.classList.remove('is-new');
         void tr.offsetWidth;
@@ -1135,8 +1137,10 @@
     function sync() {
       syncQueued = false;
       items = readItems();
+      const ctxNativeLabel = document.querySelector('label[for="context"]');
       if (!items.length) {
         if (!shell.hidden) shell.hidden = true;
+        if (ctxNativeLabel) ctxNativeLabel.hidden = false;
         if (select.classList.contains('sr-only')) select.classList.remove('sr-only');
         if (select.hasAttribute('aria-hidden')) select.removeAttribute('aria-hidden');
         if (select.hasAttribute('tabindex')) select.removeAttribute('tabindex');
@@ -1144,6 +1148,7 @@
         closePopover(false);
         return;
       }
+      if (ctxNativeLabel) ctxNativeLabel.hidden = true;
       if (!select.classList.contains('sr-only')) select.classList.add('sr-only');
       if (select.getAttribute('aria-hidden') !== 'true') select.setAttribute('aria-hidden', 'true');
       if (select.tabIndex !== -1) select.tabIndex = -1;
@@ -1344,6 +1349,7 @@
         const changedText = bEl.textContent && bEl.textContent !== nextText;
         bEl.textContent = nextText;
         btn.title = nextText;
+        btn.setAttribute('aria-label', cur && cur.label ? `${cur.label} — ${ariaLabel}` : ariaLabel);
         if (animateSwap && changedText && !reducedMotion()) {
           const v = btn.querySelector('.u031-v');
           if (v?.animate) {

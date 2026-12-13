@@ -51,14 +51,14 @@
       },
       segments: {
         en: [
-          { text: 'Paste a GitHub URL (' },
+          { text: 'Paste a public GitHub URL (' },
           { code: 'owner/repo' },
-          { text: ') or pick directly from your GitHub account to add a project.' }
+          { text: ') or sign in with a GitHub account/token to add a project.' }
         ],
         vi: [
-          { text: 'Dán link GitHub (' },
+          { text: 'Dán link GitHub công khai (' },
           { code: 'owner/repo' },
-          { text: ') hoặc chọn trực tiếp từ tài khoản GitHub của bạn để thêm dự án.' }
+          { text: ') hoặc đăng nhập bằng tài khoản/token GitHub để thêm dự án.' }
         ]
       }
     },
@@ -167,7 +167,48 @@
           en: 'Diff architecture changes across runs or PRs (2+ runs)',
           vi: 'So sánh thay đổi kiến trúc giữa các lần chạy / PR (từ 2 lần chạy)'
         }
+      ]
+    },
+    {
+      id: 'architecture',
+      targets: ['#open-graph-new-tab'],
+      fallbackTargets: ['#panel-graph .graph-stage-controls', '#tab-graph'],
+      needsSidebar: false,
+      needsTab: 'graph',
+      preferredSide: 'left',
+      previewChips: [
+        { label: 'Architecture', primary: false },
+        { label: 'Dependency map', primary: false },
+        { label: '↗ New tab', primary: true }
       ],
+      title: {
+        en: 'Architecture map & New tab',
+        vi: 'Bản đồ kiến trúc & mở New tab'
+      },
+      segments: {
+        en: [
+          { text: 'Inside ' },
+          { strong: 'Architecture' },
+          { text: ', explore the interactive ' },
+          { strong: 'Dependency map' },
+          { text: ' (plus Structure, Connections & Spring wiring). Click ' },
+          { strong: 'New tab' },
+          { text: ' to open the full-screen ' },
+          { strong: 'Dark Graph Explorer' },
+          { text: ' with physics layout, communities, node search, source preview, and PNG export.' }
+        ],
+        vi: [
+          { text: 'Trong tab ' },
+          { strong: 'Architecture' },
+          { text: ', xem ' },
+          { strong: 'Dependency map' },
+          { text: ' tương tác (cùng Structure, Connections & Spring wiring). Bấm ' },
+          { strong: 'New tab' },
+          { text: ' để mở toàn màn hình ' },
+          { strong: 'Dark Graph Explorer' },
+          { text: ' hỗ trợ physics layout, phân cụm community, tìm node, xem mã nguồn và xuất ảnh PNG.' }
+        ]
+      },
       showReplayTip: true
     }
   ];
@@ -181,7 +222,9 @@
   let autoPollTimer = null;
   let rafTicking = false;
   let repositionTimer = null;
+  let targetWaitTimer = null;
   let sidebarSnapshot = null;
+  let tabSnapshot = null;
   let previousFocus = null;
 
   let overlayEl = null;
@@ -396,6 +439,42 @@
     return changed;
   }
 
+  function clearTargetWait() {
+    if (targetWaitTimer) {
+      clearInterval(targetWaitTimer);
+      targetWaitTimer = null;
+    }
+  }
+
+  function canSwitchTab() {
+    const ws = $('analysis-workspace');
+    return Boolean(ws && !ws.hidden && window.EvoApp?.state?.graph && typeof window.EvoApp?.loadTab === 'function');
+  }
+
+  function restoreTabState() {
+    if (tabSnapshot === null) return false;
+    const prevTab = tabSnapshot;
+    tabSnapshot = null;
+    if (canSwitchTab() && window.EvoApp.state.tab !== prevTab) {
+      Promise.resolve(window.EvoApp.loadTab(prevTab)).catch(() => {});
+      return true;
+    }
+    return false;
+  }
+
+  function ensureTabForStep(needsTab) {
+    if (needsTab) {
+      if (!canSwitchTab()) return false;
+      if (window.EvoApp.state.tab !== needsTab) {
+        if (tabSnapshot === null) tabSnapshot = window.EvoApp.state.tab || 'overview';
+        Promise.resolve(window.EvoApp.loadTab(needsTab)).catch(() => {});
+        return true;
+      }
+      return false;
+    }
+    return restoreTabState();
+  }
+
   function buildRichSegments(parent, segments) {
     parent.textContent = '';
     for (const seg of segments || []) {
@@ -562,6 +641,26 @@
             { text: ' and ' },
             { strong: 'Options' },
             { text: ' appear at the top right to scan or adjust depth and DFD export.' }
+          ];
+    } else if (step.id === 'architecture' && !hasTarget) {
+      segs = lang === 'vi'
+        ? [
+            { text: 'Sau khi mở kết quả phân tích, vào ' },
+            { strong: 'Architecture → Dependency map' },
+            { text: ' rồi bấm ' },
+            { strong: 'New tab' },
+            { text: ' để mở toàn màn hình ' },
+            { strong: 'Dark Graph Explorer' },
+            { text: ' với physics layout, phân cụm community, xem mã nguồn và xuất ảnh PNG.' }
+          ]
+        : [
+            { text: 'Once an analysis opens, go to ' },
+            { strong: 'Architecture → Dependency map' },
+            { text: ' and click ' },
+            { strong: 'New tab' },
+            { text: ' to launch the full-screen ' },
+            { strong: 'Dark Graph Explorer' },
+            { text: ' with physics layout, communities, source preview, and PNG export.' }
           ];
     }
     const visibleTabs = hasTarget && step.id === 'tabs'
@@ -769,14 +868,19 @@
     if (!active) return;
     currentIndex = Math.max(0, Math.min(STEPS.length - 1, index));
     const step = STEPS[currentIndex];
+    const stepIdx = currentIndex;
 
+    clearTargetWait();
     const sidebarChanged = ensureSidebarForStep(Boolean(step.needsSidebar));
+    ensureTabForStep(step.needsTab || null);
     clearTimeout(repositionTimer);
 
-    const finalize = () => {
-      if (!active) return;
+    const hasPrimaryTarget = () => (step.targets || []).some(sel => isElementVisible(document.querySelector(sel)));
+
+    const finalize = (innerOpts = opts) => {
+      if (!active || currentIndex !== stepIdx) return;
       const { elements, rect } = resolveTargets(step);
-      if (elements[0] && !opts.skipScroll) {
+      if (elements[0] && !innerOpts.skipScroll) {
         try {
           elements[0].scrollIntoView({
             behavior: reducedMotion() ? 'auto' : 'smooth',
@@ -793,17 +897,35 @@
       overlayEl.classList.add('is-open');
       cardEl.classList.add('is-open');
 
-      if (!opts.skipFocus) {
+      if (!innerOpts.skipFocus) {
         const primary = cardEl.querySelector('.evo-tour-btn.is-primary');
         if (primary) primary.focus({ preventScroll: true });
         else cardEl.focus({ preventScroll: true });
       }
     };
 
+    const startAndTrack = () => {
+      finalize(opts);
+      if (step.needsTab && canSwitchTab() && !hasPrimaryTarget()) {
+        let attempts = 0;
+        targetWaitTimer = setInterval(() => {
+          attempts++;
+          if (!active || currentIndex !== stepIdx || attempts > 30) {
+            clearTargetWait();
+            return;
+          }
+          if (hasPrimaryTarget()) {
+            clearTargetWait();
+            finalize({ skipFocus: true, skipScroll: true });
+          }
+        }, 100);
+      }
+    };
+
     if (sidebarChanged) {
-      repositionTimer = setTimeout(finalize, reducedMotion() ? 20 : 220);
+      repositionTimer = setTimeout(startAndTrack, reducedMotion() ? 20 : 220);
     } else {
-      finalize();
+      startAndTrack();
     }
   }
 
@@ -889,6 +1011,7 @@
     if (!active) return;
     active = false;
     clearTimeout(repositionTimer);
+    clearTargetWait();
 
     if (completed) markCompleted();
 
@@ -898,6 +1021,7 @@
     window.removeEventListener('pagehide', handlePageHide);
 
     restoreSidebarState();
+    restoreTabState();
 
     if (overlayEl) {
       overlayEl.classList.remove('is-open');

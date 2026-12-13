@@ -560,6 +560,14 @@ class AstRefactoringPurityVerifierTest {
                 false, Optional.of(purityPass));
         assertFalse(certNoNeg.allowsConfirmApply());
         assertEquals(CapturedRepairVerification.Verdict.UNVERIFIED, certNoNeg.verdict());
+
+        // Missing AST purity on a .java patch MUST fail closed -> REJECTED
+        var certMissingPurity = CapturedRepairVerification.certifyThreeLayer(
+                verifiedRes, Optional.of(cov), List.of("src/main/java/com/acme/OrderService.java"),
+                false, Optional.empty());
+        assertFalse(certMissingPurity.allowsConfirmApply());
+        assertEquals(CapturedRepairVerification.Verdict.REJECTED, certMissingPurity.verdict());
+        assertTrue(certMissingPurity.failureReasons().contains("LAYER2_AST_PURITY_MISSING_FOR_JAVA_PATCH"));
     }
 
     // ─── Step 2 Adversarial Regression Suite (Review Hardening) ───
@@ -1329,5 +1337,20 @@ class AstRefactoringPurityVerifierTest {
                 Map.of(portPath, portAfter, callerPath, callerAfter, targetPath, targetAfter));
         assertTrue(sccRes.passed(), () -> "BREAK_SCC_CYCLE interface extraction must pass purity verification: " + sccRes);
         assertFalse(sccRes.hollowStubDetected());
+
+        // Wave S4: close constant-if(true), arbitrary literal, unary, and constant-folded BinaryExpr hollow stubs
+        var stubBypassCu = com.github.javaparser.StaticJavaParser.parse("""
+                package com.acme.demo;
+                public class StubBypassSamples {
+                    public int ifTrueStub() { if (true) { return 1; } return 0; }
+                    public int literalStub() { return 42; }
+                    public int unaryStub() { return -1; }
+                    public int binaryFoldStub() { int a = 1 + 1; return a; }
+                }
+                """);
+        for (var md : stubBypassCu.findAll(com.github.javaparser.ast.body.MethodDeclaration.class)) {
+            assertTrue(AstRefactoringPurityVerifier.isHollowStubMethod(md),
+                    "Expected hollow stub detection for " + md.getNameAsString());
+        }
     }
 }

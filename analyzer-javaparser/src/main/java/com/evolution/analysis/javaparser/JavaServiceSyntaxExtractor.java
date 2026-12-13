@@ -1093,10 +1093,6 @@ public final class JavaServiceSyntaxExtractor {
         }
     }
 
-    private static String firstNonBlank(String a, String b) {
-        return a != null && !a.isBlank() ? a : (b != null ? b : "");
-    }
-
     private static void extractBodyCalls(BlockStmt body, ClassOrInterfaceDeclaration ownerType,
             NodeList<Parameter> parameters, Map<String, String> typeConstants,
             Map<String, String> typePropKeys, Map<String, String> typeSpelFields,

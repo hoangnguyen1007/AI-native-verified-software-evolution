@@ -1114,3 +1114,27 @@ test('P1 helpers: safeRandomId fallback, online apiError wording, and Evolution 
   assert.match(groups[0].items[0].label, /^DescartesResearch\/TeaStore\b/);
   assert.match(groups[0].items[0].label, /Score 91\.2/);
 });
+
+test('Live web polish helpers condense prefixed/compound sha256 hashes, format ratios, and explain gap codes', () => {
+  assert.equal(model.isDigestLike('entity:sha256:38aa358cefdc04596b96617b68a1af4a7c9ea761116a9c2b8e719872d80751f9'), true);
+  assert.equal(model.isDigestLike('infra-component:sha256:d2526f62fb6fbbe230c414ad60d5e37951584ec585b146ab3e09aca0a0666110'), true);
+  assert.equal(model.isDigestLike('com.example.VisitController'), false);
+
+  assert.equal(
+    model.shortDigest('entity:sha256:38aa358cefdc04596b96617b68a1af4a7c9ea761116a9c2b8e719872d80751f9.entity:sha256:33e7d8a2f8e1b0a860c07ea1588f69cc9e4f91c1af33db724230e61de4b79bad'),
+    '#38aa358c.#33e7d8a2'
+  );
+  assert.equal(
+    model.shortDigest('infra-component:sha256:d2526f62fb6fbbe230c414ad60d5e37951584ec585b146ab3e09aca0a0666110'),
+    '#d2526f62'
+  );
+
+  assert.equal(model.formatSubMetricRaw(1, 'ratio'), '100%');
+  assert.equal(model.formatSubMetricRaw(0, 'ratio'), '0%');
+  assert.equal(model.formatSubMetricRaw(0.425, 'ratio'), '42.5%');
+  assert.equal(model.humanizeProse('2 of 2 DI sites use field injection (1E+2%). [STATIC_CANDIDATE]'),
+    '2 of 2 DI sites use field injection (100%). (static candidate)');
+
+  assert.notEqual(model.humanReason('CATEGORY_PARTIAL').action, model.humanReason('UPSTREAM_CAPABILITY_GAP').action);
+  assert.match(model.apiError('DEMO_REPO_PROTECTED'), /disabled on this public server/i);
+});

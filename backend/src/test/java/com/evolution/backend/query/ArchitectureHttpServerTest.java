@@ -114,6 +114,10 @@ class ArchitectureHttpServerTest {
             assertEquals(200,index.statusCode());
             assertEquals("text/html; charset=utf-8",index.headers().firstValue("Content-Type").orElseThrow());
             assertTrue(index.body().contains("Evo Architecture Workbench"));
+            assertTrue(index.body().contains("<meta name=\"description\""));
+            assertTrue(index.body().contains("https://github.com/hoangnguyen1007/AI-native-verified-software-evolution"));
+            assertEquals("strict-origin-when-cross-origin",
+                    index.headers().firstValue("Referrer-Policy").orElseThrow());
             var csp=index.headers().firstValue("Content-Security-Policy").orElseThrow();
             assertTrue(csp.contains("script-src 'self'")); assertTrue(csp.contains("connect-src 'self'"));
             assertFalse(csp.contains("https:")); assertFalse(index.body().contains("onclick="));
@@ -582,6 +586,42 @@ class ArchitectureHttpServerTest {
                 JavaRepairSyntax.parse(futureCode, JavaRepairSyntax.defaultProfile()));
         assertFalse(futureOut.isEmpty(), "CompletableFuture.get() must receive bounded timeout");
         assertTrue(futureOut.getFirst().contains("future.get(3L, TimeUnit.SECONDS)"), futureOut.getFirst());
+    }
+
+    @Test void hstsIsAddedForTrustedHttpsProxyAndPublicDemoProtectsConnectedRepos(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path tempDir) throws Exception {
+        var f = new QueryFixture().node("a");
+        var baseApi = new ArchitectureQueryApi(f.store());
+        try (var server = new ArchitectureHttpServer(baseApi, "127.0.0.1", 0, 15_000L, true)) {
+            server.start();
+            String raw = rawHttpGet(server.uri().getPort(), "/",
+                    "Host: demo.example.test\r\nX-Forwarded-Proto: https\r\n");
+            String rawLower = raw.toLowerCase(Locale.ROOT);
+            assertTrue(rawLower.contains("strict-transport-security: max-age=31536000"), raw);
+            assertTrue(rawLower.contains("referrer-policy: strict-origin-when-cross-origin"), raw);
+        }
+
+        var store = new InMemoryGraphStore();
+        var reports = new PublishedReports();
+        try (var jobs = new com.evolution.backend.analysis.AnalysisJobs(
+                List.of(), store, reports,
+                new com.evolution.backend.analysis.AnalysisJobs.Limits(1, 2, 8, 60_000, 100))) {
+            var connections = new com.evolution.backend.analysis.RepositoryConnections(
+                    jobs, java.nio.file.Path.of(System.getProperty("java.home")), 21,
+                    tempDir.resolve("cache"), tempDir.resolve("conn"), Optional.empty(), "git",
+                    new com.evolution.analysis.filesystem.GitHostPolicy(), Optional.empty(), true);
+            var protectedApi = ArchitectureQueryApi.withProtectConnectedRepositories(
+                    new ArchitectureQueryApi(store, reports, ApiLimits.defaults(), jobs, connections),
+                    true);
+            var capsResp = protectedApi.handle("GET", "/api/v1", null, new byte[0], () -> false);
+            assertEquals(200, capsResp.status());
+            String capsBody = new String(capsResp.body(), StandardCharsets.UTF_8);
+            assertTrue(capsBody.contains("\"protectConnectedRepositories\":true"), capsBody);
+
+            var delResp = protectedApi.handle("DELETE", "/api/v1/analysis/connections/demo", null, new byte[0], () -> false);
+            assertEquals(403, delResp.status());
+            assertTrue(new String(delResp.body(), StandardCharsets.UTF_8).contains("DEMO_REPO_PROTECTED"));
+        }
     }
 
     private static String rawHttpGet(int port, String path, String headers) throws Exception {

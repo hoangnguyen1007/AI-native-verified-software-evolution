@@ -262,6 +262,59 @@ class MavenBuildModelResolverTest {
                 10, 1_000, 10_000, 2, List.of(URI.create("https://repo.example.test/no-trailing-slash")), 1_000, 2_000));
     }
 
+    @Test
+    void offlineSameMajorParentFallbackResolvesCompatibleParentAndRejectsCrossMajor() throws IOException {
+        Files.createDirectories(cacheRoot());
+        var parent345 = new MavenCoordinate("org.springframework.boot", "spring-boot-starter-parent", "3.4.5");
+        var bom345 = new MavenCoordinate("org.springframework.boot", "spring-boot-dependencies", "3.4.5");
+        writePom(parent345, """
+                <project><modelVersion>4.0.0</modelVersion>
+                  <parent>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-dependencies</artifactId>
+                    <version>3.4.5</version>
+                  </parent>
+                  <artifactId>spring-boot-starter-parent</artifactId>
+                  <packaging>pom</packaging>
+                </project>
+                """);
+        writePom(bom345, pom("org.springframework.boot", "spring-boot-dependencies", "3.4.5",
+                "<packaging>pom</packaging><properties><java.version>21</java.version></properties>"));
+
+        String appPom = """
+                <project><modelVersion>4.0.0</modelVersion>
+                  <parent>
+                    <groupId>org.springframework.boot</groupId>
+                    <artifactId>spring-boot-starter-parent</artifactId>
+                    <version>3.4.0</version>
+                    <relativePath/>
+                  </parent>
+                  <groupId>com.acme</groupId>
+                  <artifactId>demo-app</artifactId>
+                  <version>1.0.0</version>
+                </project>
+                """;
+        MavenBuildModelResolution res = resolver(cacheRoot()).resolve(
+                request(Map.of("pom.xml", appPom)), RESOLUTION_POLICY);
+        assertEquals("21", effective(res.model(), "pom.xml").properties().get("java.version"));
+        assertTrue(res.acquiredPoms().stream().anyMatch(p -> p.coordinate().equals(parent345)));
+        assertTrue(res.problems().stream().anyMatch(p -> p.subject().contains(
+                "offline-parent-fallback:org.springframework.boot:spring-boot-starter-parent:3.4.0->org.springframework.boot:spring-boot-starter-parent:3.4.5")));
+
+        // Cross-major fallback (3.4.0 -> 2.7.18) MUST be refused
+        Path crossCache = temporary.resolve("cross-major-cache");
+        Files.createDirectories(crossCache);
+        var oldParent = new MavenCoordinate("org.springframework.boot", "spring-boot-starter-parent", "2.7.18");
+        Path oldPath = crossCache.resolve("org/springframework/boot/spring-boot-starter-parent/2.7.18/spring-boot-starter-parent-2.7.18.pom");
+        Files.createDirectories(oldPath.getParent());
+        Files.writeString(oldPath, pom("org.springframework.boot", "spring-boot-starter-parent", "2.7.18", "<packaging>pom</packaging>"));
+
+        MavenBuildModelResolution crossRes = resolver(crossCache).resolve(
+                request(Map.of("pom.xml", appPom)), RESOLUTION_POLICY);
+        assertTrue(reasons(crossRes.model()).contains(Reason.MISSING_PARENT_POM));
+        assertTrue(crossRes.acquiredPoms().isEmpty());
+    }
+
     private MavenBuildModelResolver resolver(Path cache) {
         return new MavenBuildModelResolver(cache);
     }

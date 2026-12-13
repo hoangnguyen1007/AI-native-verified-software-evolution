@@ -130,6 +130,110 @@ final class LocalArtifactCache {
         }
     }
 
+    /**
+     * Finds the closest exact, non-SNAPSHOT cached POM version sharing the same major version
+     * inside {@code root}. Prefers candidates sharing the same {@code major.minor}, then the
+     * highest candidate {@code <= target} before falling back to the lowest candidate {@code > target}.
+     */
+    Optional<MavenCoordinate> findClosestCachedSameMajorPom(MavenCoordinate target) {
+        if (target == null || target.version().endsWith("-SNAPSHOT")) return Optional.empty();
+        String targetMajor = leadingMajorToken(target.version());
+        if (targetMajor.isEmpty()) return Optional.empty();
+        String groupRel = target.groupId().replace('.', java.io.File.separatorChar);
+        Path artifactDir = root.resolve(groupRel).resolve(target.artifactId()).normalize();
+        if (!artifactDir.startsWith(root) || Files.isSymbolicLink(artifactDir)
+                || !Files.isDirectory(artifactDir, LinkOption.NOFOLLOW_LINKS)) {
+            return Optional.empty();
+        }
+        try {
+            Path realDir = artifactDir.toRealPath();
+            if (!realDir.startsWith(root) || !realDir.equals(artifactDir.toAbsolutePath().normalize())) {
+                return Optional.empty();
+            }
+            var sameMajor = new ArrayList<MavenCoordinate>();
+            try (var stream = Files.list(artifactDir)) {
+                var it = stream.iterator();
+                int scanned = 0;
+                while (it.hasNext() && scanned < 4096) {
+                    Path entry = it.next();
+                    scanned++;
+                    if (Files.isSymbolicLink(entry) || !Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS)) continue;
+                    String version = entry.getFileName().toString();
+                    if (version.isEmpty() || version.endsWith("-SNAPSHOT")) continue;
+                    if (!targetMajor.equals(leadingMajorToken(version))) continue;
+                    try {
+                        var cand = new MavenCoordinate(target.groupId(), target.artifactId(), version);
+                        if (hasLocalFile(new ArtifactCoordinate(cand, "pom", ""))) {
+                            sameMajor.add(cand);
+                        }
+                    } catch (IllegalArgumentException ignored) {
+                        // Skip invalid coordinate directory names deterministically.
+                    }
+                }
+            }
+            return selectClosestSameMajor(target, sameMajor);
+        } catch (IOException | SecurityException ignored) {
+            return Optional.empty();
+        }
+    }
+
+    static Optional<MavenCoordinate> selectClosestSameMajor(
+            MavenCoordinate target, Collection<MavenCoordinate> candidates) {
+        if (target == null || candidates == null || candidates.isEmpty()) return Optional.empty();
+        String targetMajor = leadingMajorToken(target.version());
+        if (targetMajor.isEmpty()) return Optional.empty();
+        String targetMinor = minorToken(target.version());
+        var sameMajorMinor = new ArrayList<MavenCoordinate>();
+        var sameMajor = new ArrayList<MavenCoordinate>();
+        for (MavenCoordinate c : candidates) {
+            if (!c.groupId().equals(target.groupId()) || !c.artifactId().equals(target.artifactId())) continue;
+            if (c.version().endsWith("-SNAPSHOT")) continue;
+            if (!targetMajor.equals(leadingMajorToken(c.version()))) continue;
+            sameMajor.add(c);
+            if (!targetMinor.isEmpty() && targetMinor.equals(minorToken(c.version()))) {
+                sameMajorMinor.add(c);
+            }
+        }
+        List<MavenCoordinate> pool = sameMajorMinor.isEmpty() ? sameMajor : sameMajorMinor;
+        if (pool.isEmpty()) return Optional.empty();
+        MavenCoordinate bestLower = null;
+        MavenCoordinate bestHigher = null;
+        for (MavenCoordinate cand : pool) {
+            int cmp = compareMavenVersions(cand.version(), target.version());
+            if (cmp <= 0) {
+                if (bestLower == null || compareMavenVersions(cand.version(), bestLower.version()) > 0) {
+                    bestLower = cand;
+                }
+            } else {
+                if (bestHigher == null || compareMavenVersions(cand.version(), bestHigher.version()) < 0) {
+                    bestHigher = cand;
+                }
+            }
+        }
+        return Optional.ofNullable(bestLower != null ? bestLower : bestHigher);
+    }
+
+    private static String leadingMajorToken(String version) {
+        if (version == null || version.isEmpty()) return "";
+        int end = 0;
+        while (end < version.length() && Character.isDigit(version.charAt(end))) end++;
+        if (end == 0) return "";
+        if (end < version.length() && version.charAt(end) != '.' && version.charAt(end) != '-' && version.charAt(end) != '+') {
+            return "";
+        }
+        return version.substring(0, end);
+    }
+
+    private static String minorToken(String version) {
+        String major = leadingMajorToken(version);
+        if (major.isEmpty() || version.length() <= major.length() + 1) return "";
+        if (version.charAt(major.length()) != '.') return "";
+        int start = major.length() + 1;
+        int end = start;
+        while (end < version.length() && Character.isDigit(version.charAt(end))) end++;
+        return end > start ? version.substring(start, end) : "";
+    }
+
     private record VersionInterval(String lower, boolean lowerInclusive, String upper, boolean upperInclusive) {}
 
     private static List<VersionInterval> parseVersionRange(String spec) {

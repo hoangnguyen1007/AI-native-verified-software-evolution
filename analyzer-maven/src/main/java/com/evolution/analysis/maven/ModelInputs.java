@@ -239,22 +239,38 @@ final class ModelInputs {
                         }
                     }
                 }
+                MavenCoordinate resolvedCoordinate = coordinate;
+                if (input == null && (kind == AttemptKind.PARENT || kind == AttemptKind.IMPORT_BOM)
+                        && MavenBuildModelResolver.isCompatibleParentOrBom(coordinate)
+                        && Boolean.parseBoolean(System.getProperty("evo.maven.offlineParentFallback", "true"))) {
+                    MavenCoordinate fallback = LocalArtifactCache
+                            .selectClosestSameMajor(coordinate, request.artifactPoms().keySet())
+                            .orElse(null);
+                    if (fallback != null) {
+                        input = request.artifactPoms().get(fallback);
+                        resolvedCoordinate = fallback;
+                    }
+                }
                 if (input == null) {
                     attempts.add(new Attempt(root, kind, "artifact:" + coordinate.notation(), Outcome.UNAVAILABLE, Optional.empty()));
                     reject(kind == AttemptKind.PARENT ? Reason.MISSING_PARENT_POM : Reason.MISSING_IMPORT_BOM, root);
                     throw new UnresolvableModelException("Model is absent from the supplied bundle", group, artifact, version);
                 }
-                return new Source("artifact:" + coordinate.notation(), Optional.empty(), input, root, kind, Optional.of(coordinate));
+                return new Source("artifact:" + resolvedCoordinate.notation(), Optional.empty(), input, root, kind, Optional.of(resolvedCoordinate));
             }
 
             @Override public ModelSource resolveModel(String group, String artifact, String version) throws UnresolvableModelException {
                 return resolve(group, artifact, version, AttemptKind.IMPORT_BOM);
             }
             @Override public ModelSource resolveModel(Parent parent) throws UnresolvableModelException {
-                return resolve(parent.getGroupId(), parent.getArtifactId(), parent.getVersion(), AttemptKind.PARENT);
+                Source source = (Source) resolve(parent.getGroupId(), parent.getArtifactId(), parent.getVersion(), AttemptKind.PARENT);
+                source.coordinate.ifPresent(coord -> parent.setVersion(coord.version()));
+                return source;
             }
             @Override public ModelSource resolveModel(org.apache.maven.model.Dependency dependency) throws UnresolvableModelException {
-                return resolve(dependency.getGroupId(), dependency.getArtifactId(), dependency.getVersion(), AttemptKind.IMPORT_BOM);
+                Source source = (Source) resolve(dependency.getGroupId(), dependency.getArtifactId(), dependency.getVersion(), AttemptKind.IMPORT_BOM);
+                source.coordinate.ifPresent(coord -> dependency.setVersion(coord.version()));
+                return source;
             }
             // Repository declarations are data only. This adapter has no transport or local-cache access.
             @Override public void addRepository(Repository repository) {}

@@ -44,14 +44,20 @@ public final class PolyglotScan {
         }
         /** Deterministic digest of all polyglot inputs contributing to canonical graph projection. */
         public ContentDigest projectionDigest() {
-            return moduleProjectionDigest(".");
+            return computeProjectionDigest(".", true);
         }
         /** Deterministic projection digest scoped to a single module path for .gt2 template invalidation. */
         public ContentDigest moduleProjectionDigest(String modulePath) {
+            return computeProjectionDigest(modulePath, false);
+        }
+        private ContentDigest computeProjectionDigest(String modulePath, boolean includeSubmodulesForRoot) {
             String norm = normalizeModulePath(modulePath);
+            Set<String> subModuleDirs = (!includeSubmodulesForRoot && ".".equals(norm) && readiness != null)
+                    ? subModuleDirectories()
+                    : Set.of();
             var entries = new ArrayList<List<Object>>();
             for (var e : syntax.fileSyntaxDigests().entrySet()) {
-                if (belongsToModule(e.getKey(), norm)) {
+                if (belongsToModule(e.getKey(), norm, subModuleDirs)) {
                     entries.add(List.of(e.getKey(), e.getValue().value()));
                 }
             }
@@ -61,6 +67,16 @@ public final class PolyglotScan {
                     entries,
                     published.map(p -> p.publication().document().digest().value()).orElse("")));
         }
+        private Set<String> subModuleDirectories() {
+            var dirs = new HashSet<String>();
+            for (var module : readiness.modules()) {
+                String dir = normalizeModulePath(module.directory());
+                if (!".".equals(dir)) {
+                    dirs.add(dir);
+                }
+            }
+            return dirs;
+        }
         private static String normalizeModulePath(String modulePath) {
             if (modulePath == null || modulePath.isBlank() || ".".equals(modulePath)) return ".";
             String s = modulePath.replace('\\', '/');
@@ -69,8 +85,19 @@ public final class PolyglotScan {
             return s.isEmpty() ? "." : s;
         }
         private static boolean belongsToModule(String path, String normModule) {
-            if (".".equals(normModule)) return true;
+            return belongsToModule(path, normModule, Set.of());
+        }
+        private static boolean belongsToModule(String path, String normModule, Set<String> subModuleDirs) {
             String p = path.replace('\\', '/');
+            if (".".equals(normModule)) {
+                if (subModuleDirs.isEmpty()) return true;
+                for (String sub : subModuleDirs) {
+                    if (p.equals(sub) || p.startsWith(sub + "/")) {
+                        return false;
+                    }
+                }
+                return true;
+            }
             return p.equals(normModule) || p.startsWith(normModule + "/");
         }
         public Map<String,Object> summary() {

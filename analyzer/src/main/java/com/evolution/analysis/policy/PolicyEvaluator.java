@@ -806,7 +806,8 @@ public final class PolicyEvaluator {
 
     public static final Set<String> SPRING_PROXY_TRAP_RULE_IDS = Collections.unmodifiableSet(new TreeSet<>(Set.of(
             SpringProxyTrapDetector.RULE_SELF_INVOCATION_BYPASS,
-            SpringProxyTrapDetector.RULE_CGLIB_PRIVATE_FINAL_TRAP
+            SpringProxyTrapDetector.RULE_CGLIB_PRIVATE_FINAL_TRAP,
+            SpringProxyTrapDetector.RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP
     )));
 
     /**
@@ -845,8 +846,8 @@ public final class PolicyEvaluator {
     }
 
     /**
-     * Pure structural entry point evaluating {@code spring-aop-self-invocation-bypass} and
-     * {@code spring-cglib-private-final-trap} natively via {@link SpringProxyTrapDetector#detect}.
+     * Pure structural entry point evaluating Spring proxy trap rules natively via
+     * {@link SpringProxyTrapDetector#detectVariabilityAware}.
      */
     public MetadataConsistencyRulePack.EvaluationReport evaluateSpringProxyTraps(
             SnapshotIdentity snapshot,
@@ -855,11 +856,30 @@ public final class PolicyEvaluator {
             SpringAopMetadataExtractor.Result aopResult,
             Set<String> enabledRuleIds
     ) {
+        return evaluateSpringProxyTraps(
+                snapshot, beanClasses, intraClassCalls, aopResult,
+                SpringProxyTrapDetector.ProxyModeTruth.MAY_BOTH_MODES, enabledRuleIds);
+    }
+
+    /**
+     * Variability-aware structural entry point evaluating Spring proxy trap rules under
+     * explicit {@link SpringProxyTrapDetector.ProxyModeTruth}.
+     */
+    public MetadataConsistencyRulePack.EvaluationReport evaluateSpringProxyTraps(
+            SnapshotIdentity snapshot,
+            List<SpringProxyTrapDetector.BeanClassInfo> beanClasses,
+            List<SpringProxyTrapDetector.IntraClassCall> intraClassCalls,
+            SpringAopMetadataExtractor.Result aopResult,
+            SpringProxyTrapDetector.ProxyModeTruth proxyModeTruth,
+            Set<String> enabledRuleIds
+    ) {
         Objects.requireNonNull(snapshot, "snapshot");
         Set<String> activeRules = normalizeProxyTrapRules(enabledRuleIds);
         var safeClasses = beanClasses == null ? List.<SpringProxyTrapDetector.BeanClassInfo>of() : beanClasses;
         var safeCalls = intraClassCalls == null ? List.<SpringProxyTrapDetector.IntraClassCall>of() : intraClassCalls;
-        var detected = SpringProxyTrapDetector.detect(snapshot, safeClasses, safeCalls, aopResult);
+        var detected = SpringProxyTrapDetector.detectVariabilityAware(
+                snapshot, safeClasses, safeCalls, aopResult,
+                proxyModeTruth == null ? SpringProxyTrapDetector.ProxyModeTruth.MAY_BOTH_MODES : proxyModeTruth);
         return buildProxyTrapReport(snapshot, detected, activeRules, safeClasses.size(), safeCalls.size());
     }
 
@@ -892,14 +912,21 @@ public final class PolicyEvaluator {
         }
         for (SpringProxyTrapDetector.ProxyTrapFinding f : detected.findings()) {
             if (!activeRules.contains(f.ruleId())) continue;
-            String subCode = SpringProxyTrapDetector.RULE_SELF_INVOCATION_BYPASS.equals(f.ruleId())
-                    ? "AOP_SELF_INVOCATION_BYPASS"
-                    : "CGLIB_PRIVATE_FINAL_TRAP";
-            ArchitecturePolicy.Severity sev = "WARNING".equalsIgnoreCase(f.severity())
+            String subCode = switch (f.ruleId()) {
+                case SpringProxyTrapDetector.RULE_SELF_INVOCATION_BYPASS -> "AOP_SELF_INVOCATION_BYPASS";
+                case SpringProxyTrapDetector.RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP -> "JDK_DYNAMIC_PROXY_TYPE_TRAP";
+                default -> "CGLIB_PRIVATE_FINAL_TRAP";
+            };
+            boolean isMaySeverity = "WARNING".equalsIgnoreCase(f.severity())
+                    || "MEDIUM".equalsIgnoreCase(f.severity());
+            ArchitecturePolicy.Severity sev = isMaySeverity
                     ? ArchitecturePolicy.Severity.WARNING
                     : ("INFO".equalsIgnoreCase(f.severity())
                             ? ArchitecturePolicy.Severity.INFO
                             : ArchitecturePolicy.Severity.ERROR);
+            Classification findingCls = isMaySeverity
+                    ? Classification.MAY
+                    : Classification.MUST;
             String subject = f.callerMethod().isEmpty()
                     ? f.beanClassFqn() + "#" + f.targetMethod()
                     : f.beanClassFqn() + "#" + f.callerMethod() + "->" + f.targetMethod();
@@ -907,7 +934,7 @@ public final class PolicyEvaluator {
                     f.ruleId(),
                     subCode,
                     sev,
-                    Classification.MUST,
+                    findingCls,
                     f.trustTier(),
                     subject,
                     f.message(),
@@ -926,15 +953,19 @@ public final class PolicyEvaluator {
             int checked = SpringProxyTrapDetector.RULE_SELF_INVOCATION_BYPASS.equals(ruleId)
                     ? checkedCalls
                     : checkedClasses;
-            Classification ruleCls = !rf.isEmpty()
+            Classification ruleCls = rf.stream().anyMatch(f -> f.classification() == Classification.MUST)
                     ? Classification.MUST
-                    : (gaps.isEmpty() ? Classification.NEVER : Classification.UNKNOWN);
+                    : (!rf.isEmpty()
+                            ? Classification.MAY
+                            : (gaps.isEmpty() ? Classification.NEVER : Classification.UNKNOWN));
             AssessmentStatus ruleStatus = gaps.isEmpty() ? AssessmentStatus.COMPLETE : AssessmentStatus.PARTIAL;
             outcomes.add(new MetadataConsistencyRulePack.RuleOutcome(ruleId, ruleStatus, ruleCls, checked, rf, gaps));
         }
-        Classification overall = !allFindings.isEmpty()
+        Classification overall = allFindings.stream().anyMatch(f -> f.classification() == Classification.MUST)
                 ? Classification.MUST
-                : (gaps.isEmpty() ? Classification.NEVER : Classification.UNKNOWN);
+                : (!allFindings.isEmpty()
+                        ? Classification.MAY
+                        : (gaps.isEmpty() ? Classification.NEVER : Classification.UNKNOWN));
         AssessmentStatus status = gaps.isEmpty() ? AssessmentStatus.COMPLETE : AssessmentStatus.PARTIAL;
         return new MetadataConsistencyRulePack.EvaluationReport(
                 policyIdentity,

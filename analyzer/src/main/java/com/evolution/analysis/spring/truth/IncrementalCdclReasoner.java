@@ -392,6 +392,9 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
             final long rhs;
             final long maxSum;
             long slackMax;
+            boolean learnt;
+            int lbd;
+            double activity;
 
             InternalPb(int[] lits, int[] weights, long rhs, long maxSum) {
                 this.lits = lits;
@@ -418,6 +421,9 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
         private int learntCount;
         private int learntBudget = INITIAL_LEARNT_BUDGET;
         private double clauseInc = 1.0;
+        private int learntPbCount;
+        private int learntPbBudget = INITIAL_LEARNT_BUDGET;
+        private double pbInc = 1.0;
 
         private int numVars;
         private int capacity = 64;
@@ -477,6 +483,10 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
 
         public int pbConstraintCount() {
             return permanentPbCount;
+        }
+
+        public int learntPbCount() {
+            return learntPbCount;
         }
 
         public int pbLiteralCount() {
@@ -723,6 +733,9 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
             if (clauses.size() + pbConstraints.size() >= limits.maxClauses()) {
                 if (learntCount > 0) {
                     reduceLearnedClauses();
+                }
+                if (learntPbCount > 0) {
+                    reduceLearnedPbConstraints();
                 }
                 if (clauses.size() + pbConstraints.size() >= limits.maxClauses()) {
                     throw new Limit();
@@ -999,7 +1012,7 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                             return new SymbolicConfiguration.Answer(
                                     queryId, Satisfiability.UNSATISFIABLE, Map.of(), steps, Optional.empty());
                         }
-                        if (confl < 0) {
+                        if (confl < 0 || (!pbConstraints.isEmpty() && hasPbReasonAtDecisionLevel())) {
                             PbConflictOutcome pbOutcome = analyzePbConflict(confl);
                             if (pbOutcome != null) {
                                 int btLevel = pbOutcome.btLevel();
@@ -1030,6 +1043,7 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                                     } else {
                                         if (clauses.size() + pbConstraints.size() >= limits.maxClauses()) {
                                             reduceLearnedClauses();
+                                            reduceLearnedPbConstraints();
                                             if (clauses.size() + pbConstraints.size() >= limits.maxClauses()) {
                                                 throw new Limit();
                                             }
@@ -1040,6 +1054,7 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                                 } else {
                                     if (clauses.size() + pbConstraints.size() >= limits.maxClauses()) {
                                         reduceLearnedClauses();
+                                        reduceLearnedPbConstraints();
                                         if (clauses.size() + pbConstraints.size() >= limits.maxClauses()) {
                                             throw new Limit();
                                         }
@@ -1052,6 +1067,7 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                                                 queryId, Satisfiability.UNSATISFIABLE, Map.of(), steps, Optional.empty());
                                     }
                                 }
+                                decayActivities();
                                 continue;
                             }
                         }
@@ -1121,9 +1137,12 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                         }
                     }
 
-                    // LBD learned-clause reduction when learnts exceed budget (retaining glue LBD <= 2 & reasons)
+                    // LBD learned-clause and PB reduction when learnts exceed budget (retaining glue LBD <= 2 & reasons)
                     if (learntCount > learntBudget) {
                         reduceLearnedClauses();
+                    }
+                    if (learntPbCount > learntPbBudget) {
+                        reduceLearnedPbConstraints();
                     }
 
                     // Pick next free decision variable via deterministic VSIDS binary max-heap
@@ -1267,6 +1286,13 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
         private int[] explainPbReason(int pbIdx, int impliedLit) {
             InternalPb pb = pbConstraints.get(pbIdx);
             int[] pbLits = pb.lits;
+            if (pb.learnt) {
+                bumpPbActivity(pb);
+                int updatedLbd = computeLbd(pbLits);
+                if (updatedLbd < pb.lbd) {
+                    pb.lbd = updatedLbd;
+                }
+            }
             int[] pbWeights = pb.weights;
             long need;
             int tLimit;
@@ -1365,6 +1391,10 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
             }
             int pbIdx = pbConstraints.size();
             var pb = new InternalPb(lits, weights, rhs, maxSum);
+            pb.learnt = true;
+            pb.lbd = computeLbd(lits);
+            pb.activity = pbInc;
+            learntPbCount++;
             long slack = maxSum;
             for (int i = 0; i < lits.length; i++) {
                 if (litValue(lits[i]) == -1) {
@@ -1381,28 +1411,69 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
             return pbIdx;
         }
 
+        private boolean hasPbReasonAtDecisionLevel() {
+            if (decisionLevel <= 0) {
+                return false;
+            }
+            int start = trailLim[decisionLevel - 1];
+            for (int t = start; t < trailSize; t++) {
+                if (reason[Math.abs(trail[t])] < -1) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         /**
          * RoundingSat-style PB cutting-planes conflict analyzer (weaken + divide + cancel + saturate + GCD).
+         * Handles both PB conflicts and Boolean clause conflicts with PB propagation reasons on the trail.
          * Returns {@code null} on overflow or non-asserting decision-level termination to fall back cleanly
          * to level-aware clausal 1-UIP {@link #analyzeConflict}.
          */
         private PbConflictOutcome analyzePbConflict(int conflictRef) {
-            if (conflictRef >= 0) {
-                return null;
-            }
-            int initPbIdx = -(conflictRef + 2);
-            InternalPb initPb = pbConstraints.get(initPbIdx);
             // Signed variable coefficients: sum(coeff[v] * x_v) >= signedRhs
-            var coeff = new HashMap<Integer, Long>(initPb.lits.length * 2);
-            long signedRhs = initPb.rhs;
-            for (int i = 0; i < initPb.lits.length; i++) {
-                int lit = initPb.lits[i];
-                long w = initPb.weights[i];
-                if (lit > 0) {
-                    coeff.merge(lit, w, Long::sum);
-                } else {
-                    coeff.merge(-lit, -w, Long::sum);
-                    signedRhs -= w;
+            var coeff = new HashMap<Integer, Long>(16);
+            long signedRhs;
+            if (conflictRef >= 0) {
+                int[] cl = clauses.get(conflictRef);
+                if (clauseLearnt[conflictRef]) {
+                    bumpClauseActivity(conflictRef);
+                    int updatedLbd = computeLbd(cl);
+                    if (updatedLbd < clauseLbd[conflictRef]) {
+                        clauseLbd[conflictRef] = updatedLbd;
+                    }
+                }
+                coeff = new HashMap<>(cl.length * 2);
+                signedRhs = 1L;
+                for (int lit : cl) {
+                    if (lit > 0) {
+                        coeff.merge(lit, 1L, Long::sum);
+                    } else {
+                        coeff.merge(-lit, -1L, Long::sum);
+                        signedRhs -= 1L;
+                    }
+                }
+            } else {
+                int initPbIdx = -(conflictRef + 2);
+                InternalPb initPb = pbConstraints.get(initPbIdx);
+                if (initPb.learnt) {
+                    bumpPbActivity(initPb);
+                    int updatedLbd = computeLbd(initPb.lits);
+                    if (updatedLbd < initPb.lbd) {
+                        initPb.lbd = updatedLbd;
+                    }
+                }
+                coeff = new HashMap<>(initPb.lits.length * 2);
+                signedRhs = initPb.rhs;
+                for (int i = 0; i < initPb.lits.length; i++) {
+                    int lit = initPb.lits[i];
+                    long w = initPb.weights[i];
+                    if (lit > 0) {
+                        coeff.merge(lit, w, Long::sum);
+                    } else {
+                        coeff.merge(-lit, -w, Long::sum);
+                        signedRhs -= w;
+                    }
                 }
             }
 
@@ -1614,6 +1685,13 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                     rRhs = 1L;
                 } else {
                     InternalPb rPb = pbConstraints.get(-(cRef + 2));
+                    if (rPb.learnt) {
+                        bumpPbActivity(rPb);
+                        int updatedLbd = computeLbd(rPb.lits);
+                        if (updatedLbd < rPb.lbd) {
+                            rPb.lbd = updatedLbd;
+                        }
+                    }
                     rLits = rPb.lits;
                     rWeights = rPb.weights;
                     rRhs = rPb.rhs;
@@ -1630,7 +1708,9 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                     return null;
                 }
 
-                // Weaken non-falsified literals in R (whose weights are not multiples of wR), then divide by wR
+                // Weaken all non-pivot literals not already falsified strictly before p on the trail
+                // (preserving the conflict invariant across the trail prefix before p), then divide by wR.
+                int pTrailPos = trailPos[pv];
                 long divRhs = rRhs;
                 var scaledR = new HashMap<Integer, Long>(rLits.length * 2);
                 long divSignedRhs;
@@ -1651,7 +1731,8 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                     for (int i = 0; i < rLits.length; i++) {
                         int lit = rLits[i];
                         long w = rWeights[i];
-                        if (lit != p && litValue(lit) != -1) {
+                        boolean falsifiedBeforeP = litValue(lit) == -1 && trailPos[Math.abs(lit)] < pTrailPos;
+                        if (lit != p && !falsifiedBeforeP) {
                             long rem = w % wR;
                             w -= rem;
                             adjRRhs -= rem;
@@ -1665,7 +1746,8 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                     for (int i = 0; i < rLits.length; i++) {
                         int lit = rLits[i];
                         long w = rWeights[i];
-                        if (lit != p && litValue(lit) != -1) {
+                        boolean falsifiedBeforeP = litValue(lit) == -1 && trailPos[Math.abs(lit)] < pTrailPos;
+                        if (lit != p && !falsifiedBeforeP) {
                             w -= (w % wR);
                         }
                         if (w <= 0L) continue;
@@ -1809,6 +1891,13 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
                 out[maxPos] = tmp;
             }
             int lbd = computeLbd(out);
+            decayActivities();
+            outMeta[0] = btLevel;
+            outMeta[1] = lbd;
+            return out;
+        }
+
+        private void decayActivities() {
             varInc /= VSIDS_DECAY;
             if (varInc > VSIDS_RESCALE_LIMIT) {
                 rescaleActivity();
@@ -1817,9 +1906,128 @@ public enum IncrementalCdclReasoner implements ConfigurationReasoner {
             if (clauseInc > CLAUSE_RESCALE_LIMIT) {
                 rescaleClauseActivity();
             }
-            outMeta[0] = btLevel;
-            outMeta[1] = lbd;
-            return out;
+            pbInc /= CLAUSE_DECAY;
+            if (pbInc > CLAUSE_RESCALE_LIMIT) {
+                rescalePbActivity();
+            }
+        }
+
+        private void bumpPbActivity(InternalPb pb) {
+            pb.activity += pbInc;
+            if (pb.activity > CLAUSE_RESCALE_LIMIT) {
+                rescalePbActivity();
+            }
+        }
+
+        private void rescalePbActivity() {
+            double inv = 1.0 / CLAUSE_RESCALE_LIMIT;
+            for (InternalPb pb : pbConstraints) {
+                if (pb.learnt) {
+                    pb.activity *= inv;
+                }
+            }
+            pbInc *= inv;
+        }
+
+        private void reduceLearnedPbConstraints() {
+            int oldCount = pbConstraints.size();
+            boolean[] locked = new boolean[oldCount];
+            for (int t = 0; t < trailSize; t++) {
+                int r = reason[Math.abs(trail[t])];
+                if (r < -1) {
+                    int pbIdx = -(r + 2);
+                    if (pbIdx >= 0 && pbIdx < oldCount) {
+                        locked[pbIdx] = true;
+                    }
+                }
+            }
+
+            int candCount = 0;
+            for (int i = 0; i < oldCount; i++) {
+                step();
+                InternalPb pb = pbConstraints.get(i);
+                if (pb.learnt && pb.lbd > GLUE_LBD_LIMIT && !locked[i]) {
+                    candCount++;
+                }
+            }
+            if (candCount == 0) {
+                learntPbBudget = Math.max(learntPbBudget, learntPbCount) + LEARNT_BUDGET_INCREMENT;
+                return;
+            }
+
+            Integer[] candidates = new Integer[candCount];
+            int ci = 0;
+            for (int i = 0; i < oldCount; i++) {
+                InternalPb pb = pbConstraints.get(i);
+                if (pb.learnt && pb.lbd > GLUE_LBD_LIMIT && !locked[i]) {
+                    candidates[ci++] = i;
+                }
+            }
+            Arrays.sort(candidates, (a, b) -> {
+                InternalPb pa = pbConstraints.get(a);
+                InternalPb pb = pbConstraints.get(b);
+                int cmp = Integer.compare(pb.lbd, pa.lbd);
+                if (cmp != 0) return cmp;
+                cmp = Integer.compare(pb.lits.length, pa.lits.length);
+                if (cmp != 0) return cmp;
+                cmp = Double.compare(pa.activity, pb.activity);
+                if (cmp != 0) return cmp;
+                return Integer.compare(a, b);
+            });
+
+            int toRemove = Math.max(1, candCount / 2);
+            boolean[] remove = new boolean[oldCount];
+            for (int i = 0; i < toRemove; i++) {
+                remove[candidates[i]] = true;
+            }
+
+            int[] oldToNew = new int[oldCount];
+            Arrays.fill(oldToNew, -1);
+            int newCount = 0;
+            for (int oldIdx = 0; oldIdx < oldCount; oldIdx++) {
+                if (remove[oldIdx]) {
+                    continue;
+                }
+                oldToNew[oldIdx] = newCount;
+                if (newCount != oldIdx) {
+                    pbConstraints.set(newCount, pbConstraints.get(oldIdx));
+                }
+                newCount++;
+            }
+            pbConstraints.subList(newCount, oldCount).clear();
+            learntPbCount -= toRemove;
+            totalPrunedClauses += toRemove;
+
+            for (int v = 1; v <= numVars; v++) {
+                int r = reason[v];
+                if (r < -1) {
+                    int oldPbIdx = -(r + 2);
+                    int mapped = oldToNew[oldPbIdx];
+                    if (mapped < 0) {
+                        throw new IllegalStateException("Removed locked reason PB constraint " + oldPbIdx);
+                    }
+                    reason[v] = -(mapped + 2);
+                }
+            }
+
+            int watchLen = (numVars + 1) * 2;
+            for (int w = 2; w < watchLen; w++) {
+                IntList idsList = pbWatchIds[w];
+                IntList weightsList = pbWatchWeights[w];
+                int write = 0;
+                for (int r = 0; r < idsList.size; r++) {
+                    int mapped = oldToNew[idsList.data[r]];
+                    if (mapped >= 0) {
+                        idsList.data[write] = mapped;
+                        weightsList.data[write] = weightsList.data[r];
+                        write++;
+                    }
+                }
+                idsList.size = write;
+                weightsList.size = write;
+            }
+
+            learntPbBudget = Math.max(learntPbBudget, learntPbCount) + LEARNT_BUDGET_INCREMENT;
         }
 
         private void reduceLearnedClauses() {

@@ -23,6 +23,8 @@ import com.evolution.analysis.spring.universal.BytecodeAutoConfigScanner;
 import com.evolution.analysis.spring.universal.SpringXmlBeanExtractor;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * WP2.2 MeCheck/RSL-style cross-artifact metadata consistency engine backed by exact classpath lookup
@@ -53,6 +55,7 @@ public final class MetadataConsistencyRulePack {
     public static final String RULE_GETBEAN_CONDITIONAL_SAFETY = "spring-getbean-conditional-safety";
     public static final String RULE_FEIGN_CONTROLLER_PARITY = "feign-controller-contract-parity";
     public static final String RULE_JSPECIFY_DI_NULL_SAFETY = "spring-jspecify-di-null-safety";
+    public static final String RULE_JUNIT4_METADATA_CONSISTENCY = "junit4-metadata-consistency";
 
     public static final Set<String> ALL_RULE_IDS = Collections.unmodifiableSet(new TreeSet<>(Set.of(
             RULE_XML_BEAN_CLASS_AND_PROPS,
@@ -61,7 +64,8 @@ public final class MetadataConsistencyRulePack {
             RULE_BOOT_CONFIG_PROPERTIES,
             RULE_GETBEAN_CONDITIONAL_SAFETY,
             RULE_FEIGN_CONTROLLER_PARITY,
-            RULE_JSPECIFY_DI_NULL_SAFETY
+            RULE_JSPECIFY_DI_NULL_SAFETY,
+            RULE_JUNIT4_METADATA_CONSISTENCY
     )));
 
     // Evidence family & edge constants (aligned with WP2.1 without compile-time coupling)
@@ -697,6 +701,7 @@ public final class MetadataConsistencyRulePack {
                 case RULE_GETBEAN_CONDITIONAL_SAFETY -> evaluateRule5GetBeanConditionalSafety(ctx, remainingBudget);
                 case RULE_FEIGN_CONTROLLER_PARITY -> evaluateRule6FeignControllerParity(ctx, remainingBudget);
                 case RULE_JSPECIFY_DI_NULL_SAFETY -> evaluateRule7JSpecifyDiNullSafety(ctx, remainingBudget);
+                case RULE_JUNIT4_METADATA_CONSISTENCY -> evaluateRule8JUnit4MetadataConsistency(ctx, remainingBudget);
                 default -> new RuleOutcome(ruleId, AssessmentStatus.COMPLETE, Classification.NEVER, 0, List.of(), List.of());
             };
             outcomes.add(outcome);
@@ -731,11 +736,12 @@ public final class MetadataConsistencyRulePack {
 
     private RuleOutcome evaluateRule1XmlBeanClassAndProps(EvalContext ctx, int budget) {
         var xmlBeans = extractXmlBeans(ctx);
+        var knownBeanTypesById = collectKnownSpringBeanTypes(ctx, xmlBeans);
         var findings = new ArrayList<Finding>();
         var gaps = new TreeSet<CapabilityGapRecord>();
         int checked = 0;
 
-        // 1A-1C: <bean class>, <constructor-arg>, <property> setters
+        // 1A-1C: <bean class>, <constructor-arg>, <property> setters & ref targets/types (r4/r5)
         for (XmlBeanDef bean : xmlBeans) {
             if (findings.size() >= budget) {
                 gaps.add(ctx.createGap(GAP_EVALUATION_LIMIT, RULE_XML_BEAN_CLASS_AND_PROPS,
@@ -780,10 +786,10 @@ public final class MetadataConsistencyRulePack {
                         Optional.empty(), Map.of(), Optional.empty()));
             }
 
-            // Constructor argument matching
+            // Constructor argument matching (arity, explicit index, name/type, and ref bean compatibility)
             if (!bean.constructorArgs().isEmpty() && bean.factoryMethod().isBlank()) {
                 checked++;
-                boolean matchedCtor = matchesConstructorArgs(td, bean.constructorArgs());
+                boolean matchedCtor = matchesConstructorArgs(ctx, td, bean.constructorArgs(), knownBeanTypesById);
                 if (!matchedCtor) {
                     findings.add(new Finding(
                             RULE_XML_BEAN_CLASS_AND_PROPS, "XML_CONSTRUCTOR_ARG_MISMATCH",
@@ -794,9 +800,34 @@ public final class MetadataConsistencyRulePack {
                             Optional.ofNullable(bean.sourceFile()), bean.line(),
                             Optional.empty(), Map.of(), Optional.empty()));
                 }
+                for (XmlConstructorArgDef arg : bean.constructorArgs()) {
+                    if (!arg.ref().isBlank() && !arg.ref().contains("${")
+                            && !knownBeanTypesById.containsKey(arg.ref())) {
+                        if (!ctx.effectiveClasspathComplete()) {
+                            gaps.add(ctx.createGap(GAP_LIBRARY_JAR_ABSENT, arg.ref(),
+                                    "Cannot confirm constructor-arg ref='" + arg.ref() + "' while dependency JARs are absent"));
+                            findings.add(new Finding(
+                                    RULE_XML_BEAN_CLASS_AND_PROPS, "LIBRARY_JAR_ABSENT",
+                                    ArchitecturePolicy.Severity.INFO, Classification.UNKNOWN, TrustTier.SOURCE_SYNTAX,
+                                    subj + "#ctor-ref=" + arg.ref(),
+                                    "Cannot confirm XML constructor-arg ref='" + arg.ref() + "' because dependency JARs are absent",
+                                    Optional.ofNullable(bean.sourceFile()), bean.line(),
+                                    Optional.empty(), Map.of(), Optional.of(GAP_LIBRARY_JAR_ABSENT)));
+                        } else {
+                            findings.add(new Finding(
+                                    RULE_XML_BEAN_CLASS_AND_PROPS, "XML_CONSTRUCTOR_ARG_REF_NOT_FOUND",
+                                    ArchitecturePolicy.Severity.ERROR, Classification.MUST, TrustTier.SOURCE_SYNTAX,
+                                    subj + "#ctor-ref=" + arg.ref(),
+                                    "XML bean '" + bean.beanId() + "' <constructor-arg ref=\"" + arg.ref()
+                                            + "\"/> references unknown bean id",
+                                    Optional.ofNullable(bean.sourceFile()), bean.line(),
+                                    Optional.empty(), Map.of(), Optional.empty()));
+                        }
+                    }
+                }
             }
 
-            // Property setter matching (exact hierarchy walk with Lombok @Setter/@Data support)
+            // Property setter matching (exact hierarchy walk with Lombok @Setter/@Data support) + ref target/type check
             for (XmlPropertyDef prop : bean.properties()) {
                 if (prop.name().isBlank()) continue;
                 checked++;
@@ -824,6 +855,44 @@ public final class MetadataConsistencyRulePack {
                                     + "' has no setter '" + expectedSetter + "(...)'",
                             Optional.ofNullable(bean.sourceFile()), bean.line(),
                             Optional.empty(), Map.of(), Optional.empty()));
+                }
+                if (!prop.ref().isBlank() && !prop.ref().contains("${")) {
+                    if (!knownBeanTypesById.containsKey(prop.ref())) {
+                        if (!ctx.effectiveClasspathComplete()) {
+                            gaps.add(ctx.createGap(GAP_LIBRARY_JAR_ABSENT, prop.ref(),
+                                    "Cannot confirm property ref='" + prop.ref() + "' while dependency JARs are absent"));
+                            findings.add(new Finding(
+                                    RULE_XML_BEAN_CLASS_AND_PROPS, "LIBRARY_JAR_ABSENT",
+                                    ArchitecturePolicy.Severity.INFO, Classification.UNKNOWN, TrustTier.SOURCE_SYNTAX,
+                                    subj + "#" + prop.name() + "->ref=" + prop.ref(),
+                                    "Cannot verify XML property ref='" + prop.ref() + "' because dependency JARs are absent",
+                                    Optional.ofNullable(bean.sourceFile()), bean.line(),
+                                    Optional.empty(), Map.of(), Optional.of(GAP_LIBRARY_JAR_ABSENT)));
+                        } else {
+                            findings.add(new Finding(
+                                    RULE_XML_BEAN_CLASS_AND_PROPS, "XML_PROPERTY_REF_NOT_FOUND",
+                                    ArchitecturePolicy.Severity.ERROR, Classification.MUST, TrustTier.SOURCE_SYNTAX,
+                                    subj + "#" + prop.name() + "->ref=" + prop.ref(),
+                                    "XML bean '" + bean.beanId() + "' property '" + prop.name()
+                                            + "' references unknown bean id '" + prop.ref() + "'",
+                                    Optional.ofNullable(bean.sourceFile()), bean.line(),
+                                    Optional.empty(), Map.of(), Optional.empty()));
+                        }
+                    } else if (!prop.name().contains(".")) {
+                        String refType = knownBeanTypesById.getOrDefault(prop.ref(), "");
+                        Optional<String> paramType = findSetterParamTypeInHierarchy(ctx, td, rootProp, expectedSetter);
+                        if (!refType.isBlank() && paramType.isPresent() && !paramType.orElseThrow().isBlank()
+                                && Boolean.FALSE.equals(isTypeAssignableOrNull(ctx, refType, paramType.orElseThrow()))) {
+                            findings.add(new Finding(
+                                    RULE_XML_BEAN_CLASS_AND_PROPS, "XML_PROPERTY_REF_TYPE_MISMATCH",
+                                    ArchitecturePolicy.Severity.ERROR, Classification.MUST, td.trustTier(),
+                                    subj + "#" + prop.name() + "->ref=" + prop.ref(),
+                                    "XML property '" + prop.name() + "' expects '" + paramType.orElseThrow()
+                                            + "' but referenced bean '" + prop.ref() + "' has incompatible type '" + refType + "'",
+                                    Optional.ofNullable(bean.sourceFile()), bean.line(),
+                                    Optional.empty(), Map.of(), Optional.empty()));
+                        }
+                    }
                 }
             }
         }
@@ -1332,9 +1401,6 @@ public final class MetadataConsistencyRulePack {
 
     private RuleOutcome evaluateRule7JSpecifyDiNullSafety(EvalContext ctx, int budget) {
         var javaSources = extractCapturedJavaSources(ctx);
-        if (javaSources.isEmpty()) {
-            return buildOutcome(RULE_JSPECIFY_DI_NULL_SAFETY, 0, List.of(), Set.of());
-        }
         var truthCatalog = extractBeanTruthCatalog(ctx);
         var truthByKey = new TreeMap<String, Classification>();
         var witnessByKey = new TreeMap<String, Map<String, String>>();
@@ -1358,8 +1424,8 @@ public final class MetadataConsistencyRulePack {
                 }
             }
         }
-        var result = JSpecifyNullSafetyAnalyzer.analyzeCapturedJavaFiles(
-                javaSources, truthByKey, witnessByKey, ctx.evidenceContext);
+        var result = JSpecifyNullSafetyAnalyzer.analyzeGraphAndSources(
+                ctx.service(), ctx.context(), javaSources, truthByKey, witnessByKey, ctx.evidenceContext);
         var gaps = new TreeSet<CapabilityGapRecord>(result.gaps());
         List<Finding> findings;
         if (result.findings().size() > budget) {
@@ -1370,6 +1436,232 @@ public final class MetadataConsistencyRulePack {
             findings = result.findings();
         }
         return buildOutcome(RULE_JSPECIFY_DI_NULL_SAFETY, result.checkedBindings(), findings, gaps);
+    }
+
+    // ─── Rule 8: junit4-metadata-consistency (MeCheck r8-r13) ───
+
+    private static final Set<String> KNOWN_JDK_THROWABLES = Set.of(
+            "Throwable", "java.lang.Throwable",
+            "Exception", "java.lang.Exception",
+            "RuntimeException", "java.lang.RuntimeException",
+            "Error", "java.lang.Error",
+            "AssertionError", "java.lang.AssertionError",
+            "IllegalArgumentException", "java.lang.IllegalArgumentException",
+            "IllegalStateException", "java.lang.IllegalStateException",
+            "NullPointerException", "java.lang.NullPointerException",
+            "UnsupportedOperationException", "java.lang.UnsupportedOperationException",
+            "IndexOutOfBoundsException", "java.lang.IndexOutOfBoundsException",
+            "NoSuchElementException", "java.util.NoSuchElementException",
+            "IOException", "java.io.IOException",
+            "UncheckedIOException", "java.io.UncheckedIOException"
+    );
+
+    private RuleOutcome evaluateRule8JUnit4MetadataConsistency(EvalContext ctx, int budget) {
+        var findings = new ArrayList<Finding>();
+        var gaps = new TreeSet<CapabilityGapRecord>();
+        int checked = 0;
+        var seenMethods = new HashSet<String>();
+        var sourceCoveredClasses = new HashSet<String>();
+
+        // Phase A: Captured Java source files using org.junit.* (strictly skipping JUnit 5 org.junit.jupiter.*)
+        var javaSources = extractCapturedJavaSources(ctx);
+        for (var entry : javaSources.entrySet()) {
+            if (findings.size() >= budget) break;
+            String path = entry.getKey();
+            String src = entry.getValue();
+            if (src == null || src.isBlank() || (!src.contains("@Test") && !src.contains("@Before")
+                    && !src.contains("@After") && !src.contains("@BeforeClass") && !src.contains("@AfterClass")
+                    && !src.contains("org.junit."))) {
+                continue;
+            }
+            boolean importsJUnit4 = src.contains("import org.junit.Test")
+                    || src.contains("import org.junit.Before")
+                    || src.contains("import org.junit.After")
+                    || src.contains("import org.junit.*;")
+                    || src.contains("@org.junit.");
+            boolean importsJUnit5 = src.contains("org.junit.jupiter.");
+            if (!importsJUnit4 || importsJUnit5) {
+                continue;
+            }
+            String scrubbed = stripJavaCommentsPreservingLines(src);
+            String pkg = extractPackageDecl(scrubbed);
+            Map<String, String> imports = extractImportMap(scrubbed);
+
+            Matcher clsM = Pattern.compile("\\bclass\\s+([A-Za-z_][A-Za-z0-9_]*)\\b").matcher(scrubbed);
+            String simpleClass = clsM.find() ? clsM.group(1) : stripJavaExt(path);
+            String classFqn = pkg.isEmpty() ? simpleClass : pkg + "." + simpleClass;
+            sourceCoveredClasses.add(classFqn);
+
+            Matcher mm = Pattern.compile(
+                    "(?:^|(?<=[;{}]))\\s*((?:(?:@[A-Za-z0-9_.$]+(?:\\([^)]*\\))?|public|protected|private|static|final|synchronized|abstract)\\s+)*)"
+                            + "([A-Za-z_][A-Za-z0-9_.<>?\\[\\],\\s]*)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*\\(([^)]*)\\)\\s*(?:throws\\s+[^{;]+)?\\{")
+                    .matcher(scrubbed);
+            while (mm.find()) {
+                if (findings.size() >= budget) break;
+                String prefix = mm.group(1) == null ? "" : mm.group(1);
+                String retType = mm.group(2) == null ? "" : mm.group(2).strip();
+                String methodName = mm.group(3).strip();
+                String params = mm.group(4) == null ? "" : mm.group(4).strip();
+                if (retType.equals("return") || retType.equals("new") || retType.equals("class") || retType.equals("if")) {
+                    continue;
+                }
+                List<String> junit4Anns = extractJUnit4MethodAnns(prefix, false);
+                if (junit4Anns.isEmpty()) continue;
+
+                String subj = classFqn + "#" + methodName;
+                if (!seenMethods.add(subj)) continue;
+                checked++;
+                int line = countLinesUpTo(scrubbed, mm.start());
+
+                boolean isPublic = hasModifierToken(prefix, "public");
+                boolean isStatic = hasModifierToken(prefix, "static");
+                boolean isVoid = "void".equals(retType);
+                boolean hasParams = !params.isBlank();
+                String expectedClass = extractExpectedThrowableClass(prefix, pkg, imports);
+
+                checked = verifyJUnit4MethodConstraints(
+                        ctx, subj, junit4Anns, isPublic, isVoid, hasParams, isStatic,
+                        expectedClass, path, line, checked, budget, findings, gaps);
+            }
+        }
+
+        // Phase B: Graph ClassMetadata / MemberMetadata fallback for compiled bytecode without Java source
+        final int[] phaseBChecked = {checked};
+        for (String fqcn : ctx.service().indexedClassNames(ctx.context())) {
+            if (findings.size() >= budget) break;
+            if (sourceCoveredClasses.contains(fqcn)) continue;
+            ctx.service().classMetadata(ctx.context(), fqcn).ifPresent(cm -> {
+                if (findings.size() >= budget) return;
+                TypeLookupOutcome tdOutcome = ctx.resolveExactType(cm.fqcn());
+                Map<String, Boolean> methodAccessible = new HashMap<>();
+                if (tdOutcome.status() == LookupStatus.FOUND) {
+                    for (MethodSignature ms : tdOutcome.descriptor().orElseThrow().methods()) {
+                        methodAccessible.put(ms.name() + "/" + ms.parameterCount(), ms.accessible());
+                    }
+                }
+                for (MemberMetadata mm : cm.methods()) {
+                    if (findings.size() >= budget) break;
+                    var junit4Anns = new ArrayList<String>();
+                    String expectedClass = null;
+                    String srcFile = "";
+                    int line = 0;
+                    for (AnnotationMetadata ann : mm.annotations()) {
+                        String an = ann.name();
+                        if ("org.junit.Test".equals(an) || "org.junit.Before".equals(an)
+                                || "org.junit.After".equals(an) || "org.junit.BeforeClass".equals(an)
+                                || "org.junit.AfterClass".equals(an)) {
+                            junit4Anns.add(an.substring(an.lastIndexOf('.') + 1));
+                            if ("org.junit.Test".equals(an)) {
+                                String exp = parseAnnotationAttributes(ann.rawSpelling()).get("expected");
+                                if (exp != null && !exp.isBlank()) {
+                                    expectedClass = exp.endsWith(".class") ? exp.substring(0, exp.length() - 6).strip() : exp.strip();
+                                }
+                            }
+                            if (srcFile.isEmpty() && ann.sourceFile().isPresent()) srcFile = ann.sourceFile().orElse("");
+                            if (line <= 0 && ann.line() > 0) line = ann.line();
+                        }
+                    }
+                    if (junit4Anns.isEmpty()) continue;
+                    String subj = cm.fqcn() + "#" + mm.name();
+                    if (!seenMethods.add(subj)) continue;
+                    phaseBChecked[0]++;
+                    Boolean accessible = methodAccessible.get(mm.name() + "/" + mm.paramCount());
+                    boolean isPublic = accessible == null || accessible;
+                    boolean isVoid = "void".equals(mm.returnType().orElse("void"));
+                    boolean hasParams = mm.paramCount() > 0;
+                    verifyJUnit4MethodConstraints(
+                            ctx, subj, junit4Anns, isPublic, isVoid, hasParams, mm.staticMember(),
+                            expectedClass, srcFile.isEmpty() ? null : srcFile, line, phaseBChecked[0], budget, findings, gaps);
+                }
+            });
+        }
+
+        return buildOutcome(RULE_JUNIT4_METADATA_CONSISTENCY, Math.max(phaseBChecked[0], seenMethods.size()), findings, gaps);
+    }
+
+    private int verifyJUnit4MethodConstraints(
+            EvalContext ctx,
+            String subj,
+            List<String> junit4Anns,
+            boolean isPublic,
+            boolean isVoid,
+            boolean hasParams,
+            boolean isStatic,
+            String expectedClass,
+            String sourceFile,
+            int line,
+            int checked,
+            int budget,
+            List<Finding> findings,
+            Set<CapabilityGapRecord> gaps) {
+        if (findings.size() >= budget) return checked;
+        boolean requiresStatic = junit4Anns.contains("BeforeClass") || junit4Anns.contains("AfterClass");
+        boolean forbidsStatic = junit4Anns.contains("Test") || junit4Anns.contains("Before") || junit4Anns.contains("After");
+        Optional<String> optFile = Optional.ofNullable(sourceFile == null || sourceFile.isBlank() ? null : sourceFile);
+
+        if (!isPublic) {
+            findings.add(new Finding(
+                    RULE_JUNIT4_METADATA_CONSISTENCY, "JUNIT4_METHOD_NOT_PUBLIC",
+                    ArchitecturePolicy.Severity.ERROR, Classification.MUST, TrustTier.SOURCE_SYNTAX,
+                    subj, "JUnit 4 lifecycle/test method " + subj + " must be public (" + junit4Anns + ")",
+                    optFile, line, Optional.empty(), Map.of(), Optional.empty()));
+        }
+        if (!isVoid && findings.size() < budget) {
+            findings.add(new Finding(
+                    RULE_JUNIT4_METADATA_CONSISTENCY, "JUNIT4_METHOD_NOT_VOID",
+                    ArchitecturePolicy.Severity.ERROR, Classification.MUST, TrustTier.SOURCE_SYNTAX,
+                    subj, "JUnit 4 method " + subj + " must return void",
+                    optFile, line, Optional.empty(), Map.of(), Optional.empty()));
+        }
+        if (hasParams && findings.size() < budget) {
+            findings.add(new Finding(
+                    RULE_JUNIT4_METADATA_CONSISTENCY, "JUNIT4_METHOD_HAS_PARAMETERS",
+                    ArchitecturePolicy.Severity.ERROR, Classification.MUST, TrustTier.SOURCE_SYNTAX,
+                    subj, "JUnit 4 method " + subj + " must declare 0 parameters",
+                    optFile, line, Optional.empty(), Map.of(), Optional.empty()));
+        }
+        if (requiresStatic && !isStatic && findings.size() < budget) {
+            findings.add(new Finding(
+                    RULE_JUNIT4_METADATA_CONSISTENCY, "JUNIT4_CLASS_FIXTURE_NOT_STATIC",
+                    ArchitecturePolicy.Severity.ERROR, Classification.MUST, TrustTier.SOURCE_SYNTAX,
+                    subj, "JUnit 4 @BeforeClass/@AfterClass method " + subj + " must be static",
+                    optFile, line, Optional.empty(), Map.of(), Optional.empty()));
+        } else if (forbidsStatic && isStatic && findings.size() < budget) {
+            findings.add(new Finding(
+                    RULE_JUNIT4_METADATA_CONSISTENCY, "JUNIT4_TEST_OR_FIXTURE_IS_STATIC",
+                    ArchitecturePolicy.Severity.ERROR, Classification.MUST, TrustTier.SOURCE_SYNTAX,
+                    subj, "JUnit 4 @Test/@Before/@After method " + subj + " must not be static",
+                    optFile, line, Optional.empty(), Map.of(), Optional.empty()));
+        }
+        if (expectedClass != null && !expectedClass.isBlank() && !expectedClass.equals("org.junit.Test$None")
+                && !expectedClass.equals("Test.None") && !expectedClass.equals("None") && findings.size() < budget) {
+            Boolean assignable = isThrowableAssignable(ctx, expectedClass);
+            if (assignable == null) {
+                gaps.add(ctx.createGap(GAP_LIBRARY_JAR_ABSENT, expectedClass,
+                        "Cannot verify @Test(expected=" + expectedClass + ") extends java.lang.Throwable because JAR is absent"));
+                findings.add(new Finding(
+                        RULE_JUNIT4_METADATA_CONSISTENCY, "LIBRARY_JAR_ABSENT",
+                        ArchitecturePolicy.Severity.INFO, Classification.UNKNOWN, TrustTier.SOURCE_SYNTAX,
+                        subj, "Cannot verify JUnit 4 expected exception '" + expectedClass + "' because classpath JAR is absent",
+                        optFile, line, Optional.empty(), Map.of(), Optional.of(GAP_LIBRARY_JAR_ABSENT)));
+            } else if (!assignable) {
+                findings.add(new Finding(
+                        RULE_JUNIT4_METADATA_CONSISTENCY, "JUNIT4_EXPECTED_NOT_THROWABLE",
+                        ArchitecturePolicy.Severity.ERROR, Classification.MUST, TrustTier.SOURCE_SYNTAX,
+                        subj, "JUnit 4 @Test(expected=" + expectedClass + ") is not assignable to java.lang.Throwable",
+                        optFile, line, Optional.empty(), Map.of(), Optional.empty()));
+            }
+        }
+        return checked;
+    }
+
+    private Boolean isThrowableAssignable(EvalContext ctx, String expectedFqn) {
+        if (KNOWN_JDK_THROWABLES.contains(expectedFqn)) return Boolean.TRUE;
+        if ("java.lang.String".equals(expectedFqn) || "java.lang.Integer".equals(expectedFqn)
+                || "java.lang.Object".equals(expectedFqn)) {
+            return Boolean.FALSE;
+        }
+        return isTypeAssignableOrNull(ctx, expectedFqn, "java.lang.Throwable");
     }
 
     private Map<String, String> extractCapturedJavaSources(EvalContext ctx) {
@@ -2078,6 +2370,34 @@ public final class MetadataConsistencyRulePack {
                         }
                     }
                 });
+            }
+            // r1: Programmatic XML context loads (ClassPathXmlApplicationContext / FileSystemXmlApplicationContext)
+            var xmlCtxPattern = Pattern.compile(
+                    "new\\s+(ClassPathXmlApplicationContext|FileSystemXmlApplicationContext)\\s*\\(([^;)]*)\\)");
+            var strLitPattern = Pattern.compile("\"([^\"]+)\"");
+            for (var srcEntry : extractCapturedJavaSources(ctx).entrySet()) {
+                String path = srcEntry.getKey();
+                String raw = srcEntry.getValue();
+                if (raw == null || (!raw.contains("ClassPathXmlApplicationContext")
+                        && !raw.contains("FileSystemXmlApplicationContext"))) {
+                    continue;
+                }
+                String scrubbed = stripJavaCommentsPreservingLines(raw);
+                Matcher xm = xmlCtxPattern.matcher(scrubbed);
+                while (xm.find()) {
+                    String kind = xm.group(1);
+                    String args = xm.group(2);
+                    int line = countLinesUpTo(scrubbed, xm.start());
+                    Matcher sm = strLitPattern.matcher(args);
+                    while (sm.find()) {
+                        String loc = sm.group(1).strip();
+                        if (loc.isEmpty()) continue;
+                        String subj = path + "#" + kind + "(" + loc + ")";
+                        if (seen.add(subj)) {
+                            out.add(new ImportResourceRef(subj, loc, path, line));
+                        }
+                    }
+                }
             }
             out.sort(Comparator.comparing(ImportResourceRef::subject));
             return List.copyOf(out);
@@ -2866,19 +3186,37 @@ public final class MetadataConsistencyRulePack {
     private enum BindingStatus { BOUND, UNBOUND, NO_SETTER, LIBRARY_JAR_ABSENT }
     private record ConfigBindingCheckResult(BindingStatus status, String detail) {}
 
-    private static boolean matchesConstructorArgs(TypeDescriptor td, List<XmlConstructorArgDef> args) {
+    private static boolean matchesConstructorArgs(
+            EvalContext ctx,
+            TypeDescriptor td,
+            List<XmlConstructorArgDef> args,
+            Map<String, String> knownBeanTypesById) {
         if (td.constructors().isEmpty()) {
             // No explicit constructors declared -> Java default 0-arg constructor only
             return args.isEmpty();
         }
         for (ConstructorSignature ctor : td.constructors()) {
             if (ctor.parameterCount() != args.size()) continue;
+            boolean[] usedIdx = new boolean[ctor.parameterCount()];
             boolean typesCompatible = true;
-            for (int i = 0; i < args.size() && i < ctor.parameterTypes().size(); i++) {
-                String declaredArgType = args.get(i).type();
-                if (!declaredArgType.isBlank()) {
-                    String paramType = ctor.parameterTypes().get(i);
-                    if (!typeNamesCompatible(declaredArgType, paramType)) {
+            for (int pos = 0; pos < args.size(); pos++) {
+                XmlConstructorArgDef arg = args.get(pos);
+                int slot = arg.index() >= 0 ? arg.index() : pos;
+                if (slot >= ctor.parameterCount() || usedIdx[slot]) {
+                    typesCompatible = false;
+                    break;
+                }
+                usedIdx[slot] = true;
+                String paramType = slot < ctor.parameterTypes().size() ? ctor.parameterTypes().get(slot) : "";
+                if (!arg.type().isBlank() && !paramType.isBlank()
+                        && !typeNamesCompatible(arg.type(), paramType)) {
+                    typesCompatible = false;
+                    break;
+                }
+                if (!arg.ref().isBlank() && !paramType.isBlank()) {
+                    String refType = knownBeanTypesById.getOrDefault(arg.ref(), "");
+                    if (!refType.isBlank()
+                            && Boolean.FALSE.equals(isTypeAssignableOrNull(ctx, refType, paramType))) {
                         typesCompatible = false;
                         break;
                     }
@@ -2887,6 +3225,209 @@ public final class MetadataConsistencyRulePack {
             if (typesCompatible) return true;
         }
         return false;
+    }
+
+    private Map<String, String> collectKnownSpringBeanTypes(EvalContext ctx, List<XmlBeanDef> xmlBeans) {
+        var map = new TreeMap<String, String>();
+        for (XmlBeanDef b : xmlBeans) {
+            if (!b.beanId().isBlank()) {
+                map.putIfAbsent(b.beanId(), b.className());
+            }
+        }
+        for (var entry : extractBeanTruthCatalog(ctx).entrySet()) {
+            var info = entry.getValue();
+            if (!info.beanId().isBlank()) map.putIfAbsent(info.beanId(), info.beanType());
+            if (!info.beanName().isBlank()) map.putIfAbsent(info.beanName(), info.beanType());
+        }
+        for (String fqcn : ctx.service().indexedClassNames(ctx.context())) {
+            ctx.service().classMetadata(ctx.context(), fqcn).ifPresent(cm -> {
+                boolean isComponent = cm.annotations().stream().anyMatch(a ->
+                        isAnnotationNamed(a.name(), "Component")
+                                || isAnnotationNamed(a.name(), "Service")
+                                || isAnnotationNamed(a.name(), "Repository")
+                                || isAnnotationNamed(a.name(), "Controller")
+                                || isAnnotationNamed(a.name(), "RestController")
+                                || isAnnotationNamed(a.name(), "Configuration"));
+                if (isComponent) {
+                    String simple = fqcn.contains(".") ? fqcn.substring(fqcn.lastIndexOf('.') + 1) : fqcn;
+                    if (!simple.isEmpty()) {
+                        String decap = Character.toLowerCase(simple.charAt(0)) + simple.substring(1);
+                        map.putIfAbsent(decap, fqcn);
+                    }
+                }
+                for (MemberMetadata mm : cm.methods()) {
+                    for (AnnotationMetadata ann : mm.annotations()) {
+                        if (!isAnnotationNamed(ann.name(), "Bean")) continue;
+                        var attrs = parseAnnotationAttributes(ann.rawSpelling());
+                        var names = extractStringAttrValues(attrs, "name", "value");
+                        String ret = mm.returnType().orElse("");
+                        if (names.isEmpty()) {
+                            map.putIfAbsent(mm.name(), ret);
+                        } else {
+                            for (String n : names) map.putIfAbsent(n, ret);
+                        }
+                    }
+                }
+            });
+        }
+        return Collections.unmodifiableMap(map);
+    }
+
+    private Optional<String> findSetterParamTypeInHierarchy(
+            EvalContext ctx, TypeDescriptor root, String propName, String setterName) {
+        var queue = new ArrayDeque<TypeDescriptor>();
+        var visited = new HashSet<String>();
+        queue.add(root);
+        visited.add(root.fqcn());
+        int depth = 0;
+        while (!queue.isEmpty() && depth++ < MAX_SUPERTYPE_DEPTH) {
+            TypeDescriptor current = queue.poll();
+            for (MethodSignature m : current.methods()) {
+                if (!m.staticMethod() && m.name().equals(setterName) && m.parameterCount() == 1
+                        && !m.parameterTypes().isEmpty()) {
+                    return Optional.of(m.parameterTypes().getFirst());
+                }
+            }
+            for (FieldSignature f : current.fields()) {
+                if (!f.staticField() && f.name().equals(propName)) {
+                    return Optional.of(f.type());
+                }
+            }
+            for (String sup : current.superTypes()) {
+                if ("java.lang.Object".equals(sup) || !visited.add(sup)) continue;
+                TypeLookupOutcome out = ctx.resolveExactType(sup);
+                if (out.status() == LookupStatus.FOUND) {
+                    queue.add(out.descriptor().orElseThrow());
+                }
+            }
+        }
+        return Optional.empty();
+    }
+
+    /** Returns TRUE if assignable, FALSE if provably incompatible, null if supertype JAR is absent. */
+    private static Boolean isTypeAssignableOrNull(EvalContext ctx, String sourceType, String targetType) {
+        String s = stripGenericsAndArrays(sourceType);
+        String t = stripGenericsAndArrays(targetType);
+        if (s.isBlank() || t.isBlank()) return null;
+        if (typeNamesCompatible(t, s) || "java.lang.Object".equals(t)) return Boolean.TRUE;
+        var queue = new ArrayDeque<String>();
+        var visited = new HashSet<String>();
+        queue.add(s);
+        boolean sawMissingJar = false;
+        while (!queue.isEmpty() && visited.size() < 64) {
+            String cur = queue.poll();
+            if (!visited.add(cur)) continue;
+            if (typeNamesCompatible(t, cur)) return Boolean.TRUE;
+            TypeLookupOutcome out = ctx.resolveExactType(cur);
+            if (out.status() == LookupStatus.LIBRARY_JAR_ABSENT) {
+                sawMissingJar = true;
+            } else if (out.status() == LookupStatus.NOT_FOUND) {
+                if (!cur.contains(".")) sawMissingJar = true;
+            } else {
+                queue.addAll(out.descriptor().orElseThrow().superTypes());
+            }
+        }
+        return sawMissingJar ? null : Boolean.FALSE;
+    }
+
+    private static String stripJavaCommentsPreservingLines(String src) {
+        var sb = new StringBuilder(src.length());
+        boolean inStr = false, inChar = false, inLine = false, inBlock = false;
+        for (int i = 0; i < src.length(); i++) {
+            char c = src.charAt(i);
+            char next = (i + 1 < src.length()) ? src.charAt(i + 1) : '\0';
+            if (inLine) {
+                if (c == '\n') { inLine = false; sb.append('\n'); }
+                else sb.append(' ');
+            } else if (inBlock) {
+                if (c == '*' && next == '/') { inBlock = false; sb.append("  "); i++; }
+                else sb.append(c == '\n' ? '\n' : ' ');
+            } else if (inStr) {
+                sb.append(c);
+                if (c == '\\' && i + 1 < src.length()) sb.append(src.charAt(++i));
+                else if (c == '"') inStr = false;
+            } else if (inChar) {
+                sb.append(c);
+                if (c == '\\' && i + 1 < src.length()) sb.append(src.charAt(++i));
+                else if (c == '\'') inChar = false;
+            } else if (c == '/' && next == '/') {
+                inLine = true; sb.append("  "); i++;
+            } else if (c == '/' && next == '*') {
+                inBlock = true; sb.append("  "); i++;
+            } else {
+                if (c == '"') inStr = true;
+                else if (c == '\'') inChar = true;
+                sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    private static String extractPackageDecl(String scrubbed) {
+        Matcher m = Pattern.compile("(?m)^\\s*package\\s+([A-Za-z0-9_.]+)\\s*;").matcher(scrubbed);
+        return m.find() ? m.group(1).strip() : "";
+    }
+
+    private static Map<String, String> extractImportMap(String scrubbed) {
+        var out = new HashMap<String, String>();
+        Matcher m = Pattern.compile("(?m)^\\s*import\\s+(?:static\\s+)?([A-Za-z0-9_.]+)\\s*;").matcher(scrubbed);
+        while (m.find()) {
+            String fqn = m.group(1);
+            int dot = fqn.lastIndexOf('.');
+            if (dot > 0 && dot + 1 < fqn.length()) {
+                out.put(fqn.substring(dot + 1), fqn);
+            }
+        }
+        return out;
+    }
+
+    private static String stripJavaExt(String path) {
+        String name = path.replace('\\', '/');
+        int slash = name.lastIndexOf('/');
+        if (slash >= 0) name = name.substring(slash + 1);
+        return name.endsWith(".java") ? name.substring(0, name.length() - 5) : name;
+    }
+
+    private static List<String> extractJUnit4MethodAnns(String prefix, boolean explicitFqnOnly) {
+        var out = new ArrayList<String>();
+        Matcher m = Pattern.compile("@([A-Za-z0-9_.$]+)").matcher(prefix);
+        while (m.find()) {
+            String a = m.group(1);
+            if ("org.junit.Test".equals(a) || (!explicitFqnOnly && "Test".equals(a))) out.add("Test");
+            else if ("org.junit.Before".equals(a) || (!explicitFqnOnly && "Before".equals(a))) out.add("Before");
+            else if ("org.junit.After".equals(a) || (!explicitFqnOnly && "After".equals(a))) out.add("After");
+            else if ("org.junit.BeforeClass".equals(a) || (!explicitFqnOnly && "BeforeClass".equals(a))) out.add("BeforeClass");
+            else if ("org.junit.AfterClass".equals(a) || (!explicitFqnOnly && "AfterClass".equals(a))) out.add("AfterClass");
+        }
+        return out;
+    }
+
+    private static boolean hasModifierToken(String prefix, String mod) {
+        return Pattern.compile("(?<![A-Za-z0-9_.$])" + Pattern.quote(mod) + "(?![A-Za-z0-9_.$])")
+                .matcher(prefix).find();
+    }
+
+    private static String extractExpectedThrowableClass(String prefix, String pkg, Map<String, String> imports) {
+        Matcher m = Pattern.compile("@(?:org\\.junit\\.)?Test\\s*\\(([^)]*)\\)").matcher(prefix);
+        if (!m.find()) return null;
+        Matcher em = Pattern.compile("\\bexpected\\s*=\\s*([A-Za-z0-9_.$]+)\\.class").matcher(m.group(1));
+        if (!em.find()) return null;
+        String raw = em.group(1).strip();
+        if (raw.contains(".")) return raw;
+        if (imports.containsKey(raw)) return imports.get(raw);
+        if (KNOWN_JDK_THROWABLES.contains(raw) || "String".equals(raw) || "Integer".equals(raw) || "Object".equals(raw)) {
+            return "java.lang." + raw;
+        }
+        return pkg.isEmpty() ? raw : pkg + "." + raw;
+    }
+
+    private static int countLinesUpTo(String text, int offset) {
+        int line = 1;
+        int lim = Math.min(offset, text.length());
+        for (int i = 0; i < lim; i++) {
+            if (text.charAt(i) == '\n') line++;
+        }
+        return line;
     }
 
     private HierarchySearchResult findSetterInHierarchy(

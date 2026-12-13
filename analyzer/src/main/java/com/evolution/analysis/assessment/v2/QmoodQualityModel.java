@@ -266,7 +266,8 @@ public final class QmoodQualityModel {
                     parentByMember.putIfAbsent(t, edge.source());
                 }
             } else if ("java.extends".equals(k) || "java.implements".equals(k)
-                    || "asm.extends".equals(k) || "asm.implements".equals(k)) {
+                    || "asm.extends".equals(k) || "asm.implements".equals(k)
+                    || "polyglot.extends".equals(k) || "polyglot.implements".equals(k)) {
                 for (String sup : edge.target().identities()) {
                     ancestors.computeIfAbsent(edge.source(), x -> new HashSet<>()).add(sup);
                     children.computeIfAbsent(sup, x -> new HashSet<>()).add(edge.source());
@@ -276,7 +277,8 @@ public final class QmoodQualityModel {
         // Pass 2: Compute direct inter-type coupling (DCC) using complete parentByMember
         for (var edge : graph.edges(contextId)) {
             String k = edge.kind();
-            if ("graph.depends-on".equals(k) || "java.calls".equals(k) || "java.references".equals(k)) {
+            if ("graph.depends-on".equals(k) || "java.calls".equals(k) || "java.references".equals(k)
+                    || "polyglot.depends-on".equals(k) || "asm.calls".equals(k) || "asm.references".equals(k)) {
                 String srcType = typeIds.contains(edge.source()) ? edge.source() : parentByMember.get(edge.source());
                 if (srcType != null && typeIds.contains(srcType)) {
                     for (String tgt : edge.target().identities()) {
@@ -303,6 +305,13 @@ public final class QmoodQualityModel {
             }
         }
 
+        var projectSimpleTypeNames = new HashSet<String>();
+        for (String fqn : typeFqn.values()) {
+            String simple = simpleTypeToken(fqn);
+            if (!simple.isBlank()) {
+                projectSimpleTypeNames.add(simple);
+            }
+        }
         var profiles = new ArrayList<ClassMetricProfile>(typeIds.size());
         for (String tid : typeIds) {
             var mList = methodNodesByType.getOrDefault(tid, List.of());
@@ -315,8 +324,8 @@ public final class QmoodQualityModel {
             int ana = transAncestors.size();
             boolean root = ana == 0 && !children.getOrDefault(tid, Set.of()).isEmpty();
 
-            // DAM: real private/protected field visibility when declaration spelling is present
-            int encapsulated = flds;
+            // DAM: real private/protected field visibility when declaration spelling is present (fail-honest 0 when absent)
+            int encapsulated = 0;
             if (flds > 0) {
                 int withVisibility = 0;
                 int encCount = 0;
@@ -330,6 +339,19 @@ public final class QmoodQualityModel {
                     encapsulated = encCount;
                 }
             }
+
+            // MOA: real count of fields whose declared type is a project-defined class/interface/enum/record
+            int moaCount = 0;
+            int fieldsWithType = 0;
+            for (var fi : fList) {
+                if (!fi.declaredTypeSimpleName().isEmpty()) {
+                    fieldsWithType++;
+                    if (projectSimpleTypeNames.contains(fi.declaredTypeSimpleName())) {
+                        moaCount++;
+                    }
+                }
+            }
+            int moa = fieldsWithType > 0 ? moaCount : Math.min(flds, dcc);
 
             // CIS: real public method count when declaration spelling is present
             int pubMeth = Math.max(1, (meth + 1) / 2);
@@ -401,7 +423,7 @@ public final class QmoodQualityModel {
                     flds,
                     dcc,
                     cam,
-                    Math.min(flds, dcc),
+                    moa,
                     inherited,
                     meth + inherited,
                     overriddenOrAbstract,
@@ -486,7 +508,7 @@ public final class QmoodQualityModel {
         static final DeclarationMeta EMPTY = new DeclarationMeta("", "", "");
     }
 
-    private record FieldInfo(boolean hasSpelling, boolean encapsulated) {}
+    private record FieldInfo(boolean hasSpelling, boolean encapsulated, String declaredTypeSimpleName) {}
 
     private record MethodInfo(
             String nodeKind,
@@ -517,13 +539,54 @@ public final class QmoodQualityModel {
         return DeclarationMeta.EMPTY;
     }
 
+    private static final Set<String> JAVA_FIELD_MODIFIERS = Set.of(
+            "public", "protected", "private", "static", "final", "transient", "volatile");
+
     private static FieldInfo parseFieldInfo(DeclarationMeta meta) {
         String sp = meta.spelling() == null ? "" : meta.spelling().strip();
-        if (sp.isEmpty()) return new FieldInfo(false, true);
+        if (sp.isEmpty()) return new FieldInfo(false, false, "");
         String header = extractHeaderBefore(sp, "=;{");
         List<String> words = extractModifierTokens(header);
         boolean enc = words.contains("private") || words.contains("protected");
-        return new FieldInfo(true, enc);
+        String declaredType = extractFieldTypeSimpleName(header);
+        return new FieldInfo(true, enc, declaredType);
+    }
+
+    private static String extractFieldTypeSimpleName(String header) {
+        String cleaned = header.replaceAll("@[A-Za-z0-9_.$]+(?:\\([^)]*\\))?\\s*", " ").strip();
+        if (cleaned.isEmpty()) return "";
+        // Strip variable declarator name (last token or comma-separated first declarator)
+        int comma = cleaned.indexOf(',');
+        String firstDecl = comma > 0 ? cleaned.substring(0, comma).strip() : cleaned;
+        int lastSpace = -1;
+        int angle = 0;
+        for (int i = 0; i < firstDecl.length(); i++) {
+            char c = firstDecl.charAt(i);
+            if (c == '<') angle++;
+            else if (c == '>' && angle > 0) angle--;
+            else if (angle == 0 && Character.isWhitespace(c)) lastSpace = i;
+        }
+        if (lastSpace <= 0) return "";
+        String beforeName = firstDecl.substring(0, lastSpace).strip();
+        // Walk tokens outside <...> and skip Java field modifiers
+        StringBuilder typeToken = new StringBuilder();
+        angle = 0;
+        int tokStart = 0;
+        for (int i = 0; i <= beforeName.length(); i++) {
+            char c = i < beforeName.length() ? beforeName.charAt(i) : ' ';
+            if (c == '<') angle++;
+            else if (c == '>' && angle > 0) angle--;
+            else if (angle == 0 && Character.isWhitespace(c)) {
+                String tok = beforeName.substring(tokStart, i).strip();
+                if (!tok.isEmpty() && !JAVA_FIELD_MODIFIERS.contains(tok)) {
+                    typeToken.setLength(0);
+                    typeToken.append(tok);
+                }
+                tokStart = i + 1;
+            }
+        }
+        String raw = typeToken.toString().replace("[]", "").strip();
+        return raw.isEmpty() ? "" : simpleTypeToken(raw);
     }
 
     private static MethodInfo parseMethodInfo(String kind, DeclarationMeta meta) {

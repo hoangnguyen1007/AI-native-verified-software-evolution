@@ -13,6 +13,7 @@ import com.evolution.analysis.evidence.EvidenceRequirement;
 import com.evolution.analysis.evidence.EvidenceSubject;
 import com.evolution.analysis.evidence.ProviderObservationReference;
 import com.evolution.analysis.query.ArchitectureQuery.Classification;
+import com.evolution.analysis.query.ArchitectureQueryService;
 import com.evolution.analysis.spring.universal.SpringBeanRegistrarExtractor;
 
 import java.util.*;
@@ -180,9 +181,18 @@ public final class JSpecifyNullSafetyAnalyzer {
             List<BeanProducerNullability> producers,
             List<InjectionSiteNullability> sites,
             EvidenceContext evCtx) {
+        return analyze(producers, sites, Map.of(), evCtx);
+    }
+
+    public static AnalysisResult analyze(
+            List<BeanProducerNullability> producers,
+            List<InjectionSiteNullability> sites,
+            Map<String, Set<String>> supertypesByType,
+            EvidenceContext evCtx) {
         if (producers == null || producers.isEmpty() || sites == null || sites.isEmpty()) {
             return new AnalysisResult(List.of(), List.of(), 0);
         }
+        var safeSupertypes = supertypesByType == null ? Map.<String, Set<String>>of() : supertypesByType;
         var findings = new ArrayList<MetadataConsistencyRulePack.Finding>();
         var gaps = new ArrayList<CapabilityGapRecord>();
         int checked = 0;
@@ -193,7 +203,7 @@ public final class JSpecifyNullSafetyAnalyzer {
             }
             var matching = new ArrayList<BeanProducerNullability>();
             for (var p : producers) {
-                if (p.satTruth() != Classification.NEVER && typesCompatible(p.beanTypeFqn(), site.targetTypeFqn())) {
+                if (p.satTruth() != Classification.NEVER && typesCompatible(p.beanTypeFqn(), site.targetTypeFqn(), safeSupertypes)) {
                     matching.add(p);
                 }
             }
@@ -312,145 +322,363 @@ public final class JSpecifyNullSafetyAnalyzer {
             Map<String, Classification> beanTruthByNameOrType,
             Map<String, Map<String, String>> witnessByKey,
             EvidenceContext evCtx) {
-        if (pathToSource == null || pathToSource.isEmpty()) {
-            return new AnalysisResult(List.of(), List.of(), 0);
-        }
-        var sortedPaths = new TreeMap<String, String>(pathToSource);
-        var nullMarkedPackages = new HashSet<String>();
-        for (var entry : sortedPaths.entrySet()) {
-            if (entry.getKey().endsWith("package-info.java")) {
-                String pkg = extractPackage(entry.getValue());
-                if (!pkg.isEmpty() && containsAnnotation(entry.getValue(), "NullMarked")) {
-                    nullMarkedPackages.add(pkg);
-                }
-            }
-        }
+        return analyzeGraphAndSources(null, null, pathToSource, beanTruthByNameOrType, witnessByKey, evCtx);
+    }
 
+    /**
+     * Hybrid Graph/AST JSpecify DI null-safety analysis: inspects both captured Java sources (when available)
+     * and {@link ArchitectureQueryService} class/member/supertype metadata so {@code FAST_ARCHITECTURE}
+     * runs (which may omit {@code source.bytes} payloads) still evaluate cross-DI null-safety accurately.
+     */
+    public static AnalysisResult analyzeGraphAndSources(
+            ArchitectureQueryService service,
+            String contextId,
+            Map<String, String> pathToSource,
+            Map<String, Classification> beanTruthByNameOrType,
+            Map<String, Map<String, String>> witnessByKey,
+            EvidenceContext evCtx) {
         var producers = new ArrayList<BeanProducerNullability>();
         var sites = new ArrayList<InjectionSiteNullability>();
+        var supertypesByType = new HashMap<String, Set<String>>();
+        var nullMarkedPackages = new HashSet<String>();
+        var producerKeys = new HashSet<String>();
+        var siteKeys = new HashSet<String>();
 
-        for (var entry : sortedPaths.entrySet()) {
-            String path = entry.getKey();
-            String src = entry.getValue();
-            if (src == null || src.isBlank() || path.endsWith("package-info.java")) continue;
-            if (!src.contains("@Bean") && !src.contains("@Autowired") && !src.contains("@Inject")
-                    && !src.contains("@Resource") && !src.contains("BeanRegistrar")
-                    && !src.contains("NullMarked") && !src.contains("Nullable")) {
-                continue;
-            }
-            String scrubbed = stripCommentsPreservingLines(src);
-            String pkg = extractPackage(scrubbed);
-            boolean pkgMarked = nullMarkedPackages.contains(pkg);
-            var imports = extractImports(scrubbed);
-
-            // 1. Extract Spring 7 BeanRegistrar producers
-            if (scrubbed.contains("BeanRegistrar")) {
-                SnapshotIdentity regSnapshot = evCtx != null
-                        ? evCtx.snapshotIdentity()
-                        : SnapshotIdentity.from(
-                                RepositoryIdentity.fromCanonicalCoordinate("urn:evo:jspecify"),
-                                ContentDigest.sha256Utf8("jspecify"));
-                var reg = SpringBeanRegistrarExtractor.extractFromJavaSource(path, src, regSnapshot);
-                for (var rb : reg.beans()) {
-                    Classification truth = resolveSatTruth(rb.beanName(), rb.beanTypeFqn(), beanTruthByNameOrType);
-                    Map<String, String> witness = resolveWitness(rb.beanName(), rb.beanTypeFqn(), witnessByKey);
-                    producers.add(new BeanProducerNullability(
-                            rb.beanName(), rb.beanTypeFqn(), rb.registrarClassFqn(), "register",
-                            Nullness.NON_NULL, truth, witness, Optional.of(rb.beanName()), path, rb.line()));
+        if (pathToSource != null && !pathToSource.isEmpty()) {
+            var sortedPaths = new TreeMap<String, String>(pathToSource);
+            for (var entry : sortedPaths.entrySet()) {
+                if (entry.getKey().endsWith("package-info.java")) {
+                    String pkg = extractPackage(entry.getValue());
+                    if (!pkg.isEmpty() && containsAnnotation(entry.getValue(), "NullMarked")) {
+                        nullMarkedPackages.add(pkg);
+                    }
                 }
             }
 
-            // 2. Scan classes for @Bean producers and DI injection sites
-            Matcher cm = CLASS_DECL.matcher(scrubbed);
-            while (cm.find()) {
-                String clsAnnsRaw = cm.group(1);
-                String simpleClass = cm.group(2);
-                String classFqn = pkg.isEmpty() ? simpleClass : pkg + "." + simpleClass;
-                var clsAnns = parseAnnotationNames(clsAnnsRaw);
-                Boolean clsMarked = resolveScopeOverride(clsAnns);
-                int openBrace = scrubbed.indexOf('{', cm.end());
-                if (openBrace < 0) continue;
-                int closeBrace = findMatchingBrace(scrubbed, openBrace);
-                if (closeBrace <= openBrace) continue;
-                String body = scrubbed.substring(openBrace + 1, closeBrace);
-                int bodyAbsOffset = openBrace + 1;
+            for (var entry : sortedPaths.entrySet()) {
+                String path = entry.getKey();
+                String src = entry.getValue();
+                if (src == null || src.isBlank() || path.endsWith("package-info.java")) continue;
+                String scrubbed = stripCommentsPreservingLines(src);
+                String pkg = extractPackage(scrubbed);
+                boolean pkgMarked = nullMarkedPackages.contains(pkg);
+                var imports = extractImports(scrubbed);
+                collectSourceSupertypes(scrubbed, pkg, imports, supertypesByType);
 
-                // Fields (@Autowired / @Inject / @Resource)
-                Matcher fm = FIELD_INJECTION.matcher(body);
-                while (fm.find()) {
-                    String annRaw = fm.group(1);
-                    String typeExpr = fm.group(2);
-                    String fieldName = fm.group(3);
-                    var anns = parseAnnotationNames(annRaw);
-                    if (!isInjectionAnnotationPresent(anns)) continue;
-                    boolean required = !isRequiredFalse(annRaw);
-                    var typeAnns = parseInlineTypeAnnotations(typeExpr);
-                    var allAnns = new LinkedHashSet<>(anns);
-                    allAnns.addAll(typeAnns);
-                    String cleanType = stripAnnotationsAndGenerics(typeExpr);
-                    boolean wrapper = isWrapperType(cleanType);
-                    String resolvedType = resolveTypeFqn(cleanType, pkg, imports);
-                    Nullness nullness = resolveEffectiveNullness(pkgMarked, clsMarked, null, allAnns);
-                    int line = lineNumberAt(scrubbed, bodyAbsOffset + fm.start());
-                    sites.add(new InjectionSiteNullability(
-                            classFqn + "#" + fieldName, classFqn, fieldName, resolvedType,
-                            nullness, required, wrapper, path, line));
+                if (!src.contains("@Bean") && !src.contains("@Autowired") && !src.contains("@Inject")
+                        && !src.contains("@Resource") && !src.contains("BeanRegistrar")
+                        && !src.contains("NullMarked") && !src.contains("Nullable")) {
+                    continue;
                 }
 
-                // Methods (@Bean producers, @Autowired methods, and constructor injection)
-                Matcher mm = BEAN_METHOD_DECL.matcher(body);
-                while (mm.find()) {
-                    String annRaw = mm.group(1);
-                    String retRaw = mm.group(2) == null ? "" : mm.group(2).strip();
-                    String methodName = mm.group(3).strip();
-                    String paramsRaw = mm.group(4).strip();
-                    if (retRaw.equals("return") || retRaw.equals("new") || retRaw.equals("if")
-                            || retRaw.equals("for") || retRaw.equals("while") || retRaw.equals("switch")) {
-                        continue;
+                // 1. Extract Spring 7 BeanRegistrar producers
+                if (scrubbed.contains("BeanRegistrar")) {
+                    SnapshotIdentity regSnapshot = evCtx != null
+                            ? evCtx.snapshotIdentity()
+                            : SnapshotIdentity.from(
+                                    RepositoryIdentity.fromCanonicalCoordinate("urn:evo:jspecify"),
+                                    ContentDigest.sha256Utf8("jspecify"));
+                    var reg = SpringBeanRegistrarExtractor.extractFromJavaSource(path, src, regSnapshot);
+                    for (var rb : reg.beans()) {
+                        Classification truth = resolveSatTruth(rb.beanName(), rb.beanTypeFqn(), beanTruthByNameOrType);
+                        Map<String, String> witness = resolveWitness(rb.beanName(), rb.beanTypeFqn(), witnessByKey);
+                        var p = new BeanProducerNullability(
+                                rb.beanName(), rb.beanTypeFqn(), rb.registrarClassFqn(), "register",
+                                Nullness.NON_NULL, truth, witness, Optional.of(rb.beanName()), path, rb.line());
+                        if (producerKeys.add(p.declaringClassFqn() + "#" + p.methodName() + ":" + p.beanId())) {
+                            producers.add(p);
+                        }
                     }
-                    var anns = parseAnnotationNames(annRaw);
-                    Boolean memMarked = resolveScopeOverride(anns);
-                    int line = lineNumberAt(scrubbed, bodyAbsOffset + mm.start());
+                }
 
-                    if (anns.contains("Bean") || anns.contains("org.springframework.context.annotation.Bean")) {
-                        var retAnns = new LinkedHashSet<>(anns);
-                        retAnns.addAll(parseInlineTypeAnnotations(retRaw));
-                        String cleanRet = stripAnnotationsAndGenerics(retRaw);
-                        String retFqn = resolveTypeFqn(cleanRet, pkg, imports);
-                        String beanName = extractBeanAnnotationName(annRaw).orElse(methodName);
-                        Nullness retNullness = resolveEffectiveNullness(pkgMarked, clsMarked, memMarked, retAnns);
-                        Classification truth = resolveSatTruth(beanName, retFqn, beanTruthByNameOrType);
-                        Map<String, String> witness = resolveWitness(beanName, retFqn, witnessByKey);
-                        producers.add(new BeanProducerNullability(
-                                beanName, retFqn, classFqn, methodName,
-                                retNullness, truth, witness, Optional.of(beanName), path, line));
-                    }
+                // 2. Scan classes for @Bean producers and DI injection sites
+                Matcher cm = CLASS_DECL.matcher(scrubbed);
+                while (cm.find()) {
+                    String clsAnnsRaw = cm.group(1);
+                    String simpleClass = cm.group(2);
+                    String classFqn = pkg.isEmpty() ? simpleClass : pkg + "." + simpleClass;
+                    var clsAnns = parseAnnotationNames(clsAnnsRaw);
+                    Boolean clsMarked = resolveScopeOverride(clsAnns);
+                    int openBrace = scrubbed.indexOf('{', cm.end());
+                    if (openBrace < 0) continue;
+                    int closeBrace = findMatchingBrace(scrubbed, openBrace);
+                    if (closeBrace <= openBrace) continue;
+                    String body = scrubbed.substring(openBrace + 1, closeBrace);
+                    int bodyAbsOffset = openBrace + 1;
 
-                    boolean isAutowired = isInjectionAnnotationPresent(anns);
-                    boolean isConstructor = methodName.equals(simpleClass) && (retRaw.isEmpty() || retRaw.equals(simpleClass));
-                    if ((isAutowired || (isConstructor && isSpringBeanClass(clsAnns))) && !paramsRaw.isBlank()) {
+                    // Fields (@Autowired / @Inject / @Resource)
+                    Matcher fm = FIELD_INJECTION.matcher(body);
+                    while (fm.find()) {
+                        String annRaw = fm.group(1);
+                        String typeExpr = fm.group(2);
+                        String fieldName = fm.group(3);
+                        var anns = parseAnnotationNames(annRaw);
+                        if (!isInjectionAnnotationPresent(anns)) continue;
                         boolean required = !isRequiredFalse(annRaw);
-                        for (String param : splitParams(paramsRaw)) {
-                            ParsedParam pp = parseParam(param);
-                            if (pp == null) continue;
-                            boolean wrapper = isWrapperType(pp.cleanType());
-                            String resolvedType = resolveTypeFqn(pp.cleanType(), pkg, imports);
-                            Nullness siteNull = resolveEffectiveNullness(pkgMarked, clsMarked, memMarked, pp.annotations());
+                        var typeAnns = parseInlineTypeAnnotations(typeExpr);
+                        var allAnns = new LinkedHashSet<>(anns);
+                        allAnns.addAll(typeAnns);
+                        String cleanType = stripAnnotationsAndGenerics(typeExpr);
+                        boolean wrapper = isWrapperType(cleanType);
+                        String resolvedType = resolveTypeFqn(cleanType, pkg, imports);
+                        Nullness nullness = resolveEffectiveNullness(pkgMarked, clsMarked, null, allAnns);
+                        int line = lineNumberAt(scrubbed, bodyAbsOffset + fm.start());
+                        String siteId = classFqn + "#" + fieldName;
+                        if (siteKeys.add(siteId)) {
                             sites.add(new InjectionSiteNullability(
-                                    classFqn + "#" + methodName + "(" + pp.name() + ")",
-                                    classFqn, methodName + "(" + pp.name() + ")", resolvedType,
-                                    siteNull, required, wrapper, path, line));
+                                    siteId, classFqn, fieldName, resolvedType,
+                                    nullness, required, wrapper, path, line));
+                        }
+                    }
+
+                    // Methods (@Bean producers, @Autowired methods, and constructor injection)
+                    Matcher mm = BEAN_METHOD_DECL.matcher(body);
+                    while (mm.find()) {
+                        String annRaw = mm.group(1);
+                        String retRaw = mm.group(2) == null ? "" : mm.group(2).strip();
+                        String methodName = mm.group(3).strip();
+                        String paramsRaw = mm.group(4).strip();
+                        if (retRaw.equals("return") || retRaw.equals("new") || retRaw.equals("if")
+                                || retRaw.equals("for") || retRaw.equals("while") || retRaw.equals("switch")) {
+                            continue;
+                        }
+                        var anns = parseAnnotationNames(annRaw);
+                        Boolean memMarked = resolveScopeOverride(anns);
+                        int line = lineNumberAt(scrubbed, bodyAbsOffset + mm.start());
+
+                        if (anns.contains("Bean") || anns.contains("org.springframework.context.annotation.Bean")) {
+                            var retAnns = new LinkedHashSet<>(anns);
+                            retAnns.addAll(parseInlineTypeAnnotations(retRaw));
+                            String cleanRet = stripAnnotationsAndGenerics(retRaw);
+                            String retFqn = resolveTypeFqn(cleanRet, pkg, imports);
+                            String beanName = extractBeanAnnotationName(annRaw).orElse(methodName);
+                            Nullness retNullness = resolveEffectiveNullness(pkgMarked, clsMarked, memMarked, retAnns);
+                            Classification truth = resolveSatTruth(beanName, retFqn, beanTruthByNameOrType);
+                            Map<String, String> witness = resolveWitness(beanName, retFqn, witnessByKey);
+                            if (producerKeys.add(classFqn + "#" + methodName + ":" + beanName)) {
+                                producers.add(new BeanProducerNullability(
+                                        beanName, retFqn, classFqn, methodName,
+                                        retNullness, truth, witness, Optional.of(beanName), path, line));
+                            }
+                        }
+
+                        boolean isAutowired = isInjectionAnnotationPresent(anns);
+                        boolean isConstructor = methodName.equals(simpleClass) && (retRaw.isEmpty() || retRaw.equals(simpleClass));
+                        if ((isAutowired || (isConstructor && isSpringBeanClass(clsAnns))) && !paramsRaw.isBlank()) {
+                            boolean required = !isRequiredFalse(annRaw);
+                            for (String param : splitParams(paramsRaw)) {
+                                ParsedParam pp = parseParam(param);
+                                if (pp == null) continue;
+                                boolean wrapper = isWrapperType(pp.cleanType());
+                                String resolvedType = resolveTypeFqn(pp.cleanType(), pkg, imports);
+                                Nullness siteNull = resolveEffectiveNullness(pkgMarked, clsMarked, memMarked, pp.annotations());
+                                String siteId = classFqn + "#" + methodName + "(" + pp.name() + ")";
+                                if (siteKeys.add(siteId)) {
+                                    sites.add(new InjectionSiteNullability(
+                                            siteId, classFqn, methodName + "(" + pp.name() + ")", resolvedType,
+                                            siteNull, required, wrapper, path, line));
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        return analyze(producers, sites, evCtx);
+
+        // 3. Graph metadata fallback/merge (supertypes, class/member @Bean & injection sites for FAST_ARCHITECTURE)
+        if (service != null && contextId != null && !contextId.isBlank()) {
+            var indexedClasses = service.indexedClassNames(contextId);
+            for (String fqcn : indexedClasses) {
+                if (fqcn.endsWith(".package-info")) {
+                    service.classMetadata(contextId, fqcn).ifPresent(cm -> {
+                        if (resolveScopeOverride(annotationNamesOf(cm.annotations())) == Boolean.TRUE) {
+                            nullMarkedPackages.add(packageOf(cm.fqcn()));
+                        }
+                    });
+                }
+            }
+            for (String fqcn : indexedClasses) {
+                if (fqcn.endsWith(".package-info")) continue;
+                service.classMetadata(contextId, fqcn).ifPresent(cm -> {
+                    if (!cm.superTypes().isEmpty()) {
+                        supertypesByType.computeIfAbsent(cm.fqcn(), ignored -> new LinkedHashSet<>()).addAll(cm.superTypes());
+                    }
+                    String pkg = packageOf(cm.fqcn());
+                    boolean pkgMarked = nullMarkedPackages.contains(pkg);
+                    var clsAnns = annotationNamesOf(cm.annotations());
+                    Boolean clsMarked = resolveScopeOverride(clsAnns);
+
+                    for (var mm : cm.methods()) {
+                        var mAnns = annotationNamesOf(mm.annotations());
+                        Boolean memMarked = resolveScopeOverride(mAnns);
+                        String srcFile = mm.annotations().stream()
+                                .map(a -> a.sourceFile().orElse(""))
+                                .filter(s -> !s.isBlank()).findFirst().orElse("");
+                        int line = mm.annotations().stream().mapToInt(ArchitectureQueryService.AnnotationMetadata::line)
+                                .filter(l -> l > 0).findFirst().orElse(1);
+
+                        if (mAnns.contains("Bean") || mAnns.contains("org.springframework.context.annotation.Bean")) {
+                            String retFqn = mm.returnType().orElse("");
+                            if (!retFqn.isBlank()) {
+                                String rawAnn = mm.annotations().stream()
+                                        .filter(a -> a.name().equals("Bean") || a.name().endsWith(".Bean"))
+                                        .map(ArchitectureQueryService.AnnotationMetadata::rawSpelling)
+                                        .findFirst().orElse("");
+                                String beanName = extractBeanAnnotationName(rawAnn).orElse(mm.name());
+                                Nullness retNull = resolveEffectiveNullness(pkgMarked, clsMarked, memMarked, mAnns);
+                                Classification truth = resolveSatTruth(beanName, retFqn, beanTruthByNameOrType);
+                                Map<String, String> witness = resolveWitness(beanName, retFqn, witnessByKey);
+                                if (producerKeys.add(cm.fqcn() + "#" + mm.name() + ":" + beanName)) {
+                                    producers.add(new BeanProducerNullability(
+                                            beanName, retFqn, cm.fqcn(), mm.name(),
+                                            retNull, truth, witness, Optional.of(beanName), srcFile, line));
+                                }
+                            }
+                        }
+
+                        if (isInjectionAnnotationPresent(mAnns) && !mm.paramTypes().isEmpty()) {
+                            String rawAll = mm.annotations().stream()
+                                    .map(ArchitectureQueryService.AnnotationMetadata::rawSpelling)
+                                    .reduce("", (a, b) -> a + " " + b);
+                            boolean required = !isRequiredFalse(rawAll);
+                            Nullness methodScopeNull = resolveEffectiveNullness(pkgMarked, clsMarked, memMarked, Set.of());
+                            for (int pIdx = 0; pIdx < mm.paramTypes().size(); pIdx++) {
+                                String pType = mm.paramTypes().get(pIdx);
+                                if (pType == null || pType.isBlank()) continue;
+                                String siteId = cm.fqcn() + "#" + mm.name() + "(p" + pIdx + ")";
+                                boolean wrapper = isWrapperType(simpleName(pType)) || isWrapperType(pType);
+                                if (siteKeys.add(siteId) && siteKeys.stream().noneMatch(k -> k.startsWith(cm.fqcn() + "#" + mm.name() + "("))) {
+                                    sites.add(new InjectionSiteNullability(
+                                            siteId, cm.fqcn(), mm.name() + "(p" + pIdx + ")", pType,
+                                            methodScopeNull, required, wrapper, srcFile, line));
+                                }
+                            }
+                        }
+                    }
+
+                    for (var fm : cm.fields()) {
+                        var fAnns = annotationNamesOf(fm.annotations());
+                        if (!isInjectionAnnotationPresent(fAnns)) continue;
+                        String rawAll = fm.annotations().stream()
+                                .map(ArchitectureQueryService.AnnotationMetadata::rawSpelling)
+                                .reduce("", (a, b) -> a + " " + b);
+                        boolean required = !isRequiredFalse(rawAll);
+                        String fieldType = fm.fieldType().orElse("");
+                        if (fieldType.isBlank()) continue;
+                        boolean wrapper = isWrapperType(simpleName(fieldType)) || isWrapperType(fieldType);
+                        Nullness fNull = resolveEffectiveNullness(pkgMarked, clsMarked, null, fAnns);
+                        String srcFile = fm.annotations().stream()
+                                .map(a -> a.sourceFile().orElse(""))
+                                .filter(s -> !s.isBlank()).findFirst().orElse("");
+                        int line = fm.annotations().stream().mapToInt(ArchitectureQueryService.AnnotationMetadata::line)
+                                .filter(l -> l > 0).findFirst().orElse(1);
+                        String siteId = cm.fqcn() + "#" + fm.name();
+                        if (siteKeys.add(siteId)) {
+                            sites.add(new InjectionSiteNullability(
+                                    siteId, cm.fqcn(), fm.name(), fieldType,
+                                    fNull, required, wrapper, srcFile, line));
+                        }
+                    }
+
+                    if (isSpringBeanClass(clsAnns)) {
+                        for (var ctor : cm.constructors()) {
+                            if (ctor.paramTypes().isEmpty()) continue;
+                            boolean anySourceParams = siteKeys.stream().anyMatch(k -> k.startsWith(cm.fqcn() + "#" + simpleName(cm.fqcn()) + "("));
+                            if (anySourceParams) continue;
+                            var cAnns = annotationNamesOf(ctor.annotations());
+                            Boolean cMarked = resolveScopeOverride(cAnns);
+                            Nullness ctorNull = resolveEffectiveNullness(pkgMarked, clsMarked, cMarked, Set.of());
+                            for (int pIdx = 0; pIdx < ctor.paramTypes().size(); pIdx++) {
+                                String pType = ctor.paramTypes().get(pIdx);
+                                if (pType == null || pType.isBlank()) continue;
+                                String siteId = cm.fqcn() + "#" + simpleName(cm.fqcn()) + "(p" + pIdx + ")";
+                                boolean wrapper = isWrapperType(simpleName(pType)) || isWrapperType(pType);
+                                if (siteKeys.add(siteId)) {
+                                    sites.add(new InjectionSiteNullability(
+                                            siteId, cm.fqcn(), simpleName(cm.fqcn()) + "(p" + pIdx + ")", pType,
+                                            ctorNull, true, wrapper, "", 1));
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
+        return analyze(producers, sites, supertypesByType, evCtx);
+    }
+
+    private static Set<String> annotationNamesOf(List<ArchitectureQueryService.AnnotationMetadata> anns) {
+        var out = new LinkedHashSet<String>();
+        for (var a : anns) {
+            if (a.name() != null && !a.name().isBlank()) out.add(a.name());
+        }
+        return out;
+    }
+
+    private static String packageOf(String fqcn) {
+        int dot = fqcn.lastIndexOf('.');
+        return dot > 0 ? fqcn.substring(0, dot) : "";
+    }
+
+    private static void collectSourceSupertypes(
+            String scrubbed,
+            String pkg,
+            Map<String, String> imports,
+            Map<String, Set<String>> supertypesByType) {
+        Matcher m = Pattern.compile(
+                "\\bclass\\s+([A-Za-z_][A-Za-z0-9_]*)(?:\\s*<[^>{]*>)?(?:\\s+extends\\s+([A-Za-z0-9_.$,\\s<>?]+?))?(?:\\s+implements\\s+([A-Za-z0-9_.$,\\s<>?]+?))?\\s*\\{")
+                .matcher(scrubbed);
+        while (m.find()) {
+            String simpleClass = m.group(1).strip();
+            String classFqn = pkg.isEmpty() ? simpleClass : pkg + "." + simpleClass;
+            var supers = supertypesByType.computeIfAbsent(classFqn, ignored -> new LinkedHashSet<>());
+            for (int g = 2; g <= 3; g++) {
+                String clause = m.group(g);
+                if (clause == null || clause.isBlank()) continue;
+                String noGen = clause.replaceAll("<[^<>]*>", "");
+                for (String token : noGen.split(",")) {
+                    String t = token.strip();
+                    if (!t.isEmpty()) {
+                        supers.add(resolveTypeFqn(t, pkg, imports));
+                    }
+                }
+            }
+        }
     }
 
     // ─── Helpers ───
 
     private static boolean typesCompatible(String producerType, String siteType) {
+        return typesCompatible(producerType, siteType, Map.of());
+    }
+
+    private static boolean typesCompatible(
+            String producerType,
+            String siteType,
+            Map<String, Set<String>> supertypesByType) {
+        if (directTypeCompatible(producerType, siteType)) return true;
+        if (supertypesByType == null || supertypesByType.isEmpty()) return false;
+        var visited = new HashSet<String>();
+        var queue = new ArrayDeque<String>();
+        queue.add(producerType);
+        String pSimple = simpleName(producerType);
+        while (!queue.isEmpty() && visited.size() < 64) {
+            String cur = queue.poll();
+            if (!visited.add(cur)) continue;
+            if (directTypeCompatible(cur, siteType)) return true;
+            Set<String> direct = supertypesByType.get(cur);
+            if (direct != null) queue.addAll(direct);
+            if (!cur.equals(pSimple)) {
+                String cSimple = simpleName(cur);
+                Set<String> bySimple = supertypesByType.get(cSimple);
+                if (bySimple != null) queue.addAll(bySimple);
+            }
+        }
+        return false;
+    }
+
+    private static boolean directTypeCompatible(String producerType, String siteType) {
         if (producerType.equals(siteType)) return true;
         String pSimple = simpleName(producerType);
         String sSimple = simpleName(siteType);
@@ -481,12 +709,12 @@ public final class JSpecifyNullSafetyAnalyzer {
             String beanName,
             String beanTypeFqn,
             Map<String, Classification> truthMap) {
-        if (truthMap == null || truthMap.isEmpty()) return Classification.MUST;
+        if (truthMap == null || truthMap.isEmpty()) return Classification.UNKNOWN;
         if (truthMap.containsKey(beanName)) return truthMap.get(beanName);
         if (truthMap.containsKey(beanTypeFqn)) return truthMap.get(beanTypeFqn);
         String simple = simpleName(beanTypeFqn);
         if (truthMap.containsKey(simple)) return truthMap.get(simple);
-        return Classification.MUST;
+        return Classification.UNKNOWN;
     }
 
     private static Map<String, String> resolveWitness(

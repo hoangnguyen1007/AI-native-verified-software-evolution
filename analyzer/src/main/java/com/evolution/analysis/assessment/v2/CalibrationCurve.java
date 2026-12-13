@@ -151,6 +151,11 @@ public record CalibrationCurve(
         return normalize(value.setScale(DISPLAY_SCALE, RoundingMode.HALF_EVEN));
     }
 
+    /** Formats a metric value for human-readable prose without scientific notation (e.g. "100", not "1E+2"). */
+    public static String formatDisplay(BigDecimal value) {
+        return roundDisplay(value).toPlainString();
+    }
+
     public static BigDecimal clamp(BigDecimal value, BigDecimal min, BigDecimal max) {
         if (value.compareTo(min) < 0) return normalize(min);
         if (value.compareTo(max) > 0) return normalize(max);

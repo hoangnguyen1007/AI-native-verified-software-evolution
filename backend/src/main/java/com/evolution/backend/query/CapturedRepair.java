@@ -1280,9 +1280,11 @@ public final class CapturedRepair {
         var advisoryTacitNotes = new ArrayList<String>();
         var consultedTacitIds = new LinkedHashSet<String>();
         RepairContextPlanner.CompressedContext compressedContext = RepairContextPlanner.CompressedContext.EMPTY;
+        PreEditConfigGate.GateResult preEditConfigGate = PreEditConfigGate.GateResult.ALLOW;
         if (diagnosis.proof().isPresent() && stop.get() == StopReason.NONE) {
+            var proof = diagnosis.proof().orElseThrow();
             String ctx = diagnosis.pin().analysis().map(a -> a.value()).orElse(diagnosis.pin().context());
-            String targetId = diagnosis.proof().orElseThrow().target();
+            String targetId = proof.target();
             var rawTacitNotes = new ArrayList<String>();
             if (tacitMemoryStore != null && targetId != null && !targetId.isBlank()) {
                 var taskInit = AdvisoryOverlayService.tacitMemoryTaskInit(graph, tacitMemoryStore, targetId);
@@ -1291,14 +1293,18 @@ public final class CapturedRepair {
                     consultedTacitIds.addAll(u.sourceUnitIds());
                 }
             }
+            String findingPrompt = "Resolve finding " + proof.rule().id()
+                    + " from " + proof.source() + " to " + proof.target()
+                    + diagnosis.explanation().map(exp -> ": " + exp).orElse("");
             var plan = RepairContextPlanner.plan(graph, ctx, diagnosis.pin().context(),
-                    List.copyOf(groups.keySet()), bundlePath, targetId, stop, searchIndex, null, rawTacitNotes);
+                    List.copyOf(groups.keySet()), bundlePath, targetId, stop, searchIndex, findingPrompt, rawTacitNotes);
             allowedDirs.addAll(plan.allowedCreateDirectories());
             linkedDocs.addAll(plan.linkedDocs());
             advisoryBadges.addAll(plan.advisoryBadges());
             leidenBadges.addAll(plan.leidenBadges());
             advisoryTacitNotes.addAll(plan.advisoryTacitNotes());
             compressedContext = plan.compressedContext();
+            preEditConfigGate = plan.preEditConfigGate();
             for (var pf : plan.files()) {
                 if ((pf.role() == RepairContextPlanner.FileRole.CONTEXT_EXPANDED
                         || pf.role() == RepairContextPlanner.FileRole.SIBLING_TEST)
@@ -1311,7 +1317,7 @@ public final class CapturedRepair {
         return new Inputs(List.copyOf(files), List.copyOf(sources), List.copyOf(gaps),
                 List.copyOf(allowedDirs), Collections.unmodifiableMap(contextMap), List.copyOf(linkedDocs),
                 List.copyOf(advisoryBadges), List.copyOf(leidenBadges), compressedContext, List.of(),
-                PreEditConfigGate.GateResult.ALLOW, List.copyOf(advisoryTacitNotes), List.copyOf(consultedTacitIds));
+                preEditConfigGate, List.copyOf(advisoryTacitNotes), List.copyOf(consultedTacitIds));
     }
 
     private Request offer(FindingDiagnosis.Outcome diagnosis, KnowledgeGraph graph, Inputs inputs,

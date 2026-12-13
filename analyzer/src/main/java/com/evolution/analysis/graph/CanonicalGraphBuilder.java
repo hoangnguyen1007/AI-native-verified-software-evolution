@@ -11,6 +11,7 @@ import com.evolution.analysis.ingestion.*;
 import com.evolution.analysis.spring.binding.*;
 import com.evolution.analysis.spring.registration.*;
 import com.evolution.analysis.spring.truth.*;
+import com.evolution.analysis.spring.universal.*;
 import com.evolution.analysis.evidence.*;
 import java.util.*;
 import static com.evolution.analysis.graph.KnowledgeGraph.*;
@@ -2023,7 +2024,74 @@ public final class CanonicalGraphBuilder {
                         indexPages("spring.symbolic-gap-index-page", truth.gaps(), g -> g.gapIdentity().value()));
                 artifact("spring.symbolic-result", resultPayload);
             });
-            if (plan.proxyTraps() != null && !plan.proxyTraps().findings().isEmpty()) {
+            if (plan.xmlBeans() != null && !plan.xmlBeans().isEmpty()) {
+                plan.xmlBeans().gaps().forEach(g -> gapRecord(context, g));
+                var xmlBeanNodeById = new HashMap<String, String>();
+                for (var xb : plan.xmlBeans().beans()) {
+                    var xmlPayload = artifact(SpringXmlBeanExtractor.EVIDENCE_FAMILY_XML_BEAN, xb.toEvidencePayload());
+                    String xmlNodeId = derivedIdentity("spring-xml-bean",
+                            List.of(context, xb.beanId(), xb.className(), xb.sourceFile(), xb.line()));
+                    ensureNode(xmlNodeId, context, "SPRING_BEAN", xmlPayload);
+                    if (!xb.beanId().isBlank()) {
+                        xmlBeanNodeById.putIfAbsent(xb.beanId(), xmlNodeId);
+                    }
+                    for (String alias : xb.aliases()) {
+                        if (!alias.isBlank()) {
+                            xmlBeanNodeById.putIfAbsent(alias, xmlNodeId);
+                        }
+                    }
+                }
+                for (var lookup : plan.xmlBeans().beanLookups()) {
+                    var lookupPayload = artifact(SpringXmlBeanExtractor.EVIDENCE_FAMILY_BEAN_LOOKUP,
+                            lookup.toEvidencePayload());
+                    String srcId = lookup.callerId().matches("(?:[a-z][a-z0-9.-]*:)?sha256:[0-9a-f]{64}")
+                            ? lookup.callerId()
+                            : derivedIdentity("bean-lookup-caller",
+                                    List.of(context, lookup.callerId(), lookup.sourceFile(), lookup.line()));
+                    ensureNode(srcId, context, "METHOD", lookupPayload);
+                    Target target;
+                    if (!lookup.dynamic() && !lookup.resolvedBeanId().isBlank()) {
+                        String tgtId = xmlBeanNodeById.getOrDefault(lookup.resolvedBeanId(),
+                                derivedIdentity("spring-bean-ref", List.of(context, lookup.resolvedBeanId())));
+                        ensureNode(tgtId, context, "SPRING_BEAN", lookupPayload);
+                        target = new Target(TargetState.RESOLVED, List.of(tgtId), Optional.empty());
+                    } else {
+                        target = new Target(TargetState.UNRESOLVED, List.of(), Optional.of(lookupPayload.value()));
+                    }
+                    edge(new Edge(derivedIdentity("resolves-bean", List.of(plan.identity(), lookupPayload)),
+                            context, SpringXmlBeanExtractor.EDGE_RESOLVES_BEAN, srcId, target,
+                            List.of(lookupPayload), Optional.empty()));
+                }
+            }
+            if (plan.aopMetadata() != null && !plan.aopMetadata().isEmpty()) {
+                plan.aopMetadata().gaps().forEach(g -> gapRecord(context, g));
+                for (var ae : plan.aopMetadata().advisesMethodEdges()) {
+                    var aopPayload = artifact(SpringAopMetadataExtractor.EVIDENCE_FAMILY_AOP_ADVICE,
+                            ae.toEvidencePayload());
+                    String srcId = derivedIdentity("aop-advice", List.of(context, ae.aspectClass(), ae.adviceMethod()));
+                    String tgtId = derivedIdentity("aop-target-method",
+                            List.of(context, ae.targetClass(), ae.targetMethod()));
+                    ensureNode(srcId, context, "ADVICE", aopPayload);
+                    ensureNode(tgtId, context, "METHOD", aopPayload);
+                    edge(new Edge(derivedIdentity("advises-method", List.of(plan.identity(), aopPayload)),
+                            context, SpringAopMetadataExtractor.EDGE_ADVISES_METHOD, srcId,
+                            new Target(TargetState.RESOLVED, List.of(tgtId), Optional.empty()),
+                            List.of(aopPayload), Optional.empty()));
+                }
+                for (var pe : plan.aopMetadata().proxiedByAspectEdges()) {
+                    var proxPayload = artifact(SpringAopMetadataExtractor.EVIDENCE_FAMILY_AOP_ADVICE,
+                            pe.toEvidencePayload());
+                    String tgtBeanId = derivedIdentity("aop-target-type", List.of(context, pe.targetClass()));
+                    String aspectId = derivedIdentity("aop-aspect", List.of(context, pe.aspectClass()));
+                    ensureNode(tgtBeanId, context, "TYPE", proxPayload);
+                    ensureNode(aspectId, context, "ASPECT", proxPayload);
+                    edge(new Edge(derivedIdentity("proxied-by-aspect", List.of(plan.identity(), proxPayload)),
+                            context, SpringAopMetadataExtractor.EDGE_PROXIED_BY_ASPECT, tgtBeanId,
+                            new Target(TargetState.RESOLVED, List.of(aspectId), Optional.empty()),
+                            List.of(proxPayload), Optional.empty()));
+                }
+            }
+            if (plan.proxyTraps() != null) {
                 plan.proxyTraps().gaps().forEach(g -> gapRecord(context, g));
                 for (var trap : plan.proxyTraps().findings()) {
                     var trapPayload = artifact("spring.proxy-trap", trap.toEvidencePayload());
@@ -2055,6 +2123,20 @@ public final class CanonicalGraphBuilder {
             var old = candidates.putIfAbsent(candidate.identity().value(), candidate);
             if (old != null && !old.equals(candidate))
                 throw new IllegalArgumentException("Conflicting candidate payload");
+        }
+
+        void ensureNode(String identity, String context, String fallbackKind, ContentDigest payload) {
+            String k = key(context, identity);
+            var old = nodes.get(k);
+            if (old == null) {
+                node(identity, context, fallbackKind, payload);
+                return;
+            }
+            if (old.evidence().contains(payload))
+                return;
+            var support = new TreeSet<ContentDigest>(old.evidence());
+            support.add(payload);
+            nodes.put(k, new Node(identity, context, old.kind(), List.copyOf(support)));
         }
 
         void node(String identity, String context, String kind, ContentDigest payload) {

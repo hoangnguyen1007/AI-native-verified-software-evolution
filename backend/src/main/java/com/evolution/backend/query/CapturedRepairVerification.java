@@ -1287,10 +1287,18 @@ public final class CapturedRepairVerification {
             reasons.add("LAYER1_COVERAGE_UNKNOWN_UNTESTED:" + covOutcome.rationale());
         }
 
-        boolean purityOk = astPurityOpt == null || astPurityOpt.isEmpty() || astPurityOpt.orElseThrow().passed();
+        boolean hasJavaMod = modifiedPaths != null
+                && modifiedPaths.stream().anyMatch(p -> p != null && p.endsWith(".java"));
+        boolean purityOk = (astPurityOpt != null && astPurityOpt.isPresent())
+                ? astPurityOpt.orElseThrow().passed()
+                : !hasJavaMod;
         if (!purityOk) {
-            reasons.addAll(astPurityOpt.orElseThrow().violations().stream()
-                    .map(v -> "LAYER2_AST_PURITY_FAILED:" + v).toList());
+            if (astPurityOpt == null || astPurityOpt.isEmpty()) {
+                reasons.add("LAYER2_AST_PURITY_MISSING_FOR_JAVA_PATCH");
+            } else {
+                reasons.addAll(astPurityOpt.orElseThrow().violations().stream()
+                        .map(v -> "LAYER2_AST_PURITY_FAILED:" + v).toList());
+            }
         }
 
         // Layer 3: Negative control — baseline control mutation must keep finding PERSISTED while candidate RESOLVED

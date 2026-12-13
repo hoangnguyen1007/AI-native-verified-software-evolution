@@ -1892,6 +1892,7 @@
 
   const getRole = () => getUserMeta(authMe?.authenticated ? authMe.user : null).role || 'MEMBER';
   const isViewer = () => Boolean(authMe?.multiUserMode && authMe?.authenticated && getRole() === 'VIEWER');
+  const isAdmin = () => Boolean(authMe?.multiUserMode && authMe?.authenticated && getRole() === 'ADMIN');
   const canMutate = () => !isViewer();
 
   window.EvoGitHubAuth = {
@@ -1906,6 +1907,7 @@
     getUserId: () => authMe?.authenticated && authMe?.user ? String(authMe.user.userId || authMe.user.login || 'user') : 'local',
     getRole,
     isViewer,
+    isAdmin,
     canMutate,
     getState: () => ({ me: authMe, config: authConfig }),
     isAuthenticated: () => Boolean(authMe?.authenticated && authMe?.user),

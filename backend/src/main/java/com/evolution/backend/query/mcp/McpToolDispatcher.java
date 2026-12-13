@@ -335,6 +335,8 @@ public final class McpToolDispatcher {
                 "description", "Optional symbol names, query terms, or file paths for Hybrid PPR + BM25 + Trigram RRF (ppr-bm25-trigram-rrf-v2)."));
         repoMapProps.put("maxFiles", Map.of("type", "integer", "minimum", 1, "maximum", 100));
         repoMapProps.put("maxTokens", Map.of("type", "integer", "minimum", 500, "maximum", 24000));
+        repoMapProps.put("compactHints", Map.of("type", "boolean",
+                "description", "When true, applies SALT Signature(n) compression with static evidence hints."));
 
         var suggestPolicyProps = new LinkedHashMap<String, Object>();
         suggestPolicyProps.put("graph", graph);
@@ -1190,13 +1192,14 @@ public final class McpToolDispatcher {
                             + (optPath == null || optPath.isBlank() ? "" : "?path=" + enc(optPath));
                 }
                 case "repo_map" -> {
-                    var row = QueryJson.object(arguments, "graph", "context", "seeds", "maxFiles", "maxTokens");
+                    var row = QueryJson.object(arguments, "graph", "context", "seeds", "maxFiles", "maxTokens", "compactHints");
                     var graph = requireGraph(row, backend, defaultGraphRef, defaultContextRef);
                     payload = new LinkedHashMap<>();
                     if (row.containsKey("context")) payload.put("context", QueryJson.text(row, "context"));
                     if (row.containsKey("seeds")) payload.put("seeds", GraphJson.array(row.get("seeds")));
                     if (row.containsKey("maxFiles")) payload.put("maxFiles", row.get("maxFiles"));
                     if (row.containsKey("maxTokens")) payload.put("maxTokens", row.get("maxTokens"));
+                    if (row.containsKey("compactHints")) payload.put("compactHints", Boolean.TRUE.equals(row.get("compactHints")));
                     method = "POST";
                     path = "/api/v1/graphs/" + graph.value() + "/repo-map";
                 }
@@ -1607,26 +1610,36 @@ public final class McpToolDispatcher {
         if (graphsDir == null || !Files.isDirectory(graphsDir)) {
             return Optional.empty();
         }
-        Path latest = null;
+        String latestHex = null;
         long latestMtime = Long.MIN_VALUE;
-        try (var stream = Files.list(graphsDir)) {
-            for (Path p : stream.toList()) {
-                String name = p.getFileName().toString();
-                if (!name.endsWith(".graph.json") || !Files.isRegularFile(p)) continue;
-                String hex = name.substring(0, name.length() - ".graph.json".length());
-                if (hex.length() != 64 || !hex.matches("[0-9a-f]{64}")) continue;
-                long mtime = Files.getLastModifiedTime(p).toMillis();
-                if (mtime > latestMtime) {
-                    latestMtime = mtime;
-                    latest = p;
+        for (Path dir : List.of(graphsDir, graphsDir.resolve("merkle-v2"))) {
+            if (!Files.isDirectory(dir)) continue;
+            try (var stream = Files.list(dir)) {
+                for (Path p : stream.toList()) {
+                    if (!Files.isRegularFile(p)) continue;
+                    String hex = extractDigestHexFromGraphFile(p.getFileName().toString());
+                    if (hex == null) continue;
+                    long mtime = Files.getLastModifiedTime(p).toMillis();
+                    if (mtime > latestMtime) {
+                        latestMtime = mtime;
+                        latestHex = hex;
+                    }
                 }
             }
         }
-        if (latest == null) {
-            return Optional.empty();
+        return latestHex == null ? Optional.empty() : Optional.of("sha256:" + latestHex);
+    }
+
+    private static String extractDigestHexFromGraphFile(String name) {
+        for (String suffix : List.of(".graph.json", ".graph.bin", ".evogbin2.manifest", ".graph-manifest.bin")) {
+            if (name.endsWith(suffix)) {
+                String hex = name.substring(0, name.length() - suffix.length());
+                if (hex.length() == 64 && hex.matches("[0-9a-f]{64}")) {
+                    return hex;
+                }
+            }
         }
-        String name = latest.getFileName().toString();
-        return Optional.of("sha256:" + name.substring(0, 64));
+        return null;
     }
 
     // -------------------------------------------------------------------------

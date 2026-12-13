@@ -119,11 +119,12 @@
   }
   function digestChip(value) {
     const str = String(value ?? '');
-    if (!/^sha256:[0-9a-f]{16,}$/i.test(str)) return el('span', '', str);
+    const isDigest = M.isDigestLike ? M.isDigestLike(str) : /^sha256:[0-9a-f]{16,}$/i.test(str);
+    if (!isDigest) return el('span', '', str);
     const chip = btn(M.shortDigest(str), async () => {
       try { await navigator.clipboard.writeText(str); chip.textContent = 'Copied!'; setTimeout(() => { chip.textContent = M.shortDigest(str); }, 1200); } catch (_) { }
     }, 'digest-chip');
-    chip.title = str + ' (Click to copy full SHA-256 digest)';
+    chip.title = str + ' (Click to copy full identifier)';
     return chip;
   }
   async function resolveLabels(identities, env) {
@@ -388,8 +389,9 @@
     $('analyze').classList.toggle('is-busy', Boolean(busy));
     $('analyze').setAttribute('aria-busy', String(Boolean(busy)));
     $('analyze').textContent = state.retry && !state.submitting ? 'Retry submission' : busy ? 'Running…' : 'Run analysis';
-    $('disconnect-repo').hidden = viewerReadOnly || !state.connections.some(connection => connection.setup === state.setup);
-    $('disconnect-repo').disabled = Boolean(busy) || viewerReadOnly;
+    const demoProtected = Boolean(state.capabilities?.protectConnectedRepositories) && !window.EvoGitHubAuth?.isAdmin?.();
+    $('disconnect-repo').hidden = viewerReadOnly || demoProtected || !state.connections.some(connection => connection.setup === state.setup);
+    $('disconnect-repo').disabled = Boolean(busy) || viewerReadOnly || demoProtected;
     const resumeBtn = $('resume-job');
     if (resumeBtn) {
       const canResume = Boolean(state.job && ['FAILED', 'CANCELLED', 'TIMED_OUT'].includes(state.job.state) && !busy && !viewerReadOnly);
@@ -550,6 +552,20 @@
       if (!state.setup && state.setups.some(setup => setup.id === saved)) await selectRepo(saved);
       else if (!state.setup && state.setups.some(setup => setup.id === 'local')) await selectRepo('local');
       else if (!state.setup && state.setups.length === 1) await selectRepo(state.setups[0].id);
+      else if (!state.setup && isOnlineOnlyMode() && state.setups.length > 1) {
+        const scoreSetup = s => {
+          const j = state.jobs.find(job => job.setup === s.id && job.result?.graph) || state.jobs.find(job => job.setup === s.id);
+          if (!j) return -1;
+          let rank = j.result?.graph ? 10 : 0;
+          if (String(j.mode || '').toUpperCase() === 'FULL') rank += 4;
+          if (j.state === 'SUCCEEDED') rank += 3;
+          else if (j.state === 'PARTIAL') rank += 2;
+          return rank;
+        };
+        const preferred = [...state.setups].sort((a, b) => scoreSetup(b) - scoreSetup(a))[0];
+        if (preferred && scoreSetup(preferred) >= 10) await selectRepo(preferred.id);
+        else { showRepositoryPrompt(); renderSidebar(); }
+      }
       else {
         if (!state.setup) showRepositoryPrompt();
         renderSidebar();
@@ -2346,6 +2362,30 @@
     try {
       const page = typeof loader === 'function' ? await loader(controller.signal, cursor) : loader; if (controller.signal.aborted) return;
       const value = page?.items && previousItems.length ? { ...page, items: [...previousItems, ...page.items] } : page;
+      if (contextEnv && value && typeof value === 'object') {
+        const idsToResolve = [];
+        const pushId = x => {
+          if (typeof x === 'string' && /^(?:entity|infra-component):sha256:/i.test(x) && !state.labels.has(x)) {
+            idsToResolve.push(x);
+          }
+        };
+        pushId(value.source);
+        pushId(value.target);
+        if (Array.isArray(value.targets)) value.targets.forEach(pushId);
+        if (Array.isArray(value.bundle?.path)) value.bundle.path.forEach(pushId);
+        if (Array.isArray(value.path)) value.path.forEach(pushId);
+        if (Array.isArray(value.items)) {
+          for (const it of value.items.slice(0, 10)) {
+            pushId(it?.source);
+            if (Array.isArray(it?.targets)) it.targets.forEach(pushId);
+            if (Array.isArray(it?.vertices)) it.vertices.forEach(pushId);
+          }
+        }
+        if (idsToResolve.length) {
+          await resolveLabels(idsToResolve.slice(0, 16), { ...contextEnv, signal: controller.signal }).catch(() => {});
+          if (controller.signal.aborted) return;
+        }
+      }
       state.details = value; const body = $('inspector-body'); body.replaceChildren();
       const finish = () => {
         if (actions.length) body.append(append(el('div', 'detail-actions'), ...actions.map(action => btn(action.label, action.run, action.primary ? 'button primary' : 'button subtle'))));
@@ -2356,8 +2396,11 @@
       const fields = el('dl', 'data-fields');
       for (const [key, val] of Object.entries(value || {})) if (val != null && typeof val !== 'object' && (includeTechnical || !technicalField(key, val)) && !['query', 'identity', 'id', 'setup', 'graph', 'snapshot', 'acquisition', 'sourceReport', 'continuation'].includes(key)) {
         const dd = el('dd');
-        if (typeof val === 'string' && /^sha256:[0-9a-f]{16,}$/i.test(val)) dd.append(digestChip(val));
-        else dd.textContent = String(val);
+        const resolved = typeof val === 'string' && (['source', 'target'].includes(key) || M.isDigestLike?.(val))
+          ? (state.labels.get(val) || val)
+          : val;
+        if (typeof resolved === 'string' && (M.isDigestLike ? M.isDigestLike(resolved) : /^sha256:[0-9a-f]{16,}$/i.test(resolved))) dd.append(digestChip(resolved));
+        else dd.textContent = String(resolved);
         append(fields, append(el('div', 'data-field'), el('dt', '', humanFieldLabel(key)), dd));
       }
       body.append(fields);
@@ -2413,9 +2456,11 @@
     for (const [key, val] of Object.entries(value)) {
       if (val == null || (!includeTechnical && technicalField(key, val)) || objectsOnly && typeof val !== 'object') continue;
       if (typeof val !== 'object') {
-        const resolved = ['source', 'target'].includes(key) ? state.labels.get(val) || val : val;
+        const resolved = typeof val === 'string' && (['source', 'target'].includes(key) || M.isDigestLike?.(val))
+          ? (state.labels.get(val) || val)
+          : val;
         const dd = el('dd');
-        if (typeof resolved === 'string' && /^sha256:[0-9a-f]{16,}$/i.test(resolved)) dd.append(digestChip(resolved));
+        if (typeof resolved === 'string' && (M.isDigestLike ? M.isDigestLike(resolved) : /^sha256:[0-9a-f]{16,}$/i.test(resolved))) dd.append(digestChip(resolved));
         else dd.textContent = String(resolved);
         append(fields, append(el('div', 'data-field'), el('dt', '', humanFieldLabel(key)), dd));
       } else if (depth < 3 && Object.keys(val).length) {
@@ -3137,19 +3182,40 @@
         for (const sub of dim.subMetrics || []) {
           const sCard = el('article', 'evo-submetric-card');
           const subScore = sub.score != null ? Number(sub.score).toFixed(1) + ' / 100' : (sub.status === 'NOT_APPLICABLE' ? 'N/A' : 'Withheld');
-          const rawStr = sub.rawValue != null ? `${sub.rawValue}${sub.unit ? ' ' + sub.unit : ''}` : '—';
+          const rawStr = M.formatSubMetricRaw
+            ? M.formatSubMetricRaw(sub.rawValue, sub.unit)
+            : (sub.rawValue != null ? `${sub.rawValue}${sub.unit ? ' ' + sub.unit : ''}` : '—');
           sCard.append(
             append(el('div', 'evo-submetric-head'),
               el('span', 'evo-submetric-title', sub.displayName || sub.id),
               el('span', 'evo-submetric-val', `${rawStr} · ${subScore}`))
           );
-          if (sub.explanation) sCard.append(el('p', 'small muted', sub.explanation));
+          if (sub.explanation) sCard.append(el('p', 'small muted', M.humanizeProse ? M.humanizeProse(sub.explanation) : sub.explanation));
           if (sub.remediationHint) sCard.append(el('p', 'small', 'Tip: ' + sub.remediationHint));
           if (Array.isArray(sub.witnesses) && sub.witnesses.length) {
             const wList = el('div', 'evo-witness-list');
             for (const w of sub.witnesses.slice(0, 6)) {
-              const chip = btn(w.label || M.shortDigest(w.identity), () => openWitness(w), 'evo-witness-chip');
-              chip.title = [w.kind, w.label, w.detail].filter(Boolean).join(' — ');
+              const rawLbl = w.label;
+              let cleanLbl = rawLbl && !(M.isDigestLike?.(rawLbl) || String(rawLbl).includes('sha256:'))
+                ? String(rawLbl)
+                : (state.labels.get(w.identity) || M.shortDigest(rawLbl || w.identity));
+              const tupleMatch = cleanLbl.match(/^\[.*"([A-Za-z_][A-Za-z0-9_$]*)"\](.*)$/);
+              if (tupleMatch) {
+                cleanLbl = tupleMatch[1] + tupleMatch[2];
+              }
+              const clsMatch = cleanLbl.match(/\b(?:class|interface|enum|record)\s+([A-Za-z_][A-Za-z0-9_$]*)/);
+              if (clsMatch && (cleanLbl.includes('{') || cleanLbl.includes('@'))) {
+                const tailDot = cleanLbl.lastIndexOf('.');
+                const suffix = tailDot > cleanLbl.indexOf('{') ? cleanLbl.slice(tailDot) : '';
+                cleanLbl = clsMatch[1] + suffix;
+              } else if (cleanLbl.includes('@') && /\s/.test(cleanLbl)) {
+                const tailDot = cleanLbl.lastIndexOf('.');
+                if (tailDot >= 0 && tailDot + 1 < cleanLbl.length) {
+                  cleanLbl = cleanLbl.slice(tailDot + 1);
+                }
+              }
+              const chip = btn(cleanLbl, () => openWitness(w), 'evo-witness-chip');
+              chip.title = [w.kind, cleanLbl, w.detail].filter(Boolean).join(' — ');
               wList.append(chip);
             }
             sCard.append(wList);
@@ -3386,7 +3452,7 @@
       loadToolAsset('link', '/community-advisory.css?v=20261201b'),
       loadToolAsset('script', '/community-advisory.js?v=20261201b'),
       loadToolAsset('script', '/webgl-graph-engine.js?v=20261201b')
-    ]).then(() => loadToolAsset('script', '/graph-canvas.js?v=20261201b'))
+    ]).then(() => loadToolAsset('script', '/graph-canvas.js?v=20261204c'))
       .catch(error => { graphAssets = null; throw error; });
     return graphAssets;
   }
@@ -4040,7 +4106,7 @@
     },
     async spring(env) {
       const node = card('Spring Architecture & Configuration Space', 'Inspect detected Spring beans, injection points, HTTP endpoints, registration decisions, and symbolic configuration conditions.');
-      const springContexts = state.contexts.filter(c => c.identity.startsWith('spring-context:') || state.contextKinds?.get(c.identity) === 'spring.context');
+      const springContexts = state.contexts.filter(c => c.identity.startsWith('spring-context:') || c.family === 'spring.context' || state.contextKinds?.get(c.identity) === 'spring.context');
       const initialCtx = M.findPreferredSpringContext
         ? M.findPreferredSpringContext(state.contexts, env.context, state.contextKinds)
         : (springContexts[0]?.identity || env.context);
@@ -4058,7 +4124,10 @@
       const pills = el('div', 'chip-bar');
       const syncPills = () => { [...pills.children].forEach(c => c.classList.toggle('active', c.dataset.cat === select.value)); };
       for (const [value, title] of categories) {
-        const chip = btn(title, () => { select.value = value; syncPills(); return load(); }, 'chip' + (value === 'components' ? ' active' : ''));
+        const chip = btn(title, () => {
+          select.value = value;
+          select.dispatchEvent(new Event('change', { bubbles: true }));
+        }, 'chip' + (value === 'components' ? ' active' : ''));
         chip.dataset.cat = value;
         pills.append(chip);
       }
@@ -4111,19 +4180,38 @@
         try {
           const queryCtx = ctxSelect ? ctxSelect.value : activeCtx;
           void loadPlainDiagnostics(queryCtx, current);
-          await pagedList(target, env, cursor => env.query(
-            category === 'configurations' ? 'configurations' : 'spring',
-            category === 'configurations' ? {} : {
-              kinds: category === 'endpoints'
-                ? ['ENDPOINT']
-                : category === 'registration'
-                  ? ['REGISTRATION_EVENT', 'REGISTRATION_TRANSITION']
-                  : ['BEAN_PRODUCER', 'BEAN_DEFINITION_CANDIDATE', 'INJECTION_POINT', 'INJECTION_USE']
-            },
-            { size: 50, ...(cursor ? { cursor } : {}) },
-            { context: queryCtx }
-          ), item => row(item, () => inspectEntity(item, { ...env, context: queryCtx, request: M.request(queryCtx) })),
-            'No Spring evidence available in this context', 'Select a Spring module context.');
+          const findJavaEndpointCtx = () => {
+            const springMeta = contextRecord(queryCtx);
+            const analysisList = state.contexts.filter(c => c.identity.startsWith('analysis:') || state.contextKinds?.get(c.identity) === 'analysis.manifest');
+            if (springMeta?.modulePath) {
+              const matched = analysisList.find(c => c.modulePath === springMeta.modulePath);
+              if (matched) return matched.identity;
+            }
+            const defCtx = defaultDependencyContext(env);
+            if (defCtx && defCtx !== queryCtx && defCtx !== env.snapshot) return defCtx;
+            return analysisList[0]?.identity || null;
+          };
+          await pagedList(target, env, async cursor => {
+            if (category === 'configurations') {
+              return env.query('configurations', {}, { size: 50, ...(cursor ? { cursor } : {}) }, { context: queryCtx });
+            }
+            const kinds = category === 'endpoints'
+              ? ['ENDPOINT']
+              : category === 'registration'
+                ? ['REGISTRATION_EVENT', 'REGISTRATION_TRANSITION']
+                : ['BEAN_PRODUCER', 'BEAN_DEFINITION_CANDIDATE', 'INJECTION_POINT', 'INJECTION_USE'];
+            const res = await env.query('spring', { kinds }, { size: 50, ...(cursor ? { cursor } : {}) }, { context: queryCtx });
+            if (category === 'endpoints' && !cursor && (!res.items || !res.items.length)) {
+              const fallbackJava = findJavaEndpointCtx();
+              if (fallbackJava && fallbackJava !== queryCtx) {
+                const alt = await env.query('spring', { kinds: ['ENDPOINT'] }, { size: 50 }, { context: fallbackJava }).catch(() => null);
+                if (alt && Array.isArray(alt.items) && alt.items.length) return alt;
+              }
+            }
+            return res;
+          }, item => row(item, () => inspectEntity(item, { ...env, context: queryCtx, request: M.request(queryCtx) })),
+            category === 'endpoints' ? 'No HTTP endpoints detected in this context' : 'No Spring evidence available in this context',
+            category === 'endpoints' ? 'Switch to a Java web module context or check Connections for gateway and polyglot routes.' : 'Select a Spring module context.');
           if (!env.signal.aborted && current === version) results.replaceChildren(target);
         } catch (error) { if (!env.signal.aborted && current === version) results.replaceChildren(empty('Spring evidence unavailable', error.message), btn('Retry', load)); }
       }
@@ -4202,8 +4290,17 @@
         ? (['TYPE', 'PACKAGE', 'MODULE'].includes(subject.kind) ? subject.kind : 'ENTITY')
         : (env.springContext ? 'SPRING_COMPONENT' : (env.contextFamily === 'snapshot' ? 'ENTITY' : 'TYPE'));
       const scope = selectControl('Metric scope', [['TYPE', 'Classes'], ['PACKAGE', 'Packages'], ['MODULE', 'Modules'], ['SPRING_COMPONENT', 'Spring components'], ['ENTITY', 'All entities']], defaultMetricScope);
-      const subjectLabel = el('p', 'small muted', subject ? 'Selected subject: ' + M.label(subject) : 'Subject: the complete selected analysis context. Choose an entity’s Metric details to drill down.'); metricCard.append(subjectLabel);
-      let selectedSubject = subject?.identity || env.context, version = 0;
+      const fallbackMetricCtx = env.context === env.snapshot && defaultDependencyContext(env) !== env.snapshot
+        ? defaultDependencyContext(env)
+        : null;
+      const effectiveBaseSubject = fallbackMetricCtx || env.context;
+      const subjectLabel = el('p', 'small muted', subject
+        ? 'Selected subject: ' + M.label(subject)
+        : (fallbackMetricCtx
+          ? 'Subject: ' + (state.contextLabels?.get(fallbackMetricCtx) || 'Primary module context')
+          : 'Subject: the complete selected analysis context. Choose an entity’s Metric details to drill down.'));
+      metricCard.append(subjectLabel);
+      let selectedSubject = subject?.identity || effectiveBaseSubject, version = 0;
       const toolbar = append(el('div', 'toolbar'), field('Metric', metric), field('Scope', scope)), definition = el('div'), result = el('div'); metricCard.append(toolbar, definition, result);
       async function evaluate() {
         const current = ++version; result.replaceChildren(empty('Reading metric…', 'Computing the bounded metric in the canonical service.'));
@@ -4211,9 +4308,12 @@
           const spec = await env.query('metric-definition', { metric: metric.value }); if (env.signal.aborted || current !== version) return;
           const entry = spec.items[0]; if (entry) {
             for (const option of scope.options) option.disabled = !entry.scopes.includes(option.value);
-            if (!entry.scopes.includes(scope.value)) { scope.value = [...scope.options].find(option => !option.disabled).value; selectedSubject = env.context; subjectLabel.textContent = 'Using the selected context at a scope supported by this metric.'; }
+            if (!entry.scopes.includes(scope.value)) { scope.value = [...scope.options].find(option => !option.disabled).value; selectedSubject = effectiveBaseSubject; subjectLabel.textContent = 'Using the selected context at a scope supported by this metric.'; }
           }
-          const value = await env.query('metric', { metric: metric.value, subject: selectedSubject }, undefined, { scope: scope.value, relationshipKinds: relationshipKinds(scope.value) }); if (env.signal.aborted || current !== version) return;
+          const queryCtxOverride = selectedSubject !== env.context && state.contexts.some(c => c.identity === selectedSubject)
+            ? { context: selectedSubject }
+            : {};
+          const value = await env.query('metric', { metric: metric.value, subject: selectedSubject }, undefined, { scope: scope.value, relationshipKinds: relationshipKinds(scope.value), ...queryCtxOverride }); if (env.signal.aborted || current !== version) return;
           const data = value.items[0]; definition.replaceChildren(); if (entry) definition.append(el('p', 'muted', entry.meaning));
           result.replaceChildren(); if (!data) { result.append(empty('Metric unavailable', 'The metric could not be computed for this context.')); return; }
           result.append(append(el('div', 'metric-result'), el('strong', 'metric-value', data.value == null ? 'Unavailable' : data.value.amount + ' ' + data.value.unit)));
@@ -4336,7 +4436,14 @@
           };
           const countLabel = item.targets.length + (item.targets.length === 1 ? ' recorded target' : ' recorded targets');
           const rowBtn = append(btn('', () => inspect(kindTitle, candidate ? 'CANDIDATE CONNECTION' : 'CAPTURED CONNECTION',
-            { kind: item.kind, targetState: item.targetState, source: item.source, targets: item.targets, evidence: item.evidence },
+            async signal => {
+              const ids = [item.source, ...(item.targets || [])].filter(Boolean);
+              if (ids.length) {
+                const snapCtx = env.snapshot || env.context;
+                await resolveLabels(ids, { ...env, context: snapCtx, request: M.request(snapCtx), signal }).catch(() => {});
+              }
+              return { kind: item.kind, targetState: item.targetState, source: item.source, targets: item.targets, evidence: item.evidence };
+            },
             (item.evidence ?? []).slice(0, 8).map((reference, index) => ({
               label: 'Open evidence ' + (index + 1),
               run: () => inspect('Connection evidence', 'SOURCE EVIDENCE', signal =>

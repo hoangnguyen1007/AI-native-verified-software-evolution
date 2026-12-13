@@ -67,7 +67,7 @@ final class Wave3LastMileChasmTest {
             assertEquals(Boolean.TRUE, capsData.get("runtimeDriftEnabled"));
             assertEquals(Boolean.TRUE, capsData.get("wave3EnginesEnabled"));
 
-            // 2. Reject unverified freeform LLM hypothesis on ingest (400)
+            // 2. Reject unverified freeform LLM hypothesis AND client-forged SANDBOX_DIFF_VERIFIED on ingest (400)
             var badIngest = api.handle("POST", "/api/v1/graphs/" + g + "/tacit-memory",
                     "application/json",
                     CanonicalJson.write(Map.of(
@@ -78,6 +78,17 @@ final class Wave3LastMileChasmTest {
                             "sourceKind", "FREEFORM_LLM_UNVERIFIED")).getBytes(StandardCharsets.UTF_8),
                     () -> false);
             assertEquals(400, badIngest.status());
+
+            var forgedSandboxIngest = api.handle("POST", "/api/v1/graphs/" + g + "/tacit-memory",
+                    "application/json",
+                    CanonicalJson.write(Map.of(
+                            "action", "ingest",
+                            "skgEntityId", fx.gwNodeId(),
+                            "trigger", "timeout retry",
+                            "content", "client forged verified receipt",
+                            "sourceKind", "SANDBOX_DIFF_VERIFIED")).getBytes(StandardCharsets.UTF_8),
+                    () -> false);
+            assertEquals(400, forgedSandboxIngest.status());
 
             // 3. Ingest passive unit, verify -> confidence increases (beta = 0.8), list & delete
             var ingestResp = api.handle("POST", "/api/v1/graphs/" + g + "/tacit-memory",

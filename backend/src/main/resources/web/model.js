@@ -144,9 +144,50 @@
     GITHUB_SETUP_REQUIRED: 'Connect a GitHub App or save OAuth credentials in Workspace Settings first.',
     LOCAL_CHECKOUT_DISABLED_IN_MULTI_USER: 'Local host filesystem paths are disabled in multi-user mode. Connect a GitHub repository instead.',
     INTERRUPTED_ON_RESTART: 'The server restarted while this repair verification job was in flight. Inspect persisted rounds/events and re-run verification.',
-    SERVER_RESTARTED_IN_FLIGHT: 'The server restarted while this repair verification job was in flight. Inspect persisted rounds/events and re-run verification.'
+    SERVER_RESTARTED_IN_FLIGHT: 'The server restarted while this repair verification job was in flight. Inspect persisted rounds/events and re-run verification.',
+    DEMO_REPO_PROTECTED: 'Disconnecting pre-loaded demo repositories is disabled on this public server.'
   })[code] || `The request could not be completed (${code || 'connection unavailable'}).`;
-  const shortDigest = value => typeof value === 'string' && /^sha256:[0-9a-f]{16,}$/i.test(value) ? '#' + value.slice(7, 15) : String(value ?? '');
+  const isDigestLike = value => {
+    if (typeof value !== 'string') return false;
+    const s = value.trim();
+    return /^(?:[a-z][a-z0-9._-]*:)?sha256:[0-9a-f]{16,}$/i.test(s)
+      || /(?:^|\.)(?:[a-z][a-z0-9._-]*:)?sha256:[0-9a-f]{16,}/i.test(s);
+  };
+  const shortDigest = value => {
+    if (typeof value !== 'string') return String(value ?? '');
+    const s = value.trim();
+    const bare = /^sha256:([0-9a-f]{16,})$/i.exec(s);
+    if (bare) return '#' + bare[1].slice(0, 8);
+    if (/(?:[a-z][a-z0-9._-]*:)?sha256:[0-9a-f]{16,}/i.test(s)) {
+      return s
+        .replace(/\.?(?:[a-z][a-z0-9._-]*:)?sha256:([0-9a-f]{16,})/gi, (_, hex, offset) =>
+          (offset > 0 && s[offset] === '.' ? '.' : '') + '#' + hex.slice(0, 8))
+        .replace(/^\./, '');
+    }
+    return String(value ?? '');
+  };
+  const formatSubMetricRaw = (rawValue, unit) => {
+    if (rawValue == null || rawValue === '') return '—';
+    const num = Number(rawValue);
+    if (!Number.isFinite(num)) return `${rawValue}${unit ? ' ' + unit : ''}`;
+    if (unit === 'ratio' && num >= 0 && num <= 1) {
+      const pct = Number((num * 100).toFixed(1));
+      return `${pct}%`;
+    }
+    const plain = Number.isInteger(num) ? String(num) : String(Number(num.toFixed(4)));
+    return unit ? `${plain} ${unit}` : plain;
+  };
+  const humanizeProse = text => {
+    if (text == null) return '';
+    return String(text)
+      .replace(/\b1E\+2(?:\.0+)?%/gi, '100%')
+      .replace(/\[STATIC_CANDIDATE\]/g, '(static candidate)')
+      .replace(/\bCALLS_SERVICE\b/g, 'service call')
+      .replace(/\bINVOKES_RPC\b/g, 'RPC call')
+      .replace(/\bPUBLISHES_EVENT\b/g, 'event flow')
+      .replace(/\bGATEWAY_ROUTE\b/g, 'gateway route')
+      .replace(/\bSOURCE_DOCUMENT\b/g, 'source file');
+  };
   const reasonCatalog = {
     SYNTAX_FAST_SEMANTIC_SKIPPED: ['Detailed code checks were skipped', 'This run read the source and configuration for a quick map.', 'Choose Deep analysis in Options and run analysis again to check more of the code.'],
     TOPOLOGY_FAST_SEMANTIC_SKIPPED: ['Detailed code checks were skipped', 'This run mapped structure from source and configuration.', 'Choose Deep analysis in Options and run analysis again to check more of the code.'],
@@ -179,7 +220,15 @@
     HTTP_URI_NO_CANDIDATE: ['No matching HTTP endpoint found', 'An outbound HTTP call target had no matching controller route within this snapshot.', 'Check if the target service lives in another module/repository or uses an external API.'],
     GRPC_ROUTING_EVIDENCE_MISSING: ['gRPC routing evidence missing', 'A gRPC client stub or server binding could not be matched to a service descriptor.', 'Verify generated gRPC service bases and client channel bindings are captured.'],
     JAVA_COMPATIBILITY_WORKER_REQUIRED: ['Java compatibility worker required', 'Target JDK toolchain version differs from the host analyzer runtime.', 'Run with a compatible isolated JDK toolchain worker.'],
-    DYNAMIC_BUILD_LOGIC: ['Dynamic build script logic', 'Imperative Groovy/Kotlin DSL loops or closures in the build script could not be statically evaluated.', 'Capture the effective build model via an isolated worker for exact source roots and dependencies.']
+    DYNAMIC_BUILD_LOGIC: ['Dynamic build script logic', 'Imperative Groovy/Kotlin DSL loops or closures in the build script could not be statically evaluated.', 'Capture the effective build model via an isolated worker for exact source roots and dependencies.'],
+    CATEGORY_PARTIAL: ['Partial mechanism coverage', 'One or more framework or polyglot detectors found structures that could not be closed without missing dependency or build metadata.', 'Check the referenced source file and dependency cache to complete resolution.'],
+    UPSTREAM_CAPABILITY_GAP: ['Inherited upstream limitation', 'This query inherits a gap recorded during acquisition or semantic extraction so incomplete data is not hidden.', 'Inspect the gap record in Analysis Limits to see which source or dependency input was incomplete.'],
+    VERSION_FRAGMENT_NOT_VALIDATED: ['Framework version not validated', 'Spring Boot auto-configuration or condition semantics for this fragment could not be verified against pinned framework jars.', 'Supply the matching Spring Boot dependency artifacts in the Maven/Gradle cache.'],
+    CLASSPATH_RESOLUTION_REQUIRED: ['Classpath resolution required', 'Some framework or library types could not be bound without compiled dependency jars.', 'Prepare dependencies (--prepare-dependencies) or provide matching Maven/Gradle repository artifacts.'],
+    DISCOVERY_EVIDENCE_REQUIRED: ['Bean discovery evidence incomplete', 'Component-scan or bean registration obligations could not be closed from passive source and build inputs alone.', 'Inspect @ComponentScan / auto-configuration imports or run with complete classpath artifacts.'],
+    ENDPOINT_COVERAGE_UNAVAILABLE: ['Endpoint coverage unavailable', 'No HTTP endpoint declarations were verified within the selected Spring or module context.', 'Check the Java module context or Connections view for gateway and polyglot routes.'],
+    POPULATION_METADATA_UNAVAILABLE: ['Incomplete module/source-set metadata', 'Some entities lacked explicit module or source-set metadata under passive inspection.', 'Inspect build descriptors or run a FULL analysis to enrich partition metadata.'],
+    ANNOTATION_METADATA_UNSUPPORTED: ['Annotation metadata unsupported', 'An annotation attribute or meta-annotation used syntax outside the static Spring condition grammar.', 'Review the annotated bean declaration directly in source.']
   };
   const humanReason = code => {
     const raw = String(code || 'UNKNOWN_GAP').toUpperCase();
@@ -1420,7 +1469,7 @@
     return clean.charAt(0).toUpperCase() + clean.slice(1);
   };
 
-  const model = {terminal, label, formatScoreReason, safeRandomId, pageInfo, request, assessment, reviewSummary, summaryCards, scoreEvidence, apiError, inputProblemMessage, realizationRequest, compareEdges, completePage, shortDigest, humanReason, summarizeGaps, policyTemplates, parseCitations, classifySseToolEvent, buildImpactQuery, rankApplicableRecipes, classifyGapObligation, formatContextOption, selectDefaultContext, findPreferredSpringContext, shouldAutoExpandRunLog, jobProgress, formatHealthRange, confidenceBadge, v2DimensionTone, v2OverallTone, subMetricPosition, isPreliminaryTier, truthTierInfo, formatEtaDuration, formatThroughput, summarizeIncremental, buildCompareHash, parseToolHash, parseRepositoryInput, parseUnifiedDiffFiles, summarizePatch, formatScoreV2Delta, repairTrustMeta, behavioralVerdictMeta, springPreservationMeta, evaluateConfirmationGate, metricPlainHelp, explainMetric, gapRemediationActions, pipelineStageSummary, isSafeHttpUrl, buildGitHubPermalink, matchCodeownersForPath, formatQualityGateBadge, formatRateLimit, formatRelativeTime, formatPlainSpringCondition, sanitizeAvatarMonogram};
+  const model = {terminal, label, formatScoreReason, safeRandomId, pageInfo, request, assessment, reviewSummary, summaryCards, scoreEvidence, apiError, inputProblemMessage, realizationRequest, compareEdges, completePage, shortDigest, isDigestLike, formatSubMetricRaw, humanizeProse, humanReason, summarizeGaps, policyTemplates, parseCitations, classifySseToolEvent, buildImpactQuery, rankApplicableRecipes, classifyGapObligation, formatContextOption, selectDefaultContext, findPreferredSpringContext, shouldAutoExpandRunLog, jobProgress, formatHealthRange, confidenceBadge, v2DimensionTone, v2OverallTone, subMetricPosition, isPreliminaryTier, truthTierInfo, formatEtaDuration, formatThroughput, summarizeIncremental, buildCompareHash, parseToolHash, parseRepositoryInput, parseUnifiedDiffFiles, summarizePatch, formatScoreV2Delta, repairTrustMeta, behavioralVerdictMeta, springPreservationMeta, evaluateConfirmationGate, metricPlainHelp, explainMetric, gapRemediationActions, pipelineStageSummary, isSafeHttpUrl, buildGitHubPermalink, matchCodeownersForPath, formatQualityGateBadge, formatRateLimit, formatRelativeTime, formatPlainSpringCondition, sanitizeAvatarMonogram};
   if (typeof module !== 'undefined') module.exports = model;
   else root.EvoModel = model;
 })(globalThis);

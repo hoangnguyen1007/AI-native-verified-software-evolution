@@ -1681,10 +1681,12 @@ public final class BytecodeAutoConfigScanner {
         var reader = new ClassReader(classBytes);
         reader.accept(new ClassVisitor(Opcodes.ASM9) {
             private String currentInternalName;
+            private Map<String, List<SigTypeNode>> classFormalBounds = Map.of();
 
             @Override
             public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
                 this.currentInternalName = name;
+                this.classFormalBounds = extractClassFormalBounds(signature);
                 parsed.classFqn = name.replace('/', '.');
                 if (superName != null && !"java/lang/Object".equals(superName)) {
                     parsed.supertypes.add(superName.replace('/', '.'));
@@ -1869,7 +1871,7 @@ public final class BytecodeAutoConfigScanner {
                         var argTypes = Arrays.stream(Type.getArgumentTypes(descriptor))
                                 .map(Type::getClassName)
                                 .toList();
-                        var genericElemTypes = extractWrapperElementTypes(signature, argTypes);
+                        var genericElemTypes = extractWrapperElementTypes(classFormalBounds, signature, argTypes);
                         String returnFqn = Type.getReturnType(descriptor).getClassName();
                         parsed.beans.add(new ParsedBean(
                                 parsed.classFqn,
@@ -1913,7 +1915,7 @@ public final class BytecodeAutoConfigScanner {
                         evidence,
                         rb.scope(),
                         List.of(),
-                        List.of(),
+                        rb.supplierDependencies(),
                         List.of(SpringBeanRegistrarExtractor.BEAN_REGISTRAR_FQN)));
             }
         }
@@ -1996,19 +1998,90 @@ public final class BytecodeAutoConfigScanner {
         }
     }
 
+    static Map<String, List<SigTypeNode>> extractClassFormalBounds(String classSignature) {
+        if (classSignature == null || classSignature.isBlank() || classSignature.charAt(0) != '<') {
+            return Map.of();
+        }
+        try {
+            var formalBounds = new LinkedHashMap<String, List<SigTypeNode>>();
+            new SignatureReader(classSignature).accept(new SignatureVisitor(Opcodes.ASM9) {
+                private String currentTypeVar;
+                private boolean inFormalParams = true;
+
+                @Override
+                public void visitFormalTypeParameter(String name) {
+                    if (inFormalParams) {
+                        currentTypeVar = name;
+                    }
+                }
+
+                @Override
+                public SignatureVisitor visitClassBound() {
+                    if (!inFormalParams || currentTypeVar == null) {
+                        return super.visitClassBound();
+                    }
+                    var bound = new SigTypeNode();
+                    formalBounds.computeIfAbsent(currentTypeVar, k -> new ArrayList<>()).add(bound);
+                    return new SigTypeNodeBuilder(bound);
+                }
+
+                @Override
+                public SignatureVisitor visitInterfaceBound() {
+                    if (!inFormalParams || currentTypeVar == null) {
+                        return super.visitInterfaceBound();
+                    }
+                    var bound = new SigTypeNode();
+                    formalBounds.computeIfAbsent(currentTypeVar, k -> new ArrayList<>()).add(bound);
+                    return new SigTypeNodeBuilder(bound);
+                }
+
+                @Override
+                public SignatureVisitor visitSuperclass() {
+                    inFormalParams = false;
+                    currentTypeVar = null;
+                    return super.visitSuperclass();
+                }
+
+                @Override
+                public SignatureVisitor visitInterface() {
+                    inFormalParams = false;
+                    currentTypeVar = null;
+                    return super.visitInterface();
+                }
+            });
+            return formalBounds.isEmpty() ? Map.of() : Collections.unmodifiableMap(formalBounds);
+        } catch (RuntimeException malformed) {
+            return Map.of();
+        }
+    }
+
     static List<String> extractWrapperElementTypes(String methodSignature, List<String> erasedParamFqns) {
+        return extractWrapperElementTypes(Map.of(), methodSignature, erasedParamFqns);
+    }
+
+    static List<String> extractWrapperElementTypes(
+            Map<String, List<SigTypeNode>> classFormalBounds,
+            String methodSignature,
+            List<String> erasedParamFqns) {
         if (methodSignature == null || methodSignature.isBlank() || erasedParamFqns.isEmpty()) {
             return List.of();
         }
         try {
             var paramNodes = new ArrayList<SigTypeNode>();
-            var formalBounds = new HashMap<String, SigTypeNode>();
+            var formalBounds = new LinkedHashMap<String, List<SigTypeNode>>();
+            if (classFormalBounds != null && !classFormalBounds.isEmpty()) {
+                classFormalBounds.forEach((k, v) -> formalBounds.put(k, new ArrayList<>(v)));
+            }
+            var methodDeclaredVars = new HashSet<String>();
             new SignatureReader(methodSignature).accept(new SignatureVisitor(Opcodes.ASM9) {
                 private String currentTypeVar;
 
                 @Override
                 public void visitFormalTypeParameter(String name) {
                     currentTypeVar = name;
+                    if (methodDeclaredVars.add(name)) {
+                        formalBounds.put(name, new ArrayList<>());
+                    }
                 }
 
                 @Override
@@ -2017,7 +2090,7 @@ public final class BytecodeAutoConfigScanner {
                         return super.visitClassBound();
                     }
                     var bound = new SigTypeNode();
-                    formalBounds.putIfAbsent(currentTypeVar, bound);
+                    formalBounds.computeIfAbsent(currentTypeVar, k -> new ArrayList<>()).add(bound);
                     return new SigTypeNodeBuilder(bound);
                 }
 
@@ -2027,7 +2100,7 @@ public final class BytecodeAutoConfigScanner {
                         return super.visitInterfaceBound();
                     }
                     var bound = new SigTypeNode();
-                    formalBounds.put(currentTypeVar, bound);
+                    formalBounds.computeIfAbsent(currentTypeVar, k -> new ArrayList<>()).add(bound);
                     return new SigTypeNodeBuilder(bound);
                 }
 
@@ -2065,20 +2138,29 @@ public final class BytecodeAutoConfigScanner {
 
     private static String unwrapWrapperElementType(
             SigTypeNode node,
-            Map<String, SigTypeNode> formalBounds,
+            Map<String, List<SigTypeNode>> formalBounds,
             int depth) {
-        if (node == null || depth > 8 || node.unbounded || node.wildcard == '-') {
+        if (node == null || depth > 8 || node.unbounded) {
             return "";
         }
         if (node.arrayElement != null) {
             return unwrapWrapperElementType(node.arrayElement, formalBounds, depth + 1);
         }
         if (node.typeVarName != null) {
-            SigTypeNode bound = formalBounds.get(node.typeVarName);
-            if (bound == null || bound == node) {
+            List<SigTypeNode> bounds = formalBounds.get(node.typeVarName);
+            if (bounds == null || bounds.isEmpty()) {
                 return "";
             }
-            return unwrapWrapperElementType(bound, formalBounds, depth + 1);
+            for (SigTypeNode bound : bounds) {
+                if (bound == null || bound == node) {
+                    continue;
+                }
+                String resolved = unwrapWrapperElementType(bound, formalBounds, depth + 1);
+                if (!resolved.isEmpty()) {
+                    return resolved;
+                }
+            }
+            return "";
         }
         if (node.baseType != 0 || node.rawFqn == null || node.rawFqn.isBlank()) {
             return "";

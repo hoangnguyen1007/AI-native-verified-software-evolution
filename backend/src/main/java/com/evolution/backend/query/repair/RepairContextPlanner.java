@@ -722,7 +722,6 @@ public final class RepairContextPlanner {
                     continue;
                 }
                 if (edge.target().state() != KnowledgeGraph.TargetState.RESOLVED) {
-                    unknownEntities.add(edge.source());
                     continue;
                 }
                 String srcLabel = shortSymbol(nodeLabel.getOrDefault(edge.source(), edge.source()));

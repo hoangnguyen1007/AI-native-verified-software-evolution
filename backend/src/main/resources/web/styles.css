@@ -484,8 +484,12 @@ pre code {
   position: absolute;
   width: 1px;
   height: 1px;
+  padding: 0;
+  margin: -1px;
+  border: 0;
   overflow: hidden;
   clip: rect(0, 0, 0, 0);
+  clip-path: inset(50%);
   white-space: nowrap;
 }
 
@@ -9529,7 +9533,8 @@ dialog.command-palette::backdrop {
 }
 
 /* ── Lucian UX/UI Prompt #031 · MIT License (c) 2026 Seokwoooo · https://lucianlabs.dev/uxui-prompt/#031 ── */
-.workbench-page select.sr-only {
+.workbench-page select.sr-only,
+.workbench-page label.sr-only {
   position: absolute !important;
   width: 1px !important;
   min-width: 0 !important;

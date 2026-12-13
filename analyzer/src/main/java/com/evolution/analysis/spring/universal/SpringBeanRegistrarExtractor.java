@@ -15,6 +15,7 @@ import com.evolution.analysis.evidence.ProviderObservationReference;
 import com.evolution.analysis.spring.condition.ConditionEvidence;
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.Handle;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
@@ -54,7 +55,7 @@ public final class SpringBeanRegistrarExtractor {
     private static final Pattern REGISTER_METHOD_PATTERN = Pattern.compile(
             "void\\s+register\\s*\\(\\s*(?:org\\.springframework\\.beans\\.factory\\.)?BeanRegistry\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*,\\s*(?:org\\.springframework\\.core\\.env\\.)?Environment\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*\\)\\s*\\{");
     private static final Pattern CTX_BEAN_CLASS = Pattern.compile(
-            "\\.bean\\s*\\(\\s*([A-Za-z0-9_.$]+)\\.class\\s*\\)");
+            "\\.bean\\s*\\(\\s*([A-Za-z0-9_.$]+)\\.class\\b");
     private static final Pattern DELEGATE_NEW_PATTERN = Pattern.compile(
             "new\\s+([A-Za-z0-9_.$]+)\\s*\\(");
 
@@ -99,7 +100,7 @@ public final class SpringBeanRegistrarExtractor {
                     Objects.requireNonNull(artifact, "artifact"),
                     scope,
                     List.of(),
-                    List.of(),
+                    supplierDependencies,
                     List.of(BEAN_REGISTRAR_FQN));
         }
 
@@ -269,9 +270,12 @@ public final class SpringBeanRegistrarExtractor {
         var reader = new ClassReader(classBytes);
         var state = new BytecodeRegistrarState();
 
+        // Pass 1: Index synthetic lambda/helper methods so INVOKEDYNAMIC handles map cleanly to each registerBean call.
+        var helperMap = new HashMap<String, HelperMethodSummary>();
         reader.accept(new ClassVisitor(Opcodes.ASM9) {
             @Override
             public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+                state.internalName = name;
                 state.classFqn = name.replace('/', '.');
                 if (interfaces != null) {
                     for (String iface : interfaces) {
@@ -287,20 +291,70 @@ public final class SpringBeanRegistrarExtractor {
                 if (!state.implementsRegistrar) {
                     return null;
                 }
+                boolean isHelper = (access & Opcodes.ACC_SYNTHETIC) != 0
+                        || name.startsWith("lambda$")
+                        || name.contains("$lambda");
+                if (!isHelper) {
+                    return null;
+                }
+                String key = name + descriptor;
+                var summary = helperMap.computeIfAbsent(key, ignored -> new HelperMethodSummary());
+                return new MethodVisitor(Opcodes.ASM9) {
+                    final Deque<Object> constStack = new ArrayDeque<>();
+
+                    @Override
+                    public void visitLdcInsn(Object value) {
+                        if (value instanceof Type t && t.getSort() == Type.OBJECT) {
+                            constStack.push(t);
+                        }
+                    }
+
+                    @Override
+                    public void visitInvokeDynamicInsn(String indyName, String indyDesc, Handle bsm, Object... bsmArgs) {
+                        if (bsmArgs == null) return;
+                        for (Object arg : bsmArgs) {
+                            if (arg instanceof Handle h && state.internalName.equals(h.getOwner())) {
+                                summary.childHelperKeys.add(h.getName() + h.getDesc());
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String mName, String mDesc, boolean isInterface) {
+                        if ((BEAN_REGISTRY_INTERNAL + "$Spec").equals(owner)) {
+                            switch (mName) {
+                                case "primary" -> summary.primary = true;
+                                case "fallback" -> summary.fallback = true;
+                                case "lazyInit" -> summary.lazy = true;
+                                case "prototype" -> summary.scope = "prototype";
+                                default -> {}
+                            }
+                        } else if ((owner.contains("BeanRegistry$SupplierContext") || "bean".equals(mName))
+                                && !constStack.isEmpty() && constStack.peek() instanceof Type depType) {
+                            constStack.pop();
+                            summary.deps.add(depType.getClassName());
+                        }
+                    }
+                };
+            }
+        }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+
+        if (!state.implementsRegistrar) {
+            return ExtractionResult.empty();
+        }
+
+        // Pass 2: Walk register(...) tying each INVOKEDYNAMIC lambda handle strictly to its own registerBean call.
+        reader.accept(new ClassVisitor(Opcodes.ASM9) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
                 boolean isRegister = "register".equals(name)
                         && descriptor.contains(BEAN_REGISTRY_INTERNAL);
-                boolean isLambdaHelper = (access & Opcodes.ACC_SYNTHETIC) != 0 && name.startsWith("lambda$register");
-                if (!isRegister && !isLambdaHelper) {
+                if (!isRegister) {
                     return null;
                 }
                 return new MethodVisitor(Opcodes.ASM9) {
                     final Deque<Object> constStack = new ArrayDeque<>();
                     final List<BytecodeAutoConfigScanner.ConditionAnnotation> observedConds = new ArrayList<>();
-                    final Set<String> lambdaDeps = new LinkedHashSet<>();
-                    boolean specPrimary;
-                    boolean specFallback;
-                    boolean specLazy;
-                    String specScope = "singleton";
                     String lastNewType;
 
                     @Override
@@ -316,6 +370,16 @@ public final class SpringBeanRegistrarExtractor {
                             constStack.push(s);
                         } else if (value instanceof Type t && t.getSort() == Type.OBJECT) {
                             constStack.push(t);
+                        }
+                    }
+
+                    @Override
+                    public void visitInvokeDynamicInsn(String indyName, String indyDesc, Handle bsm, Object... bsmArgs) {
+                        if (bsmArgs == null) return;
+                        for (Object arg : bsmArgs) {
+                            if (arg instanceof Handle h && state.internalName.equals(h.getOwner())) {
+                                applyHelperTransitively(h.getName() + h.getDesc(), helperMap, state);
+                            }
                         }
                     }
 
@@ -372,17 +436,17 @@ public final class SpringBeanRegistrarExtractor {
                                             state.classFqn,
                                             bName,
                                             typeFqn,
-                                            state.pendingPrimary || specPrimary,
-                                            state.pendingFallback || specFallback,
-                                            state.pendingLazy || specLazy,
-                                            state.pendingScope != null ? state.pendingScope : specScope,
+                                            state.pendingPrimary,
+                                            state.pendingFallback,
+                                            state.pendingLazy,
+                                            state.pendingScope != null ? state.pendingScope : "singleton",
                                             List.copyOf(state.pendingSupplierDeps),
                                             List.copyOf(observedConds),
                                             jarLabel,
                                             1,
                                             TrustTier.COMPILER));
-                                    state.resetPendingSpec();
                                 }
+                                state.resetPendingSpec();
                             } else if ("registerAlias".equals(mName) && constStack.size() >= 2) {
                                 Object second = constStack.pop();
                                 Object first = constStack.pop();
@@ -400,34 +464,12 @@ public final class SpringBeanRegistrarExtractor {
                                     }
                                 }
                             }
-                        } else if (isLambdaHelper && "bean".equals(mName) && !constStack.isEmpty()
-                                && constStack.peek() instanceof Type depType) {
-                            constStack.pop();
-                            lambdaDeps.add(depType.getClassName());
-                        }
-                    }
-
-                    @Override
-                    public void visitEnd() {
-                        if (isLambdaHelper && !lambdaDeps.isEmpty() && !state.beans.isEmpty()) {
-                            // Attach lambda supplier dependencies discovered in synthetic helper to the last registered bean
-                            int lastIdx = state.beans.size() - 1;
-                            RegisteredBean last = state.beans.get(lastIdx);
-                            var merged = new LinkedHashSet<>(last.supplierDependencies());
-                            merged.addAll(lambdaDeps);
-                            state.beans.set(lastIdx, new RegisteredBean(
-                                    last.registrarClassFqn(), last.beanName(), last.beanTypeFqn(),
-                                    last.primary(), last.fallback(), last.lazy(), last.scope(),
-                                    List.copyOf(merged), last.conditions(), last.sourceFile(), last.line(), last.trustTier()));
                         }
                     }
                 };
             }
         }, ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
 
-        if (!state.implementsRegistrar) {
-            return ExtractionResult.empty();
-        }
         ContentDigest digest = ContentDigest.sha256Utf8(CanonicalJson.write(List.of(
                 PROVIDER.toString(),
                 jarDigest != null ? jarDigest.value() : jarLabel,
@@ -438,7 +480,38 @@ public final class SpringBeanRegistrarExtractor {
         return new ExtractionResult(digest, state.beans, state.aliases, state.delegated, List.of());
     }
 
+    private static void applyHelperTransitively(
+            String rootKey,
+            Map<String, HelperMethodSummary> helperMap,
+            BytecodeRegistrarState state) {
+        var visited = new HashSet<String>();
+        var queue = new ArrayDeque<String>();
+        queue.add(rootKey);
+        while (!queue.isEmpty()) {
+            String k = queue.poll();
+            if (!visited.add(k)) continue;
+            HelperMethodSummary summary = helperMap.get(k);
+            if (summary == null) continue;
+            if (summary.primary) state.pendingPrimary = true;
+            if (summary.fallback) state.pendingFallback = true;
+            if (summary.lazy) state.pendingLazy = true;
+            if (summary.scope != null) state.pendingScope = summary.scope;
+            state.pendingSupplierDeps.addAll(summary.deps);
+            queue.addAll(summary.childHelperKeys);
+        }
+    }
+
+    private static final class HelperMethodSummary {
+        final Set<String> deps = new LinkedHashSet<>();
+        final Set<String> childHelperKeys = new LinkedHashSet<>();
+        boolean primary;
+        boolean fallback;
+        boolean lazy;
+        String scope;
+    }
+
     private static final class BytecodeRegistrarState {
+        String internalName = "";
         String classFqn = "";
         boolean implementsRegistrar;
         final List<RegisteredBean> beans = new ArrayList<>();
@@ -586,9 +659,12 @@ public final class SpringBeanRegistrarExtractor {
             List<RegisteredBean> beans,
             List<BeanAlias> aliases,
             List<String> delegated) {
+        String normalizedStmt = stmt.replaceFirst(
+                "^(" + Pattern.quote(regVar) + ")\\s*\\.\\s*(registerBean|registerAlias|register)\\s*\\(",
+                "$1.$2(");
         String registerBeanPrefix = regVar + ".registerBean(";
-        if (stmt.startsWith(registerBeanPrefix) && stmt.endsWith(")")) {
-            String inner = stmt.substring(registerBeanPrefix.length(), stmt.length() - 1);
+        if (normalizedStmt.startsWith(registerBeanPrefix) && normalizedStmt.endsWith(")")) {
+            String inner = normalizedStmt.substring(registerBeanPrefix.length(), normalizedStmt.length() - 1);
             List<String> args = splitTopLevelArgs(inner);
             if (!args.isEmpty()) {
                 String explicitName = null;
@@ -630,8 +706,8 @@ public final class SpringBeanRegistrarExtractor {
         }
 
         String aliasPrefix = regVar + ".registerAlias(";
-        if (stmt.startsWith(aliasPrefix) && stmt.endsWith(")")) {
-            List<String> args = splitTopLevelArgs(stmt.substring(aliasPrefix.length(), stmt.length() - 1));
+        if (normalizedStmt.startsWith(aliasPrefix) && normalizedStmt.endsWith(")")) {
+            List<String> args = splitTopLevelArgs(normalizedStmt.substring(aliasPrefix.length(), normalizedStmt.length() - 1));
             if (args.size() == 2) {
                 aliases.add(new BeanAlias(registrarFqn, unquote(args.get(0)), unquote(args.get(1)), line));
             }
@@ -639,8 +715,8 @@ public final class SpringBeanRegistrarExtractor {
         }
 
         String delPrefix = regVar + ".register(";
-        if (stmt.startsWith(delPrefix) && stmt.endsWith(")")) {
-            String inner = stmt.substring(delPrefix.length(), stmt.length() - 1).strip();
+        if (normalizedStmt.startsWith(delPrefix) && normalizedStmt.endsWith(")")) {
+            String inner = normalizedStmt.substring(delPrefix.length(), normalizedStmt.length() - 1).strip();
             Matcher dm = DELEGATE_NEW_PATTERN.matcher(inner);
             if (dm.find()) {
                 delegated.add(resolveTypeFqn(dm.group(1), pkg, importsBySimple));
@@ -767,13 +843,26 @@ public final class SpringBeanRegistrarExtractor {
     }
 
     private static boolean implementsBeanRegistrar(String implClause) {
-        for (String part : implClause.split(",")) {
-            String clean = part.strip().replaceAll("<.*>", "");
+        String strippedGenerics = stripTopLevelAngleBrackets(implClause);
+        for (String part : strippedGenerics.split(",")) {
+            String clean = part.strip();
             if ("BeanRegistrar".equals(clean) || BEAN_REGISTRAR_FQN.equals(clean)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static String stripTopLevelAngleBrackets(String text) {
+        var sb = new StringBuilder(text.length());
+        int depth = 0;
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (c == '<') depth++;
+            else if (c == '>' && depth > 0) depth--;
+            else if (depth == 0) sb.append(c);
+        }
+        return sb.toString();
     }
 
     private static String resolveTypeFqn(String raw, String pkg, Map<String, String> importsBySimple) {
@@ -808,7 +897,7 @@ public final class SpringBeanRegistrarExtractor {
     private static List<String> splitTopLevelArgs(String text) {
         var out = new ArrayList<String>();
         int paren = 0, brace = 0, bracket = 0;
-        boolean inStr = false;
+        boolean inStr = false, inChar = false;
         int start = 0;
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
@@ -817,7 +906,13 @@ public final class SpringBeanRegistrarExtractor {
                 if (c == '"') inStr = false;
                 continue;
             }
+            if (inChar) {
+                if (c == '\\') { i++; continue; }
+                if (c == '\'') inChar = false;
+                continue;
+            }
             if (c == '"') { inStr = true; continue; }
+            if (c == '\'') { inChar = true; continue; }
             if (c == '(') paren++;
             else if (c == ')') paren--;
             else if (c == '{') brace++;
@@ -837,7 +932,7 @@ public final class SpringBeanRegistrarExtractor {
 
     private static int findStatementEnd(String text, int start) {
         int paren = 0, brace = 0, bracket = 0;
-        boolean inStr = false;
+        boolean inStr = false, inChar = false;
         for (int i = start; i < text.length(); i++) {
             char c = text.charAt(i);
             if (inStr) {
@@ -845,7 +940,13 @@ public final class SpringBeanRegistrarExtractor {
                 if (c == '"') inStr = false;
                 continue;
             }
+            if (inChar) {
+                if (c == '\\') { i++; continue; }
+                if (c == '\'') inChar = false;
+                continue;
+            }
             if (c == '"') { inStr = true; continue; }
+            if (c == '\'') { inChar = true; continue; }
             if (c == '(') paren++;
             else if (c == ')') paren--;
             else if (c == '{') brace++;
@@ -863,7 +964,7 @@ public final class SpringBeanRegistrarExtractor {
 
     private static int findMatchingBrace(String text, int openPos) {
         int depth = 0;
-        boolean inStr = false;
+        boolean inStr = false, inChar = false;
         for (int i = openPos; i < text.length(); i++) {
             char c = text.charAt(i);
             if (inStr) {
@@ -871,7 +972,13 @@ public final class SpringBeanRegistrarExtractor {
                 if (c == '"') inStr = false;
                 continue;
             }
+            if (inChar) {
+                if (c == '\\') { i++; continue; }
+                if (c == '\'') inChar = false;
+                continue;
+            }
             if (c == '"') { inStr = true; continue; }
+            if (c == '\'') { inChar = true; continue; }
             if (c == '{') depth++;
             else if (c == '}') {
                 depth--;
@@ -883,7 +990,7 @@ public final class SpringBeanRegistrarExtractor {
 
     private static int findMatchingParen(String text, int openPos) {
         int depth = 0;
-        boolean inStr = false;
+        boolean inStr = false, inChar = false;
         for (int i = openPos; i < text.length(); i++) {
             char c = text.charAt(i);
             if (inStr) {
@@ -891,7 +998,13 @@ public final class SpringBeanRegistrarExtractor {
                 if (c == '"') inStr = false;
                 continue;
             }
+            if (inChar) {
+                if (c == '\\') { i++; continue; }
+                if (c == '\'') inChar = false;
+                continue;
+            }
             if (c == '"') { inStr = true; continue; }
+            if (c == '\'') { inChar = true; continue; }
             if (c == '(') depth++;
             else if (c == ')') {
                 depth--;
@@ -924,7 +1037,7 @@ public final class SpringBeanRegistrarExtractor {
 
     private static String stripCommentsPreservingLines(String src) {
         var sb = new StringBuilder(src.length());
-        boolean inStr = false, inChar = false, inLineComment = false, inBlockComment = false;
+        boolean inStr = false, inTextBlock = false, inChar = false, inLineComment = false, inBlockComment = false;
         for (int i = 0; i < src.length(); i++) {
             char c = src.charAt(i);
             char next = (i + 1 < src.length()) ? src.charAt(i + 1) : '\0';
@@ -934,6 +1047,13 @@ public final class SpringBeanRegistrarExtractor {
             } else if (inBlockComment) {
                 if (c == '*' && next == '/') { inBlockComment = false; sb.append("  "); i++; }
                 else sb.append(c == '\n' ? '\n' : ' ');
+            } else if (inTextBlock) {
+                if (c == '\\' && i + 1 < src.length()) { sb.append(' ').append(' '); i++; }
+                else if (c == '"' && i + 2 < src.length() && src.charAt(i + 1) == '"' && src.charAt(i + 2) == '"') {
+                    inTextBlock = false; sb.append("\"\"\""); i += 2;
+                } else {
+                    sb.append(c == '\n' ? '\n' : ' ');
+                }
             } else if (inStr) {
                 sb.append(c);
                 if (c == '\\' && i + 1 < src.length()) { sb.append(src.charAt(++i)); }
@@ -946,6 +1066,8 @@ public final class SpringBeanRegistrarExtractor {
                 inLineComment = true; sb.append("  "); i++;
             } else if (c == '/' && next == '*') {
                 inBlockComment = true; sb.append("  "); i++;
+            } else if (c == '"' && i + 2 < src.length() && src.charAt(i + 1) == '"' && src.charAt(i + 2) == '"') {
+                inTextBlock = true; sb.append("\"\"\""); i += 2;
             } else {
                 if (c == '"') inStr = true;
                 else if (c == '\'') inChar = true;

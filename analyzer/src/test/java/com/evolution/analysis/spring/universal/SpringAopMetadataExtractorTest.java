@@ -370,4 +370,39 @@ class SpringAopMetadataExtractorTest {
         assertTrue(aspectjRes.selfInvocationFindings().stream()
                         .anyMatch(f -> f.triggers().contains("@Cacheable")));
     }
+
+    @Test
+    void profileOverridePrecedenceAndJdkDynamicProxyTypeTrapEmitMayWarning() {
+        // 1. Interface-backed @Service + JDK_DYNAMIC proxy triggers RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP (WARNING)
+        var orderService = new SpringProxyTrapDetector.BeanClassInfo(
+                "com.acme.OrderServiceImpl",
+                Set.of("public"),
+                Set.of("org.springframework.stereotype.Service"),
+                false,
+                List.of(new SpringProxyTrapDetector.MethodInfo(
+                        "com.acme.OrderServiceImpl", "placeOrder", Set.of("public"),
+                        Set.of("org.springframework.transaction.annotation.Transactional"),
+                        "OrderServiceImpl.java", 12, "placeOrder()")),
+                "OrderServiceImpl.java",
+                6,
+                Set.of("com.acme.OrderService"),
+                Set.of("com.acme.OrderServiceImpl"));
+        var jdkRes = SpringProxyTrapDetector.detectVariabilityAware(
+                SNAPSHOT, List.of(orderService), List.of(),
+                SpringAopMetadataExtractor.Result.empty(),
+                SpringProxyTrapDetector.ProxyModeTruth.MUST_JDK_PROXY);
+        var jdkTrap = jdkRes.findings().stream()
+                .filter(f -> SpringProxyTrapDetector.RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP.equals(f.ruleId()))
+                .findFirst().orElseThrow();
+        assertEquals("HIGH", jdkTrap.severity());
+
+        var mayRes = SpringProxyTrapDetector.detectVariabilityAware(
+                SNAPSHOT, List.of(orderService), List.of(),
+                SpringAopMetadataExtractor.Result.empty(),
+                SpringProxyTrapDetector.ProxyModeTruth.MAY_BOTH_MODES);
+        var mayTrap = mayRes.findings().stream()
+                .filter(f -> SpringProxyTrapDetector.RULE_JDK_DYNAMIC_PROXY_TYPE_TRAP.equals(f.ruleId()))
+                .findFirst().orElseThrow();
+        assertEquals("MEDIUM", mayTrap.severity());
+    }
 }

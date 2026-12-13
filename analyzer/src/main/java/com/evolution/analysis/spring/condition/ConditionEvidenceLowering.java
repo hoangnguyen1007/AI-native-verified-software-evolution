@@ -640,7 +640,7 @@ public final class ConditionEvidenceLowering {
                 List.of(), List.of(),
                 List.of("Compatible Spring version family or source-scoped analysis is not a substitute for pinned R0 artifact hashes."));
     }
-    static List<String> sourceCandidateTypes(RawObservation observation) {
+    public static List<String> sourceCandidateTypes(RawObservation observation) {
         var name = WRITTEN_ANNOTATION.matcher(observation.spelling());
         if (!name.find()) return List.of();
         String written = name.group(1);
@@ -767,7 +767,7 @@ public final class ConditionEvidenceLowering {
         return exactAnnotationType(observation, framework, SpringFrameworkEvidence.ValidationMode.STRICT_R0_PINNED);
     }
 
-    static String exactAnnotationType(
+    public static String exactAnnotationType(
             RawObservation observation,
             SpringFrameworkEvidence framework,
             SpringFrameworkEvidence.ValidationMode validationMode) {
@@ -1544,8 +1544,8 @@ public final class ConditionEvidenceLowering {
             }
             long span = (long) bounds.maxInclusive() - bounds.minInclusive();
             int requiredBits = span == 0L ? 0 : (64 - Long.numberOfLeadingZeros(span));
-            if (requiredBits > 30) {
-                throw new ArithmeticException("Property span exceeds 30-bit PB radix limit: " + span);
+            if (requiredBits > 29) {
+                throw new ArithmeticException("Property span exceeds 29-bit PB radix limit: " + span);
             }
             if (bits.length < requiredBits) {
                 throw new IllegalArgumentException(

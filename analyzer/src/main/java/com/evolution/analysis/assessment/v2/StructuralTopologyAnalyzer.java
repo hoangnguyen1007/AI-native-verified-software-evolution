@@ -803,7 +803,7 @@ public final class StructuralTopologyAnalyzer {
                 if (exposed > 0) {
                     encapLow.add(new PkgScoreRow(pkgId, pkgName, size, encap,
                             exposed + "/" + size + " types referenced externally (encapsulation="
-                                    + CalibrationCurve.roundDisplay(encap.multiply(CalibrationCurve.HUNDRED)) + "%)"));
+                                    + CalibrationCurve.formatDisplay(encap.multiply(CalibrationCurve.HUNDRED)) + "%)"));
                 }
             }
 
@@ -814,7 +814,7 @@ public final class StructuralTopologyAnalyzer {
                 mqSum = mqSum.add(cf);
                 mqCount++;
                 mqLow.add(new PkgScoreRow(pkgId, pkgName, size, cf,
-                        "TurboMQ CF=" + CalibrationCurve.roundDisplay(cf) + " (intra=" + intraCount + ", in=" + inCount + ", out=" + outCount + ")"));
+                        "TurboMQ CF=" + CalibrationCurve.formatDisplay(cf) + " (intra=" + intraCount + ", in=" + inCount + ", out=" + outCount + ")"));
             }
         }
 
@@ -873,8 +873,8 @@ public final class StructuralTopologyAnalyzer {
                         String uName = pkgNames.getOrDefault(pkgList.get(u), pkgList.get(u));
                         String vName = pkgNames.getOrDefault(pkgList.get(v), pkgList.get(v));
                         viols.add(new Viol(pkgList.get(u) + "->" + pkgList.get(v), uName + " -> " + vName, delta,
-                                "Stable package (I=" + CalibrationCurve.roundDisplay(inst[u])
-                                        + ") depends on unstable package (I=" + CalibrationCurve.roundDisplay(inst[v]) + ")",
+                                "Stable package (I=" + CalibrationCurve.formatDisplay(inst[u])
+                                        + ") depends on unstable package (I=" + CalibrationCurve.formatDisplay(inst[v]) + ")",
                                 List.of()));
                     }
                 }
@@ -894,7 +894,7 @@ public final class StructuralTopologyAnalyzer {
                 BigDecimal delta = inst[v].subtract(inst[u]);
                 if (delta.compareTo(SDP_EDGE_MARGIN) > 0) {
                     viols.add(new Viol(e.identity(), nodes.get(u).label() + " -> " + nodes.get(v).label(), delta,
-                            "I_source=" + CalibrationCurve.roundDisplay(inst[u]) + " -> I_target=" + CalibrationCurve.roundDisplay(inst[v]),
+                            "I_source=" + CalibrationCurve.formatDisplay(inst[u]) + " -> I_target=" + CalibrationCurve.formatDisplay(inst[v]),
                             e.evidence()));
                 }
             }
@@ -955,8 +955,8 @@ public final class StructuralTopologyAnalyzer {
                         : a.compareTo(new BigDecimal("0.70")) > 0 && inst.compareTo(new BigDecimal("0.70")) > 0
                         ? "ZONE_OF_USELESSNESS" : "OFF_MAIN_SEQUENCE";
                 outliers.add(new Row(pkgId, pkgNames.getOrDefault(pkgId, pkgId), d, excess,
-                        zone + " (A=" + CalibrationCurve.roundDisplay(a) + ", I=" + CalibrationCurve.roundDisplay(inst)
-                                + ", D=" + CalibrationCurve.roundDisplay(d) + ", types=" + size + ")"));
+                        zone + " (A=" + CalibrationCurve.formatDisplay(a) + ", I=" + CalibrationCurve.formatDisplay(inst)
+                                + ", D=" + CalibrationCurve.formatDisplay(d) + ", types=" + size + ")"));
             }
         }
         if (totalTypes == 0) return new MainSeqInfo(Optional.empty(), List.of());

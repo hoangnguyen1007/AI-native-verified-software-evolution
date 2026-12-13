@@ -71,7 +71,12 @@ public final class IncrementalSpringCache {
                     plan.conditions(),
                     plan.binding(),
                     materializedGaps,
-                    plan.methodSelections());
+                    plan.methodSelections(),
+                    plan.beanMetadata(),
+                    plan.xmlBeans(),
+                    plan.aopMetadata(),
+                    plan.proxyTraps(),
+                    plan.starterBeans());
             return new CanonicalGraphInput.SpringSlice(
                     slice.sourceSet(),
                     materializedPlan,

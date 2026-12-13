@@ -498,6 +498,7 @@ public final class WorkbenchApiMain {
         } catch (Exception failure) {
             System.err.println(
                     "Unable to start workbench API; check the explicit inputs, storage limits and port.");
+            failure.printStackTrace(System.err);
             System.exit(1);
         }
     }

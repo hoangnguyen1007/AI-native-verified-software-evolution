@@ -226,6 +226,7 @@
     }
     let multiScaleEndpointAvailable = true;
     let legacyControlOverride = Boolean(focus.scope && !focus.focusNodes?.length && !focus.level);
+    let userSelectedGraphContext = Boolean(focus.context);
 
     const clear = btn('Show full map', () => {
       focus = {};
@@ -478,11 +479,32 @@
       const isActive = () => !env.signal.aborted && current === version;
       releaseCanvas();
       content.replaceChildren(empty('Loading dependency map', 'Reading relationships from the selected analysis context.'));
-      const selectedContext = context.value;
+      let selectedContext = context.value;
       const baseReq = requestFor(selectedContext, scope.value);
       try {
-        const fetched = await fetchGraphData(selectedContext, baseReq, preferRelationships);
+        let fetched = await fetchGraphData(selectedContext, baseReq, preferRelationships);
         if (!isActive()) return;
+        if (preferRelationships && !userSelectedGraphContext && !focus.seed
+            && env.context === env.snapshot && fetched.graph.edges.length === 0) {
+          const candidates = [
+            ...contexts.map(o => o.value).filter(id => id !== selectedContext && id !== env.snapshot && id.startsWith('analysis:')),
+            ...(contexts.some(o => o.value === env.snapshot) && selectedContext !== env.snapshot ? [env.snapshot] : [])
+          ].slice(0, 6);
+          for (const cand of candidates) {
+            if (!isActive()) return;
+            const candReq = requestFor(cand, cand === env.snapshot ? 'ENTITY' : 'PACKAGE');
+            const candFetched = await fetchGraphData(cand, candReq, true).catch(() => null);
+            if (!isActive()) return;
+            if (candFetched && candFetched.graph.edges.length > 0) {
+              selectedContext = cand;
+              context.value = cand;
+              await setScope();
+              if (!isActive()) return;
+              fetched = candFetched;
+              break;
+            }
+          }
+        }
         const graph = fetched.graph;
         const usedMultiScale = Boolean(fetched.usedMultiScale);
         let request = fetched.request;
@@ -1527,6 +1549,7 @@
     }
 
     context.addEventListener('change', () => safe(async () => {
+      userSelectedGraphContext = true;
       const selectedVal = context.value;
       resetFocus(); resetRealization();
       legacyControlOverride = false;

@@ -124,25 +124,39 @@ public final class SourceToSpringPlan {
         }
 
         /**
-         * Optional passive XML, bytecode starter, and config-data inputs wired end-to-end into {@link SourceToSpringPlan}.
+         * Optional passive XML, bytecode starter, config-data, and Spring 7 BeanRegistrar inputs
+         * wired end-to-end into {@link SourceToSpringPlan}.
          */
         public record SupplementalInputs(
                         SpringXmlBeanExtractor.Result xmlBeans,
                         Optional<BytecodeAutoConfigScanner.ScanResult> bytecodeScan,
-                        Optional<ConfigDataIngestion.Result> configData) {
+                        Optional<ConfigDataIngestion.Result> configData,
+                        SpringBeanRegistrarExtractor.ExtractionResult beanRegistrars) {
                 private static final SupplementalInputs EMPTY = new SupplementalInputs(
-                                SpringXmlBeanExtractor.Result.empty(), Optional.empty(), Optional.empty());
+                                SpringXmlBeanExtractor.Result.empty(), Optional.empty(), Optional.empty(),
+                                SpringBeanRegistrarExtractor.ExtractionResult.empty());
 
                 public SupplementalInputs(
                                 SpringXmlBeanExtractor.Result xmlBeans,
                                 Optional<BytecodeAutoConfigScanner.ScanResult> bytecodeScan) {
-                        this(xmlBeans, bytecodeScan, Optional.empty());
+                        this(xmlBeans, bytecodeScan, Optional.empty(),
+                                        SpringBeanRegistrarExtractor.ExtractionResult.empty());
+                }
+
+                public SupplementalInputs(
+                                SpringXmlBeanExtractor.Result xmlBeans,
+                                Optional<BytecodeAutoConfigScanner.ScanResult> bytecodeScan,
+                                Optional<ConfigDataIngestion.Result> configData) {
+                        this(xmlBeans, bytecodeScan, configData,
+                                        SpringBeanRegistrarExtractor.ExtractionResult.empty());
                 }
 
                 public SupplementalInputs {
                         xmlBeans = xmlBeans == null ? SpringXmlBeanExtractor.Result.empty() : xmlBeans;
                         bytecodeScan = bytecodeScan == null ? Optional.empty() : bytecodeScan;
                         configData = configData == null ? Optional.empty() : configData;
+                        beanRegistrars = beanRegistrars == null
+                                        ? SpringBeanRegistrarExtractor.ExtractionResult.empty() : beanRegistrars;
                 }
 
                 public static SupplementalInputs empty() {
@@ -172,6 +186,15 @@ public final class SourceToSpringPlan {
                                 BytecodeAutoConfigScanner.ScanResult scan,
                                 ConfigDataIngestion.Result configData) {
                         return new SupplementalInputs(xmlBeans, Optional.ofNullable(scan), Optional.ofNullable(configData));
+                }
+
+                public static SupplementalInputs of(
+                                SpringXmlBeanExtractor.Result xmlBeans,
+                                BytecodeAutoConfigScanner.ScanResult scan,
+                                ConfigDataIngestion.Result configData,
+                                SpringBeanRegistrarExtractor.ExtractionResult beanRegistrars) {
+                        return new SupplementalInputs(xmlBeans, Optional.ofNullable(scan),
+                                        Optional.ofNullable(configData), beanRegistrars);
                 }
         }
 
@@ -234,7 +257,7 @@ public final class SourceToSpringPlan {
                                         TruthRegionEvaluation.evaluate(new TruthRegionEvaluation.Request(binding,
                                                         ConditionModel.create(space, conditions.occurrences()),
                                                         conditions.semantics(), baseline,
-                                                        ExhaustiveConfigurationReasoner.INSTANCE, limits,
+                                                        SatConfigurationReasoner.INSTANCE, limits,
                                                         evaluatorArtifact)));
                 }
 
@@ -467,13 +490,15 @@ public final class SourceToSpringPlan {
                                 source.framework(), List.of(), List.of()));
                 var buildObservations = deriveBuildObservations(build, source, inventory, validationMode,
                                 supplemental.bytecodeScan().orElse(null));
+                var containerKey = autoScoped ? autoContainer : explicitScope.container();
+                var candidates = components.candidates(build, containerKey);
+                var pbContext = buildPbLoweringContext(build, source, inventory, candidates, supplemental,
+                                validationMode);
                 var lowering = ConditionEvidenceLowering.lower(build, inventory, buildObservations,
-                                ConditionEvidenceLowering.Limits.conservative(), validationMode);
+                                ConditionEvidenceLowering.Limits.conservative(), validationMode, pbContext);
                 var generation = FrameworkGeneration.from(source.framework(), Optional.empty(), validationMode,
                                 source.observedNamespaceHint());
                 var sites = SpringInjectionSites.acquire(source, constructors, generation, limit);
-                var containerKey = autoScoped ? autoContainer : explicitScope.container();
-                var candidates = components.candidates(build, containerKey);
                 var byDeclaration = new TreeMap<EntityIdentity, BeanDefinitionCandidate>();
                 for (var candidate : candidates)
                         byDeclaration.put(candidate.exposedTypes().getFirst(), candidate);
@@ -1024,7 +1049,7 @@ public final class SourceToSpringPlan {
                                         "XML_BEAN", TrustTier.SOURCE_SYNTAX));
                 }
 
-                // Wire BytecodeAutoConfigScanner starter beans end-to-end into SourceToSpringPlan
+                // Wire BytecodeAutoConfigScanner starter beans and source BeanRegistrars end-to-end into SourceToSpringPlan
                 var starterBeans = new ArrayList<BytecodeAutoConfigScanner.StarterBean>();
                 var bytecodeScan = supplemental.bytecodeScan().orElse(null);
                 if (bytecodeScan != null) {
@@ -1035,6 +1060,25 @@ public final class SourceToSpringPlan {
                                         beanMetadataList.add(new BeanMetadata(
                                                         sbId, sb.returnTypeFqn(), sb.scope(), sb.qualifiers(),
                                                         "STARTER_BYTECODE", TrustTier.COMPILER));
+                                }
+                        }
+                }
+                var sourceRegistrars = supplemental.beanRegistrars();
+                if (sourceRegistrars != null && (!sourceRegistrars.beans().isEmpty() || !sourceRegistrars.gaps().isEmpty())) {
+                        gaps.addAll(sourceRegistrars.gaps());
+                        var regArtifact = new ConditionEvidence.Artifact(
+                                        input, sourceRegistrars.identity(), "source:bean-registrar");
+                        for (var rb : sourceRegistrars.beans()) {
+                                starterBeans.add(rb.toStarterBean(regArtifact));
+                                beanMetadataList.add(new BeanMetadata(
+                                                rb.beanName(), rb.beanTypeFqn(), rb.scope(), List.of(),
+                                                "BEAN_REGISTRAR", rb.trustTier()));
+                                if (!rb.beanName().isEmpty()) {
+                                        javaBeansById.putIfAbsent(rb.beanName(), rb.beanTypeFqn());
+                                        if (!rb.beanTypeFqn().isEmpty()) {
+                                                javaBeanIdsByType.computeIfAbsent(rb.beanTypeFqn(), k -> new ArrayList<>())
+                                                                .add(rb.beanName());
+                                        }
                                 }
                         }
                 }
@@ -1722,6 +1766,189 @@ public final class SourceToSpringPlan {
                         }
                 }
                 return List.copyOf(qualifiers);
+        }
+
+        private static ConditionEvidenceLowering.PbLoweringContext buildPbLoweringContext(
+                        SpringBuildContext build,
+                        SpringSourceEvidence source,
+                        SpringMechanismInventory inventory,
+                        List<BeanDefinitionCandidate> candidates,
+                        SupplementalInputs supplemental,
+                        com.evolution.analysis.spring.SpringFrameworkEvidence.ValidationMode validationMode) {
+                var rawById = new HashMap<ContentDigest, SpringMechanismInventory.RawObservation>();
+                for (var raw : inventory.rawObservations()) {
+                        rawById.put(raw.identity(), raw);
+                }
+                boolean compatSourceScoped = validationMode == com.evolution.analysis.spring.SpringFrameworkEvidence.ValidationMode.COMPATIBLE_FAMILY_OR_SOURCE_SCOPED
+                                && inventory.frameworkEvidence().artifacts().isEmpty();
+
+                var spelTargets = new LinkedHashMap<ContentDigest, ConditionEvidenceLowering.SpelNumericThreshold>();
+                var singleCandidateTargets = new LinkedHashMap<ContentDigest, List<String>>();
+
+                for (var obligation : inventory.obligations()) {
+                        var obs = rawById.get(obligation.rawObservationIdentity());
+                        if (obs == null || obs.kind() != SpringMechanismInventory.RawKind.ANNOTATION_USE) {
+                                continue;
+                        }
+                        String type = ConditionEvidenceLowering.exactAnnotationType(
+                                        obs, inventory.frameworkEvidence(), validationMode);
+                        if (compatSourceScoped && (type == null
+                                        || obligation.classification() == SpringMechanismInventory.Classification.UNCLASSIFIED)) {
+                                var cands = ConditionEvidenceLowering.sourceCandidateTypes(obs);
+                                if (cands.size() == 1) {
+                                        type = cands.getFirst();
+                                }
+                        }
+                        if (type == null) {
+                                continue;
+                        }
+                        if ("org.springframework.boot.autoconfigure.condition.ConditionalOnExpression".equals(type)) {
+                                try {
+                                        var attrs = LiteralConditionAnnotation.parse(obs.spelling());
+                                        String expr = LiteralConditionAnnotation.string(attrs, "value", "true");
+                                        ConditionEvidenceLowering.parseSpelNumericThreshold(expr)
+                                                        .ifPresent(spec -> spelTargets.put(obs.identity(), spec));
+                                } catch (RuntimeException ignored) {
+                                }
+                        } else if ("org.springframework.boot.autoconfigure.condition.ConditionalOnSingleCandidate".equals(type)) {
+                                try {
+                                        var attrs = LiteralConditionAnnotation.parse(obs.spelling());
+                                        var requestedTypes = new ArrayList<String>();
+                                        if (attrs.containsKey("value")) {
+                                                requestedTypes.addAll(LiteralConditionAnnotation.classes(attrs, "value"));
+                                        }
+                                        requestedTypes.addAll(LiteralConditionAnnotation.strings(attrs, "type", List.of()));
+                                        if (!requestedTypes.isEmpty()) {
+                                                singleCandidateTargets.put(obs.identity(), List.copyOf(requestedTypes));
+                                        }
+                                } catch (RuntimeException ignored) {
+                                }
+                        }
+                }
+
+                if (spelTargets.isEmpty() && singleCandidateTargets.isEmpty()) {
+                        return null;
+                }
+
+                var session = new IncrementalCdclReasoner.Session(SymbolicConfiguration.Limits.defaults());
+                var propertyBounds = new LinkedHashMap<String, ConditionEvidenceLowering.IntDomainBounds>();
+                var propertyBitLits = new LinkedHashMap<String, int[]>();
+                var resultLits = new LinkedHashMap<ContentDigest, Integer>();
+                var beanCandidates = new LinkedHashMap<ContentDigest, ConditionEvidenceLowering.BeanCandidateBinding>();
+
+                if (!spelTargets.isEmpty()) {
+                        var observedPropValues = new HashMap<String, List<Integer>>();
+                        supplemental.configData().ifPresent(cfg -> {
+                                for (var doc : cfg.documents()) {
+                                        doc.properties().forEach((k, v) -> {
+                                                if (v == null) return;
+                                                try {
+                                                        observedPropValues.computeIfAbsent(k, ignored -> new ArrayList<>())
+                                                                        .add(Integer.parseInt(v.trim()));
+                                                } catch (NumberFormatException ignored) {
+                                                }
+                                        });
+                                }
+                        });
+                        for (var entry : spelTargets.entrySet()) {
+                                resultLits.put(entry.getKey(), session.newVariable("pb.spel:" + entry.getKey().value()));
+                                var spec = entry.getValue();
+                                for (var term : spec.terms()) {
+                                        if (propertyBounds.containsKey(term.propertyKey())) {
+                                                continue;
+                                        }
+                                        long minV = 0L;
+                                        long maxV = Math.max(16L, Math.abs((long) spec.threshold()) + 16L);
+                                        if (term.defaultValue().isPresent()) {
+                                                int dv = term.defaultValue().orElseThrow();
+                                                minV = Math.min(minV, dv);
+                                                maxV = Math.max(maxV, dv);
+                                        }
+                                        for (int ov : observedPropValues.getOrDefault(term.propertyKey(), List.of())) {
+                                                minV = Math.min(minV, ov);
+                                                maxV = Math.max(maxV, ov);
+                                        }
+                                        long maxSafeSpan = (1L << 20) - 1L;
+                                        if (maxV - minV > maxSafeSpan) {
+                                                maxV = minV + maxSafeSpan;
+                                        }
+                                        int lo = (int) Math.max(Integer.MIN_VALUE / 4, minV);
+                                        int hi = (int) Math.min(Integer.MAX_VALUE / 4, maxV);
+                                        if (hi < lo) hi = lo;
+                                        long span = (long) hi - lo;
+                                        int bitsNeeded = span == 0L ? 0 : (64 - Long.numberOfLeadingZeros(span));
+                                        int[] bits = new int[bitsNeeded];
+                                        for (int b = 0; b < bitsNeeded; b++) {
+                                                bits[b] = session.newVariable("pb.bit:" + term.propertyKey() + ":" + b);
+                                        }
+                                        propertyBounds.put(term.propertyKey(), new ConditionEvidenceLowering.IntDomainBounds(lo, hi));
+                                        propertyBitLits.put(term.propertyKey(), bits);
+                                }
+                        }
+                }
+
+                if (!singleCandidateTargets.isEmpty()) {
+                        for (var entry : singleCandidateTargets.entrySet()) {
+                                var requested = new HashSet<>(entry.getValue());
+                                var matchedIds = new ArrayList<String>();
+                                var primaryList = new ArrayList<Boolean>();
+                                for (var cand : candidates) {
+                                        boolean typeHit = cand.exposedTypes().stream().anyMatch(t -> {
+                                                String tn = source.typeName(t);
+                                                return tn != null && (requested.contains(tn) || requested.contains(simpleTypeName(tn)));
+                                        });
+                                        if (typeHit) {
+                                                String id = "cand:" + cand.identity().value();
+                                                matchedIds.add(id);
+                                                boolean primary = cand.exposedTypes().stream()
+                                                                .anyMatch(t -> flag(source, t, "org.springframework.context.annotation.Primary") == TRUE);
+                                                primaryList.add(primary);
+                                        }
+                                }
+                                for (var xb : supplemental.xmlBeans().beans()) {
+                                        if (!xb.className().isBlank() && (requested.contains(xb.className())
+                                                        || requested.contains(simpleTypeName(xb.className())))) {
+                                                matchedIds.add("xml:" + xb.beanId());
+                                                primaryList.add(xb.primary());
+                                        }
+                                }
+                                supplemental.bytecodeScan().ifPresent(scan -> {
+                                        for (var cfg : scan.configurations()) {
+                                                for (var sb : cfg.beans()) {
+                                                        if (requested.contains(sb.returnTypeFqn())
+                                                                        || requested.contains(simpleTypeName(sb.returnTypeFqn()))) {
+                                                                matchedIds.add("starter:" + sb.declaringClassFqn() + "#" + sb.methodName());
+                                                                primaryList.add(sb.primary());
+                                                        }
+                                                }
+                                        }
+                                });
+                                if (!matchedIds.isEmpty()) {
+                                        int[] candLits = new int[matchedIds.size()];
+                                        boolean[] primFlags = new boolean[matchedIds.size()];
+                                        for (int i = 0; i < matchedIds.size(); i++) {
+                                                candLits[i] = session.newVariable("pb.bean:" + matchedIds.get(i));
+                                                primFlags[i] = primaryList.get(i);
+                                        }
+                                        int resLit = session.newVariable("pb.sc:" + entry.getKey().value());
+                                        beanCandidates.put(entry.getKey(),
+                                                        new ConditionEvidenceLowering.BeanCandidateBinding(candLits, primFlags, resLit));
+                                }
+                        }
+                }
+
+                if (propertyBounds.isEmpty() && beanCandidates.isEmpty()) {
+                        return null;
+                }
+                return new ConditionEvidenceLowering.PbLoweringContext(
+                                session, propertyBounds, propertyBitLits, Map.of(),
+                                resultLits, beanCandidates, build.snapshotIdentity());
+        }
+
+        private static String simpleTypeName(String fqn) {
+                if (fqn == null) return "";
+                int dot = fqn.lastIndexOf('.');
+                return dot >= 0 && dot + 1 < fqn.length() ? fqn.substring(dot + 1) : fqn;
         }
 
         private SourceToSpringPlan() {
