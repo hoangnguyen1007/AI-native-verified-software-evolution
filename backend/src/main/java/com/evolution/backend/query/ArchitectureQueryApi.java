@@ -180,11 +180,28 @@ public final class ArchitectureQueryApi {
     private record CachedDiscovery(String snapshot, List<Map<String, Object>> contexts) {
     }
 
+    private record ReviewCacheKey(
+            ContentDigest graphId,
+            String context,
+            String language,
+            String modelKey,
+            boolean evidenceOnly) {
+    }
+
     private java.util.Map<ContentDigest, CachedDiscovery> discoveryContextCache = java.util.Collections
             .synchronizedMap(new java.util.LinkedHashMap<>(32, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(
                         java.util.Map.Entry<ContentDigest, CachedDiscovery> eldest) {
+                    return size() > 64;
+                }
+            });
+
+    private java.util.Map<ReviewCacheKey, ArchitectureReviewAdvisor.ReviewResult> architectureReviewCache = java.util.Collections
+            .synchronizedMap(new java.util.LinkedHashMap<>(32, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(
+                        java.util.Map.Entry<ReviewCacheKey, ArchitectureReviewAdvisor.ReviewResult> eldest) {
                     return size() > 64;
                 }
             });
@@ -344,6 +361,7 @@ public final class ArchitectureQueryApi {
         mcpSessions = existing.mcpSessions;
         reanalyzedGraphs = existing.reanalyzedGraphs;
         discoveryContextCache = existing.discoveryContextCache;
+        architectureReviewCache = existing.architectureReviewCache;
     }
 
     /**
@@ -2039,6 +2057,7 @@ public final class ArchitectureQueryApi {
             return "POST";
         if (path.startsWith("/api/v1/graphs/") && (path.endsWith("/architecture-insights")
                 || path.endsWith("/architecture-chat") || path.endsWith("/architecture-chat/stream")
+                || path.endsWith("/architecture-review") || path.endsWith("/architecture-review/stream")
                 || path.endsWith("/policy-assessment") || path.endsWith("/suggested-policy")
                 || path.endsWith("/architecture-score") || path.endsWith("/captured-source")
                 || path.endsWith("/search-captured-source")
@@ -2211,6 +2230,8 @@ public final class ArchitectureQueryApi {
             capabilities.put("architectureInsightsEnabled", true);
             capabilities.put("architectureChatEnabled", true);
             capabilities.put("architectureChatStreamEnabled", true);
+            capabilities.put("architectureReviewEnabled", true);
+            capabilities.put("architectureReviewStreamEnabled", true);
             capabilities.put("architectureAgentEnabled", true);
             capabilities.put("chatConversationsEnabled", chatStore != null);
             capabilities.put("resolvedCitationsEnabled", true);
@@ -2545,6 +2566,14 @@ public final class ArchitectureQueryApi {
         if (parts.length == 6 && parts[5].equals("architecture-chat")) {
             requireMethod(method, "POST");
             return architectureChat(graphId, ArchitectureChat.Input.read(decode(body, contentType)), cancelled);
+        }
+        if (parts.length == 6 && parts[5].equals("architecture-review")) {
+            requireMethod(method, "POST");
+            Map<String, Object> input = body.length == 0
+                    ? Map.of()
+                    : QueryJson.object(decode(body, contentType),
+                            "context", "language", "allowRemote", "evidenceOnly", "forceRefresh", "job");
+            return runArchitectureReview(graphId, parseReviewRequest(input), cancelled, null).toView();
         }
         if (parts.length == 6 && parts[5].equals("architecture-insights")) {
             requireMethod(method, "POST");
@@ -3106,6 +3135,12 @@ public final class ArchitectureQueryApi {
             emitter.complete(envelope);
         } catch (Failure failure) {
             emitter.error(failure.status, failure.code, message(failure.code));
+        } catch (ArchitectureInsightsAdvisor.CalculationInterrupted stopped) {
+            String code = stopped.reason == ArchitectureQuery.StopReason.CANCELLED
+                    ? "REQUEST_CANCELLED"
+                    : "INSIGHTS_RESOURCE_LIMIT";
+            int status = stopped.reason == ArchitectureQuery.StopReason.CANCELLED ? 409 : 503;
+            emitter.error(status, code, message(code));
         } catch (BoundedJson.TooLarge large) {
             emitter.error(422, "RESPONSE_TOO_LARGE", message("RESPONSE_TOO_LARGE"));
         } catch (GraphJson.LimitExceededException large) {
@@ -3122,6 +3157,151 @@ public final class ArchitectureQueryApi {
     private ArchitectureChat.Result architectureChat(ContentDigest graphId, ArchitectureChat.Input input,
             BooleanSupplier cancelled) {
         return runArchitectureChat(graphId, input, cancelled, null);
+    }
+
+    void streamArchitectureReview(ContentDigest graphId, byte[] body, String contentType,
+            BooleanSupplier cancelled, SseEmitter emitter) {
+        try {
+            if (body.length > limits.requestBytes())
+                throw new Failure(413, "REQUEST_TOO_LARGE");
+            Map<String, Object> input = body.length == 0
+                    ? Map.of()
+                    : QueryJson.object(decode(body, contentType),
+                            "context", "language", "allowRemote", "evidenceOnly", "forceRefresh", "job");
+            var req = parseReviewRequest(input);
+            var result = runArchitectureReview(graphId, req, cancelled, new ArchitectureReviewAdvisor.ProgressListener() {
+                @Override
+                public void onStage(String message) {
+                    emitter.stage(message);
+                }
+
+                @Override
+                public void onDelta(String chunk) {
+                    emitter.delta(chunk);
+                }
+            });
+            Map<String, Object> view = result.toView();
+            byte[] canonicalData = BoundedJson.encode(view, limits.responseBytes());
+            byte[] envelope = BoundedJson.encode(
+                    Map.of("apiVersion", VERSION, "queryVersion", ArchitectureQuery.VERSION,
+                            "resultIdentity", ContentDigest.sha256(canonicalData), "data", view),
+                    limits.responseBytes());
+            emitter.complete(envelope);
+        } catch (Failure failure) {
+            emitter.error(failure.status, failure.code, message(failure.code));
+        } catch (ArchitectureInsightsAdvisor.CalculationInterrupted stopped) {
+            String code = stopped.reason == ArchitectureQuery.StopReason.CANCELLED
+                    ? "REQUEST_CANCELLED"
+                    : "INSIGHTS_RESOURCE_LIMIT";
+            int status = stopped.reason == ArchitectureQuery.StopReason.CANCELLED ? 409 : 503;
+            emitter.error(status, code, message(code));
+        } catch (BoundedJson.TooLarge large) {
+            emitter.error(422, "RESPONSE_TOO_LARGE", message("RESPONSE_TOO_LARGE"));
+        } catch (GraphJson.LimitExceededException large) {
+            emitter.error(413, "JSON_LIMIT_EXCEEDED", message("JSON_LIMIT_EXCEEDED"));
+        } catch (GraphStoreException unavailable) {
+            emitter.error(503, "GRAPH_STORE_UNAVAILABLE", message("GRAPH_STORE_UNAVAILABLE"));
+        } catch (IllegalArgumentException invalid) {
+            emitter.error(400, "INVALID_REQUEST", message("INVALID_REQUEST"));
+        } catch (RuntimeException failed) {
+            emitter.error(500, "INTERNAL_ERROR", message("INTERNAL_ERROR"));
+        }
+    }
+
+    private static ArchitectureReviewAdvisor.ReviewRequest parseReviewRequest(Map<String, Object> input) {
+        String context = QueryJson.optionalText(input, "context").orElse("");
+        String language = QueryJson.optionalText(input, "language").orElse("en");
+        boolean allowRemote = optionalBoolean(input, "allowRemote", false);
+        boolean evidenceOnly = optionalBoolean(input, "evidenceOnly", false);
+        boolean forceRefresh = optionalBoolean(input, "forceRefresh", false);
+        Optional<String> job = QueryJson.optionalText(input, "job");
+        return new ArchitectureReviewAdvisor.ReviewRequest(context, language, allowRemote, evidenceOnly, forceRefresh, job);
+    }
+
+    private static boolean optionalBoolean(Map<String, Object> input, String key, boolean fallback) {
+        if (input == null || !input.containsKey(key) || input.get(key) == null) return fallback;
+        if (input.get(key) instanceof Boolean b) return b;
+        throw new IllegalArgumentException("Boolean required: " + key);
+    }
+
+    private Optional<com.evolution.backend.query.llm.LlmProviderAdapter> resolveChatLlmAdapter() {
+        if (architectureChat != null && architectureChat.adapter() != null) {
+            return Optional.of(architectureChat.adapter());
+        }
+        if (llmRegistry != null) {
+            return llmRegistry.adapter(LlmConfigRegistry.Role.CHAT);
+        }
+        return Optional.empty();
+    }
+
+    private ArchitectureReviewAdvisor.ReviewResult runArchitectureReview(
+            ContentDigest graphId,
+            ArchitectureReviewAdvisor.ReviewRequest req,
+            BooleanSupplier cancelled,
+            ArchitectureReviewAdvisor.ProgressListener listener) {
+        var adapterOpt = resolveChatLlmAdapter();
+        if (!req.evidenceOnly() && adapterOpt.isPresent()
+                && adapterOpt.orElseThrow().descriptor().remote() && !req.allowRemote()) {
+            throw new Failure(403, "CHAT_CONSENT_REQUIRED");
+        }
+        var previewMeta = activePreviewMeta(graphId);
+        var graph = load(graphId);
+        String targetCtx = req.context().isBlank() ? graph.snapshot().value() : req.context();
+        if (!targetCtx.equals(graph.snapshot().value())
+                && graph.contexts().stream().noneMatch(c -> c.identity().equals(targetCtx))) {
+            throw new Failure(404, "CONTEXT_NOT_FOUND");
+        }
+        if (previewMeta.isPresent()
+                && previewMeta.orElseThrow().truthTier() == AnalysisJobs.TruthTier.PRELIMINARY_STRUCTURE) {
+            return ArchitectureReviewAdvisor.preliminaryResult(graphId, graph.snapshot().value(), targetCtx, req.language());
+        }
+
+        String modelKey = req.evidenceOnly() || adapterOpt.isEmpty()
+                ? "LOCAL"
+                : adapterOpt.orElseThrow().descriptor().kind().name() + ":" + adapterOpt.orElseThrow().descriptor().model();
+        var cacheKey = new ReviewCacheKey(graphId, targetCtx, req.language(), modelKey, req.evidenceOnly());
+        if (!req.forceRefresh()) {
+            var cached = architectureReviewCache.get(cacheKey);
+            if (cached != null) {
+                if (listener != null) {
+                    listener.onStage("vi".equals(req.language())
+                            ? "Đang tải nhận xét kiến trúc từ bộ nhớ đệm…"
+                            : "Loading cached architectural review…");
+                }
+                return cached.withCached(true);
+            }
+        }
+
+        Optional<com.evolution.backend.analysis.AnalysisJobs.View> jobView = Optional.empty();
+        if (req.jobId().isPresent() && jobs != null) {
+            try {
+                var view = jobs.view(req.jobId().orElseThrow());
+                if (view.result().isPresent() && view.result().orElseThrow().graph().equals(Optional.of(graphId))) {
+                    jobView = Optional.of(view);
+                }
+            } catch (RuntimeException ignored) {
+                // Job telemetry enrichment is optional; never block graph-scoped review.
+            }
+        }
+
+        var scoreMap = new LinkedHashMap<String, Object>();
+        scoreMap.put("context", targetCtx);
+        var scoreV2 = evaluateArchitectureScoreV2(graphId, scoreMap, cancelled);
+
+        var guard = ArchitectureQueryService.operationalGuard(cancelled,
+                System.nanoTime() + limits.queryTimeoutMillis() * 1_000_000, 8_000_000);
+        var queries = factory.apply(graph, guard);
+
+        var normalizedReq = new ArchitectureReviewAdvisor.ReviewRequest(
+                targetCtx, req.language(), req.allowRemote(), req.evidenceOnly(), req.forceRefresh(), req.jobId());
+        var result = ArchitectureReviewAdvisor.review(
+                queries, scoreV2, reports, jobView, normalizedReq, adapterOpt, cancelled, listener);
+
+        if (result.status() == ArchitectureReviewAdvisor.Status.LLM_REVIEW
+                || result.status() == ArchitectureReviewAdvisor.Status.LOCAL_EVIDENCE_ONLY) {
+            architectureReviewCache.put(cacheKey, result);
+        }
+        return result;
     }
 
     private Response handleGraphConversations(String method, String rawPath, String rawQuery, String contentType, byte[] body) {

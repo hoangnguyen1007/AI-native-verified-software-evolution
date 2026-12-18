@@ -343,6 +343,10 @@ public final class LlmTransport {
 
     private static HttpRequest buildRequest(URI uri, Map<String, String> headers, byte[] body, Duration timeout, String method) {
         var builder = HttpRequest.newBuilder(uri).timeout(timeout);
+        if (uri != null && "http".equalsIgnoreCase(uri.getScheme())) {
+            // Avoid HTTP/2 cleartext (Upgrade: h2c) stalls on Node.js/local LLM gateways.
+            builder.version(HttpClient.Version.HTTP_1_1);
+        }
         if (headers != null) {
             headers.forEach((k, v) -> {
                 if (k != null && v != null && !v.isEmpty()) builder.header(k, v);

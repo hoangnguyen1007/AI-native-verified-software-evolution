@@ -362,7 +362,8 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                 });
                 return;
             }
-            if (rawPath.startsWith("/api/v1/graphs/") && rawPath.endsWith("/architecture-chat/stream")) {
+            if (rawPath.startsWith("/api/v1/graphs/")
+                    && (rawPath.endsWith("/architecture-chat/stream") || rawPath.endsWith("/architecture-review/stream"))) {
                 if (multiUserAuthDenied) {
                     sendJsonResponse(exchange, api.error(401, "AUTH_REQUIRED"));
                     return;
@@ -371,7 +372,7 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                     sendJsonResponse(exchange, api.error(403, "INSUFFICIENT_TOKEN_SCOPE"));
                     return;
                 }
-                // Dedicated virtual-thread chat SSE lane so streaming LLM turns never hold graphSlots or query slots.
+                // Dedicated virtual-thread SSE lane so streaming LLM turns never hold graphSlots or query slots.
                 if (deadline != null) {
                     deadline.cancel(false);
                     deadline = null;
@@ -1033,7 +1034,9 @@ public final class ArchitectureHttpServer implements AutoCloseable {
             return;
         }
         String[] parts = rawPath.split("/", -1);
-        if (parts.length != 7 || !"graphs".equals(parts[3]) || !"architecture-chat".equals(parts[5]) || !"stream".equals(parts[6])) {
+        boolean isChat = parts.length == 7 && "graphs".equals(parts[3]) && "architecture-chat".equals(parts[5]) && "stream".equals(parts[6]);
+        boolean isReview = parts.length == 7 && "graphs".equals(parts[3]) && "architecture-review".equals(parts[5]) && "stream".equals(parts[6]);
+        if (!isChat && !isReview) {
             sendJsonResponse(exchange, api.error(404, "NOT_FOUND"));
             return;
         }
@@ -1076,7 +1079,7 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                 }
             }
         };
-        api.streamArchitectureChat(graphId, body, contentType, streamCancelled, new ArchitectureQueryApi.SseEmitter() {
+        var emitter = new ArchitectureQueryApi.SseEmitter() {
             private synchronized void writeEvent(String event, String json) {
                 if (clientDisconnected.get()) return;
                 ensureStarted.run();
@@ -1104,7 +1107,12 @@ public final class ArchitectureHttpServer implements AutoCloseable {
                 }
                 writeEvent("error", CanonicalJson.write(Map.of("code", code, "message", message)));
             }
-        });
+        };
+        if (isReview) {
+            api.streamArchitectureReview(graphId, body, contentType, streamCancelled, emitter);
+        } else {
+            api.streamArchitectureChat(graphId, body, contentType, streamCancelled, emitter);
+        }
     }
 
     private static boolean isRateLimitedAuthRoute(String method, String rawPath) {
@@ -1117,7 +1125,10 @@ public final class ArchitectureHttpServer implements AutoCloseable {
     private static boolean isChatRateLimitedRoute(String method, String rawPath) {
         return "POST".equals(method)
                 && rawPath.startsWith("/api/v1/graphs/")
-                && (rawPath.endsWith("/architecture-chat") || rawPath.endsWith("/architecture-chat/stream"));
+                && (rawPath.endsWith("/architecture-chat")
+                        || rawPath.endsWith("/architecture-chat/stream")
+                        || rawPath.endsWith("/architecture-review")
+                        || rawPath.endsWith("/architecture-review/stream"));
     }
 
     private static boolean isJobRateLimitedRoute(String method, String rawPath) {

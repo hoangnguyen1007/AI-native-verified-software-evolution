@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const M = window.EvoModel, $ = id => document.getElementById(id);
-  const state = { setups: [], connections: [], jobs: [], labels: new Map(), setup: null, job: null, resultJob: null, graph: null, contexts: [], reports: [], context: '', tab: 'overview', epoch: 0, pollGeneration: 0, historyLimit: 8, cy: null, online: false, retry: null, submitting: null, autoOpenLog: false, observedJobStates: new Map(), eventSource: null, liveProgress: null, truthTier: 'NONE', previewMeta: null, promotedFromPreview: false, incrementalSummary: null, scoreV2Cache: new Map(), pendingGraphViewport: null, projectionProfile: 'strict', projectionProfileTouched: false };
+  const state = { setups: [], connections: [], jobs: [], labels: new Map(), setup: null, job: null, resultJob: null, graph: null, contexts: [], reports: [], context: '', tab: 'overview', epoch: 0, pollGeneration: 0, historyLimit: 8, cy: null, online: false, retry: null, submitting: null, autoOpenLog: false, observedJobStates: new Map(), eventSource: null, liveProgress: null, truthTier: 'NONE', previewMeta: null, promotedFromPreview: false, incrementalSummary: null, scoreV2Cache: new Map(), aiReviewCache: new Map(), pendingGraphViewport: null, projectionProfile: 'strict', projectionProfileTouched: false };
   let openChatOnFirstResult = new URLSearchParams(location.search).get('view') === 'chat';
   const el = (tag, cls, text) => { const n = document.createElement(tag); if (cls) n.className = cls; if (text != null) n.textContent = String(text); return n; };
   const append = (parent, ...children) => { children.filter(Boolean).forEach(child => parent.append(child)); return parent; };
@@ -231,7 +231,7 @@
     }, 'button subtle'));
     banner.replaceChildren(main, actions);
   }
-  function resetResult() { closeJobStream(); state.discovery?.abort(); state.publication?.abort(); $('result-opening').hidden = true; clearReadiness(); clearLiveTelemetryUi(); invalidate(); state.graphFocus = null; state.explorer = null; state.metricSubject = null; state.graph = null; state.resultJob = null; state.context = ''; state.contexts = []; state.reports = []; state.contextKinds = new Map(); state.discoveryEnriched = false; state.truthTier = 'NONE'; state.previewMeta = null; state.promotedFromPreview = false; state.scoreV2Cache = new Map(); renderTruthBanner(); renderLimitsPill(); document.querySelectorAll('[data-spring-view]').forEach(c => c.hidden = true); const stepper = $('job-stage-stepper'); if (stepper) { stepper.hidden = true; stepper.replaceChildren(); } const gapStrip = $('job-gap-action-strip'); if (gapStrip) { gapStrip.hidden = true; gapStrip.replaceChildren(); } $('context').replaceChildren(); notifyContextsUpdated(); $('analysis-workspace').hidden = true; $('welcome').hidden = false; updateResultStatus(); }
+  function resetResult() { closeJobStream(); state.discovery?.abort(); state.publication?.abort(); $('result-opening').hidden = true; clearReadiness(); clearLiveTelemetryUi(); invalidate(); state.graphFocus = null; state.explorer = null; state.metricSubject = null; state.graph = null; state.resultJob = null; state.context = ''; state.contexts = []; state.reports = []; state.contextKinds = new Map(); state.discoveryEnriched = false; state.truthTier = 'NONE'; state.previewMeta = null; state.promotedFromPreview = false; state.scoreV2Cache = new Map(); state.aiReviewCache = new Map(); renderTruthBanner(); renderLimitsPill(); document.querySelectorAll('[data-spring-view]').forEach(c => c.hidden = true); const stepper = $('job-stage-stepper'); if (stepper) { stepper.hidden = true; stepper.replaceChildren(); } const gapStrip = $('job-gap-action-strip'); if (gapStrip) { gapStrip.hidden = true; gapStrip.replaceChildren(); } $('context').replaceChildren(); notifyContextsUpdated(); $('analysis-workspace').hidden = true; $('welcome').hidden = false; updateResultStatus(); }
   function isOnlineOnlyMode() {
     return Boolean(state.capabilities?.onlineMode || state.capabilities?.localCheckoutAllowed === false);
   }
@@ -1292,6 +1292,7 @@
     state.reportIndexLoaded = true;
     state.discoveryEnriched = true;
     state.scoreV2Cache = new Map();
+    state.aiReviewCache = new Map();
     state.truthTier = discovery.truthTier || preview.truthTier || 'PRELIMINARY_STRUCTURE';
     state.previewMeta = { ...preview, ...(discovery.previewMeta || {}) };
     state.promotedFromPreview = false;
@@ -1458,6 +1459,7 @@
     state.previewMeta = null;
     state.promotedFromPreview = promotedFromPreview;
     state.scoreV2Cache = new Map();
+    state.aiReviewCache = new Map();
     renderTruthBanner();
     renderLimitsPill();
     void window.EvoGitHubEnterprise?.loadCodeowners?.(graph);
@@ -3442,6 +3444,7 @@
   }
 
   let architectureChatAssets;
+  let aiReviewAssets;
   let graphAssets;
   let repairStudioAssets;
   let githubEnterpriseAssets;
@@ -3472,6 +3475,46 @@
       loadToolAsset('script', '/github-enterprise.js?v=20261201b')
     ]).catch(error => { githubEnterpriseAssets = null; throw error; });
     return githubEnterpriseAssets;
+  }
+  function ensureAiReviewAssets() {
+    if (window.EvoAiReview?.mount) return Promise.resolve();
+    aiReviewAssets ??= Promise.all([
+      loadToolAsset('link', '/ai-review.css?v=20261218f'),
+      loadToolAsset('script', '/ai-review.js?v=20261218f')
+    ]).catch(error => { aiReviewAssets = null; throw error; });
+    return aiReviewAssets;
+  }
+  function architectureAiReviewCard(env) {
+    const node = el('section', 'surface-section evo-ai-review-card');
+    node.setAttribute('aria-live', 'polite');
+    node.append(skeleton(3), el('p', 'small muted', 'Loading Summarize…'));
+    ensureAiReviewAssets().then(() => {
+      if (env.signal.aborted || !window.EvoAiReview?.mount) return;
+      window.EvoAiReview.mount(node, {
+        graph: env.graph,
+        snapshot: env.snapshot,
+        context: env.context,
+        job: state.resultJob?.result?.graph === env.graph ? state.resultJob.id : undefined,
+        signal: env.signal,
+        api,
+        cache: state.aiReviewCache,
+        provider: state.capabilities?.architectureChatProvider || null,
+        streamEnabled: Boolean(state.capabilities?.architectureReviewStreamEnabled),
+        chatEnabled: Boolean(state.capabilities?.architectureChatEnabled),
+        viewerReadOnly: Boolean(window.EvoGitHubAuth?.isViewer?.()),
+        openChat: prompt => {
+          state.chatSeedPrompt = prompt;
+          state.chatSeedMode = 'DESIGN';
+          return loadTab('architecture-chat');
+        },
+        digestChip
+      });
+    }).catch(error => {
+      if (!env.signal.aborted) {
+        node.replaceChildren(el('p', 'small muted', error?.message || 'AI Architecture Review assets could not be loaded.'));
+      }
+    });
+    return node;
   }
   async function askAboutFinding(item, report, env) {
     if (env.graph !== state.graph || env.context !== state.context) return;
@@ -3574,6 +3617,9 @@
       const grid = el('div', 'overview-layout');
       if (useV2) {
         grid.append(architectureScoreV2Card(env, { detailed: false }));
+        if (state.capabilities?.architectureReviewEnabled) {
+          grid.append(architectureAiReviewCard(env));
+        }
         node.append(grid);
         return node;
       }
@@ -3610,6 +3656,9 @@
       const healthActions = append(el('div', 'toolbar'), btn('Metrics & score', () => loadTab('metrics')));
       health.append(healthActions);
       grid.append(health);
+      if (state.capabilities?.architectureReviewEnabled) {
+        grid.append(architectureAiReviewCard(env));
+      }
       return node;
     },
     coverage(env) {

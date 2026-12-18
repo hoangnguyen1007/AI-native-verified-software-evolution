@@ -665,6 +665,64 @@ paths:
               schema:
                 type: string
         default: {$ref: '#/components/responses/Error'}
+  /api/v1/graphs/{graph}/architecture-review:
+    parameters:
+      - {$ref: '#/components/parameters/Graph'}
+    post:
+      operationId: architectureReview
+      description: >-
+        Synthesize a quarantined (ADVISORY_UNVERIFIED, canonicalLeakage=0), evidence-grounded AI Architecture Review
+        and multi-axis architecture style classification from the repository's full static-analysis context packet
+        (Score v2, Tarjan tangles, Leiden communities, cross-service topology, Spring wiring, RepoMap hubs, build/deploy
+        manifests, and sanitized README excerpt). Falls back honestly to LOCAL_EVIDENCE_ONLY or LLM_FALLBACK_LOCAL
+        when no provider is configured or reachable.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                context: {type: string, minLength: 1, maxLength: 8192}
+                language: {type: string, enum: [en, vi]}
+                allowRemote: {type: boolean, default: false}
+                evidenceOnly: {type: boolean, default: false}
+                forceRefresh: {type: boolean, default: false}
+                job: {type: string, minLength: 1, maxLength: 256}
+      responses:
+        '200': {$ref: '#/components/responses/Success'}
+        '403': {$ref: '#/components/responses/Error'}
+        '410': {$ref: '#/components/responses/Error'}
+        default: {$ref: '#/components/responses/Error'}
+  /api/v1/graphs/{graph}/architecture-review/stream:
+    parameters:
+      - {$ref: '#/components/parameters/Graph'}
+    post:
+      operationId: architectureReviewStream
+      description: Server-Sent Events (text/event-stream) variant of architecture-review emitting stage, delta, complete, and error events.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                context: {type: string, minLength: 1, maxLength: 8192}
+                language: {type: string, enum: [en, vi]}
+                allowRemote: {type: boolean, default: false}
+                evidenceOnly: {type: boolean, default: false}
+                forceRefresh: {type: boolean, default: false}
+                job: {type: string, minLength: 1, maxLength: 256}
+      responses:
+        '200':
+          description: SSE stream ending with a terminal complete or error event matching architectureReview envelope semantics.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        default: {$ref: '#/components/responses/Error'}
   /api/v1/graphs/{graph}/conversations:
     parameters:
       - {$ref: '#/components/parameters/Graph'}

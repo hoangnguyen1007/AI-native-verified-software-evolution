@@ -21,7 +21,7 @@ class ApiSpecificationTest {
             assertTrue(paths.containsKey("/api/v1/analysis/connections"));
             assertTrue(paths.containsKey("/api/v1/analysis/connections/{setup}"));
             assertTrue(paths.containsKey("/api/v1/analysis/connections/{setup}/disconnect"));
-            for (var path : List.of("/api/v1/graphs/{graph}/captured-files","/api/v1/graphs/{graph}/captured-source","/api/v1/graphs/{graph}/search-captured-source","/api/v1/graphs/{graph}/repo-map","/api/v1/graphs/{graph}/architecture-score")) assertTrue(paths.containsKey(path));
+            for (var path : List.of("/api/v1/graphs/{graph}/captured-files","/api/v1/graphs/{graph}/captured-source","/api/v1/graphs/{graph}/search-captured-source","/api/v1/graphs/{graph}/repo-map","/api/v1/graphs/{graph}/architecture-score","/api/v1/graphs/{graph}/architecture-review","/api/v1/graphs/{graph}/architecture-review/stream")) assertTrue(paths.containsKey(path));
             for (var path : List.of("/api/v1/analysis/setups","/api/v1/analysis/jobs","/api/v1/analysis/jobs/history","/api/v1/analysis/jobs/{job}","/api/v1/analysis/jobs/{job}/progress","/api/v1/analysis/jobs/{job}/events","/api/v1/analysis/jobs/{job}/cancel","/api/v1/analysis/jobs/{job}/gaps","/api/v1/analysis/jobs/{job}/input-diagnostics")) assertTrue(paths.containsKey(path));
             for (var path : List.of(
                     "/api/v1/github/auth/status", "/api/v1/github/auth/session", "/api/v1/github/refs",

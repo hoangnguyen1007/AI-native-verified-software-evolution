@@ -1,0 +1,800 @@
+/* Evo Summarize · Pure AI Architecture Classification & Executive Review
+ * Precision Editorial Design System v3 (Obsidian-Forest Dark & Warm Alabaster Light)
+ * Zero external fonts/CDNs; WCAG AA >= 4.5:1; 0px overflow from 320px to 1440px+.
+ */
+
+.workbench-page .evo-ai-review-card {
+  position: relative;
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+.evo-ai-review-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+/* ─── 1. Header & Controls ────────────────────────────────────────────────── */
+.evo-ai-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  flex-wrap: wrap;
+}
+
+.evo-ai-title-group {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.evo-ai-title-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.evo-ai-title-accent {
+  width: 3px;
+  height: 18px;
+  border-radius: 2px;
+  background: var(--accent);
+  flex: none;
+}
+
+.evo-ai-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: 1.38rem;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  color: var(--text);
+}
+
+.evo-ai-actions-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: none;
+}
+
+.evo-ai-lang-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 9px;
+  border: 1px solid var(--line-mid);
+  background: var(--surface-2);
+  gap: 2px;
+}
+
+.evo-ai-lang-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-3);
+  font: 700 11px/1 var(--font-mono);
+  letter-spacing: 0.04em;
+  padding: 6px 9px;
+  min-height: 28px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.evo-ai-lang-btn:hover {
+  color: var(--text);
+}
+
+.evo-ai-lang-btn.is-active {
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-xs);
+}
+
+.evo-ai-actions-bar .button {
+  min-height: 32px;
+  padding: 5px 12px;
+  font-size: 12.5px;
+}
+
+/* ─── 2. Loading & Empty / Consent States ─────────────────────────────────── */
+.evo-ai-loading-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--ai-line);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.evo-ai-progress-track {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.evo-ai-progress-track::after {
+  content: "";
+  display: block;
+  width: 42%;
+  height: 100%;
+  background: linear-gradient(90deg, transparent, var(--ai), var(--accent), transparent);
+  animation: evo-ai-slide 1.35s ease-in-out infinite;
+}
+
+@keyframes evo-ai-slide {
+  0% { transform: translateX(-110%); }
+  100% { transform: translateX(260%); }
+}
+
+.evo-ai-loading-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.evo-ai-stage-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.evo-ai-pulse-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 99px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-s);
+  flex: none;
+  animation: evo-ai-pulse 1.5s ease-in-out infinite;
+}
+
+@keyframes evo-ai-pulse {
+  0%, 100% { opacity: 0.45; transform: scale(0.9); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+
+.evo-ai-skeleton-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(260px, 0.92fr);
+  gap: 18px 24px;
+  align-items: start;
+}
+
+.evo-ai-skel-left {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.evo-ai-skel-line {
+  height: 12px;
+  border-radius: var(--r-xs);
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+}
+
+.evo-ai-skel-line.is-eyebrow { width: 34%; height: 10px; }
+.evo-ai-skel-line.is-headline { width: 68%; height: 24px; margin-bottom: 2px; }
+.evo-ai-skel-line.is-body { width: 100%; }
+.evo-ai-skel-line.is-body-short { width: 82%; }
+
+.evo-ai-skel-right {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.evo-ai-skel-spec {
+  height: 50px;
+  background: var(--surface);
+}
+
+.evo-ai-skel-spec + .evo-ai-skel-spec {
+  border-top: 1px solid var(--line);
+}
+
+.evo-ai-live-teaser {
+  display: inline-flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 5px;
+  padding: 8px 12px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-mid);
+  background: var(--surface);
+  font-size: 13px;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.evo-ai-live-teaser[hidden] {
+  display: none;
+}
+
+.evo-ai-live-teaser-label {
+  color: var(--text-3);
+}
+
+.evo-ai-live-teaser strong {
+  color: var(--text);
+  font-weight: 650;
+}
+
+.evo-ai-notice,
+.evo-ai-empty-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding: 15px 18px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-mid);
+  background: var(--surface-2);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.evo-ai-notice[data-tone="ai"] {
+  border-color: var(--ai-line);
+  background: var(--ai-s);
+  color: var(--text);
+}
+
+.evo-ai-notice-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.evo-ai-notice-copy strong {
+  font-size: 14px;
+  color: var(--text);
+}
+
+/* ─── 3. Verdict Hero (Editorial Split + 3-Axis Spec Panel) ────────────────── */
+.evo-ai-verdict-hero {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 20px 22px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-mid);
+  border-top: 2px solid var(--accent);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+:root[data-theme="light"] .evo-ai-verdict-hero {
+  border-color: var(--line-mid);
+  border-top-color: var(--accent);
+  background: var(--surface);
+}
+
+.evo-ai-hero-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(260px, 0.92fr);
+  gap: 18px 24px;
+  align-items: start;
+}
+
+.evo-ai-hero-main {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+
+.evo-ai-hero-eyebrow-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.evo-ai-eyebrow {
+  font: 700 10.5px/1.2 var(--font-mono);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.evo-ai-conf-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: var(--r-pill);
+  font: 700 10px/1.3 var(--font-mono);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  border: 1px solid var(--line-mid);
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+.evo-ai-conf-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--text-3);
+  flex: none;
+}
+
+.evo-ai-conf-tag[data-tone="good"] {
+  color: var(--accent);
+  border-color: var(--accent-line);
+  background: var(--accent-s);
+}
+
+.evo-ai-conf-tag[data-tone="good"] .evo-ai-conf-dot {
+  background: var(--accent);
+}
+
+.evo-ai-conf-tag[data-tone="warn"] {
+  color: var(--warn);
+  border-color: var(--warn-line);
+  background: var(--warn-s);
+}
+
+.evo-ai-conf-tag[data-tone="warn"] .evo-ai-conf-dot {
+  background: var(--warn);
+}
+
+.evo-ai-conf-tag[data-tone="muted"] {
+  color: var(--text-3);
+  background: var(--surface-3);
+}
+
+:root[data-theme="light"] .evo-ai-conf-tag[data-tone="good"] { color: var(--raw-emerald-800); }
+:root[data-theme="light"] .evo-ai-conf-tag[data-tone="warn"] { color: var(--raw-amber-700); }
+
+.evo-ai-primary-style {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.38rem, 2.3vw, 1.78rem);
+  font-weight: 500;
+  letter-spacing: -0.025em;
+  line-height: 1.18;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.evo-ai-summary-text {
+  margin: 0;
+  max-width: 72ch;
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--text-2);
+}
+
+.evo-ai-chip-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.evo-ai-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-mid);
+  background: var(--surface);
+  color: var(--text-2);
+  font: 550 11.5px/1.3 var(--font-mono);
+}
+
+.evo-ai-chip.is-pattern {
+  border-color: var(--accent-line);
+  background: var(--accent-s);
+  color: var(--accent);
+}
+
+:root[data-theme="light"] .evo-ai-chip.is-pattern {
+  color: var(--raw-emerald-800);
+}
+
+/* ─── Right Rail: 3-Axis Architecture Spec Panel ──────────────────────────── */
+.evo-ai-spec-panel {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--r);
+  border: 1px solid var(--line-mid);
+  background: var(--surface);
+  overflow: hidden;
+  min-width: 0;
+}
+
+:root[data-theme="light"] .evo-ai-spec-panel {
+  background: var(--surface-2);
+}
+
+.evo-ai-spec-row {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 10px;
+  padding: 11px 14px;
+  min-width: 0;
+}
+
+.evo-ai-spec-row + .evo-ai-spec-row {
+  border-top: 1px solid var(--line);
+}
+
+.evo-ai-spec-index {
+  font: 600 11px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  user-select: none;
+}
+
+.evo-ai-spec-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.evo-ai-spec-label {
+  font: 600 10px/1.25 var(--font-mono);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.evo-ai-spec-value {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.38;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.evo-ai-proof-list {
+  margin: 0;
+  padding: 13px 0 0;
+  border-top: 1px solid var(--line);
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 8px 18px;
+}
+
+.evo-ai-proof-list li {
+  position: relative;
+  padding-left: 15px;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.evo-ai-proof-list li::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 7px;
+  width: 5px;
+  height: 5px;
+  border-radius: 1.5px;
+  background: var(--accent);
+}
+
+:root[data-theme="light"] .evo-ai-proof-list li::before {
+  background: var(--raw-emerald-700);
+}
+
+/* ─── 4. Strengths & Risks Bento Duo ──────────────────────────────────────── */
+.evo-ai-split {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.evo-ai-col-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 18px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-mid);
+  background: var(--surface-2);
+  min-width: 0;
+}
+
+.evo-ai-col-card.is-strengths {
+  border-top: 2px solid var(--accent);
+}
+
+.evo-ai-col-card.is-risks {
+  border-top: 2px solid var(--warn);
+}
+
+.evo-ai-col-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.evo-ai-col-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 99px;
+  flex: none;
+}
+
+.evo-ai-col-dot.is-good { background: var(--accent); }
+.evo-ai-col-dot.is-warn { background: var(--warn); }
+
+.evo-ai-col-title {
+  margin: 0;
+  font: 700 11px/1.2 var(--font-mono);
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-2);
+}
+
+.evo-ai-col-count {
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-mid);
+  background: var(--surface);
+  font: 600 10.5px/1.3 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+}
+
+.evo-ai-insight-list {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.evo-ai-insight-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 11px;
+  border-top: 1px solid var(--line);
+}
+
+.evo-ai-insight-item:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.evo-ai-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.evo-ai-item-title {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.evo-ai-item-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.54;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.evo-ai-sev-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  font: 700 10px/1.3 var(--font-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  border: 1px solid var(--line-mid);
+  background: var(--surface);
+  color: var(--text-2);
+}
+
+.evo-ai-sev-pill[data-tone="danger"] {
+  color: var(--danger);
+  border-color: var(--danger-line);
+  background: var(--danger-s);
+}
+
+.evo-ai-sev-pill[data-tone="warn"] {
+  color: var(--warn);
+  border-color: var(--warn-line);
+  background: var(--warn-s);
+}
+
+.evo-ai-sev-pill[data-tone="muted"] {
+  color: var(--text-3);
+}
+
+:root[data-theme="light"] .evo-ai-sev-pill[data-tone="danger"] { color: var(--raw-crimson-600); }
+:root[data-theme="light"] .evo-ai-sev-pill[data-tone="warn"] { color: var(--raw-amber-700); }
+
+/* ─── 5. Priority Actions Roadmap Grid ────────────────────────────────────── */
+.evo-ai-actions-box {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.evo-ai-roadmap-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.evo-ai-action-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--line-mid);
+  background: var(--surface-2);
+  min-width: 0;
+  transition: border-color var(--dur-fast) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+
+.evo-ai-action-card:hover {
+  border-color: var(--ai-line);
+  background: var(--surface);
+}
+
+.evo-ai-action-card[data-prio="P1"] {
+  border-inline-start: 3px solid var(--danger);
+}
+
+.evo-ai-action-card[data-prio="P2"] {
+  border-inline-start: 3px solid var(--warn);
+}
+
+.evo-ai-action-card[data-prio="P3"] {
+  border-inline-start: 3px solid var(--accent);
+}
+
+.evo-ai-action-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.evo-ai-prio-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  padding: 2px 7px;
+  border-radius: var(--r-xs);
+  font: 700 10.5px/1.3 var(--font-mono);
+  background: var(--surface-3);
+  color: var(--text);
+  border: 1px solid var(--line-mid);
+}
+
+.evo-ai-prio-pill[data-prio="P1"] {
+  background: var(--danger-s);
+  border-color: var(--danger-line);
+  color: var(--danger);
+}
+
+.evo-ai-prio-pill[data-prio="P2"] {
+  background: var(--warn-s);
+  border-color: var(--warn-line);
+  color: var(--warn);
+}
+
+:root[data-theme="light"] .evo-ai-prio-pill[data-prio="P1"] { color: var(--raw-crimson-600); }
+:root[data-theme="light"] .evo-ai-prio-pill[data-prio="P2"] { color: var(--raw-amber-700); }
+
+.evo-ai-effort-tag {
+  font: 600 10px/1.2 var(--font-mono);
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.evo-ai-action-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.evo-ai-target-code {
+  padding: 2px 7px;
+  border-radius: var(--r-xs);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-2);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.evo-ai-ask-btn {
+  padding: 4px 10px;
+  min-height: 28px;
+  font-size: 12px;
+  white-space: nowrap;
+  margin-left: auto;
+}
+
+/* ─── 6. Responsive & Reduced Motion ──────────────────────────────────────── */
+@media (max-width: 920px) {
+  .evo-ai-hero-split,
+  .evo-ai-skeleton-hero {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 780px) {
+  .evo-ai-split,
+  .evo-ai-roadmap-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .evo-ai-verdict-hero {
+    padding: 16px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .evo-ai-progress-track::after,
+  .evo-ai-pulse-dot {
+    animation: none;
+  }
+  .evo-ai-lang-btn,
+  .evo-ai-action-card {
+    transition: none;
+  }
+}

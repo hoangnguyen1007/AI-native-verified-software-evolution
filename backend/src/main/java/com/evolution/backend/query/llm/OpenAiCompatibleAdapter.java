@@ -83,59 +83,11 @@ public final class OpenAiCompatibleAdapter implements LlmProviderAdapter {
     @Override
     public ChatResponse stream(ChatRequest request, BooleanSupplier cancelled, Consumer<String> onDelta) {
         byte[] reqBytes = encodeRequest(request, true);
-        var accumulated = new StringBuilder();
-        var reasoningAcc = new StringBuilder();
+        var acc = new SseAccumulator(model);
         var filter = new LlmTransport.StreamDisplayFilter(onDelta);
-        String[] returnedModel = {model};
-        String[] finishReason = {"stop"};
-        UsageMetrics[] streamUsage = {UsageMetrics.empty()};
-        var toolCallsByIndex = new TreeMap<Integer, ToolCallAccumulator>();
 
-        var outcome = LlmTransport.sendStreamWithRetry(chatEndpoint, authHeaders(true), reqBytes, timeout, cancelled, line -> {
-            if (!line.startsWith("data:")) return;
-            String payload = line.substring(5).trim();
-            if (payload.isEmpty() || "[DONE]".equals(payload)) return;
-            Map<String, Object> chunk;
-            try {
-                chunk = GraphJson.object(GraphJson.read(payload, JSON));
-            } catch (IllegalArgumentException invalid) {
-                throw new LlmException(ErrorCode.INVALID_MODEL_OUTPUT, 502, "Malformed SSE JSON chunk");
-            }
-            if (chunk.get("model") instanceof String m && !m.isBlank()) returnedModel[0] = m;
-            if (chunk.get("usage") instanceof Map<?, ?> usageObj) {
-                var parsedUsage = parseUsage(usageObj);
-                if (parsedUsage.hasData()) streamUsage[0] = parsedUsage;
-            }
-            if (!(chunk.get("choices") instanceof List<?> choices) || choices.isEmpty()) return;
-            Map<String, Object> choice;
-            try {
-                choice = GraphJson.object(choices.getFirst());
-            } catch (IllegalArgumentException invalid) {
-                throw new LlmException(ErrorCode.INVALID_MODEL_OUTPUT, 502, "Malformed SSE choice object");
-            }
-            if (choice.get("finish_reason") instanceof String fr && !fr.isBlank()) finishReason[0] = fr;
-            if (choice.get("delta") instanceof Map<?, ?> deltaMap) {
-                if (deltaMap.get("reasoning_content") instanceof String rc && !rc.isEmpty()) {
-                    reasoningAcc.append(rc);
-                }
-                if (deltaMap.get("content") instanceof String s && !s.isEmpty()) {
-                    accumulated.append(s);
-                    filter.accept(s);
-                }
-                if (deltaMap.get("tool_calls") instanceof List<?> tcList) {
-                    for (Object item : tcList) {
-                        if (!(item instanceof Map<?, ?> tcMap)) continue;
-                        int idx = tcMap.get("index") instanceof Number n ? n.intValue() : toolCallsByIndex.size();
-                        var acc = toolCallsByIndex.computeIfAbsent(idx, ignored -> new ToolCallAccumulator());
-                        if (tcMap.get("id") instanceof String id && !id.isBlank()) acc.id = id;
-                        if (tcMap.get("function") instanceof Map<?, ?> fn) {
-                            if (fn.get("name") instanceof String n && !n.isBlank()) acc.name = n;
-                            if (fn.get("arguments") instanceof String a) acc.args.append(a);
-                        }
-                    }
-                }
-            }
-        });
+        var outcome = LlmTransport.sendStreamWithRetry(chatEndpoint, authHeaders(true), reqBytes, timeout, cancelled,
+                line -> acc.acceptLine(line, filter));
         filter.finish();
         if (!outcome.contentType().contains("text/event-stream")) {
             var decoded = decodeSync(reqBytes, outcome.rawBytes());
@@ -145,14 +97,7 @@ public final class OpenAiCompatibleAdapter implements LlmProviderAdapter {
             }
             return decoded;
         }
-        var calls = toolCallsByIndex.values().stream()
-                .filter(a -> a.name != null && !a.name.isBlank())
-                .map(a -> new ToolCall(a.id != null ? a.id : ("call_" + a.name), a.name, a.args.toString()))
-                .toList();
-        var sep = LlmTransport.separateThinking(accumulated.toString());
-        String combinedReasoning = mergeReasoning(reasoningAcc.toString(), sep.reasoning());
-        return new ChatResponse(returnedModel[0], finishReason[0], sep.visible(), combinedReasoning,
-                calls, reqBytes, outcome.rawBytes(), Map.of(), streamUsage[0]);
+        return acc.toChatResponse(reqBytes, outcome.rawBytes());
     }
 
     @Override
@@ -277,6 +222,14 @@ public final class OpenAiCompatibleAdapter implements LlmProviderAdapter {
     private ChatResponse decodeSync(byte[] reqBytes, byte[] responseBytes) {
         try {
             String wire = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(responseBytes)).toString();
+            if (wire.stripLeading().startsWith("data:")) {
+                // Local gateways (e.g., 9Router) may emit SSE chunks even when stream=false is sent.
+                var acc = new SseAccumulator(model);
+                for (String line : wire.split("\\R")) {
+                    acc.acceptLine(line, null);
+                }
+                return acc.toChatResponse(reqBytes, responseBytes);
+            }
             var result = GraphJson.object(GraphJson.read(wire, JSON));
             String returned = result.get("model") instanceof String m ? m : model;
             var choices = GraphJson.array(result.get("choices"));
@@ -382,6 +335,76 @@ public final class OpenAiCompatibleAdapter implements LlmProviderAdapter {
         if (a == null || a.isBlank()) return b == null ? "" : b;
         if (b == null || b.isBlank()) return a;
         return a + "\n" + b;
+    }
+
+    private static final class SseAccumulator {
+        final StringBuilder accumulated = new StringBuilder();
+        final StringBuilder reasoningAcc = new StringBuilder();
+        final Map<Integer, ToolCallAccumulator> toolCallsByIndex = new TreeMap<>();
+        String returnedModel;
+        String finishReason = "stop";
+        UsageMetrics streamUsage = UsageMetrics.empty();
+
+        SseAccumulator(String defaultModel) {
+            this.returnedModel = defaultModel;
+        }
+
+        void acceptLine(String line, LlmTransport.StreamDisplayFilter filter) {
+            if (line == null || !line.startsWith("data:")) return;
+            String payload = line.substring(5).trim();
+            if (payload.isEmpty() || "[DONE]".equals(payload)) return;
+            Map<String, Object> chunk;
+            try {
+                chunk = GraphJson.object(GraphJson.read(payload, JSON));
+            } catch (IllegalArgumentException invalid) {
+                throw new LlmException(ErrorCode.INVALID_MODEL_OUTPUT, 502, "Malformed SSE JSON chunk");
+            }
+            if (chunk.get("model") instanceof String m && !m.isBlank()) returnedModel = m;
+            if (chunk.get("usage") instanceof Map<?, ?> usageObj) {
+                var parsedUsage = parseUsage(usageObj);
+                if (parsedUsage.hasData()) streamUsage = parsedUsage;
+            }
+            if (!(chunk.get("choices") instanceof List<?> choices) || choices.isEmpty()) return;
+            Map<String, Object> choice;
+            try {
+                choice = GraphJson.object(choices.getFirst());
+            } catch (IllegalArgumentException invalid) {
+                throw new LlmException(ErrorCode.INVALID_MODEL_OUTPUT, 502, "Malformed SSE choice object");
+            }
+            if (choice.get("finish_reason") instanceof String fr && !fr.isBlank()) finishReason = fr;
+            if (choice.get("delta") instanceof Map<?, ?> deltaMap) {
+                if (deltaMap.get("reasoning_content") instanceof String rc && !rc.isEmpty()) {
+                    reasoningAcc.append(rc);
+                }
+                if (deltaMap.get("content") instanceof String s && !s.isEmpty()) {
+                    accumulated.append(s);
+                    if (filter != null) filter.accept(s);
+                }
+                if (deltaMap.get("tool_calls") instanceof List<?> tcList) {
+                    for (Object item : tcList) {
+                        if (!(item instanceof Map<?, ?> tcMap)) continue;
+                        int idx = tcMap.get("index") instanceof Number n ? n.intValue() : toolCallsByIndex.size();
+                        var acc = toolCallsByIndex.computeIfAbsent(idx, ignored -> new ToolCallAccumulator());
+                        if (tcMap.get("id") instanceof String id && !id.isBlank()) acc.id = id;
+                        if (tcMap.get("function") instanceof Map<?, ?> fn) {
+                            if (fn.get("name") instanceof String n && !n.isBlank()) acc.name = n;
+                            if (fn.get("arguments") instanceof String a) acc.args.append(a);
+                        }
+                    }
+                }
+            }
+        }
+
+        ChatResponse toChatResponse(byte[] reqBytes, byte[] rawBytes) {
+            var calls = toolCallsByIndex.values().stream()
+                    .filter(a -> a.name != null && !a.name.isBlank())
+                    .map(a -> new ToolCall(a.id != null ? a.id : ("call_" + a.name), a.name, a.args.toString()))
+                    .toList();
+            var sep = LlmTransport.separateThinking(accumulated.toString());
+            String combinedReasoning = mergeReasoning(reasoningAcc.toString(), sep.reasoning());
+            return new ChatResponse(returnedModel, finishReason, sep.visible(), combinedReasoning,
+                    calls, reqBytes, rawBytes, Map.of(), streamUsage);
+        }
     }
 
     private static final class ToolCallAccumulator {
